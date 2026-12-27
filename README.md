@@ -137,8 +137,24 @@ same kernel, so prompts no longer dequantise whole matrices.
 ./build/vic run model.vic --isa vnni --precision int8 --threads 2 --prompt ...
 ```
 
-`VIC_AX`, `VIC_AX_PRECISION` and `VIC_AX_THREADS` do the same through the
-environment. The default worker count is the number of physical cores (SMT
+Prefill got a second pass: the q4 kernel now unpacks **two** quantisation
+groups (64 values) per `vpdpbusd` and reuses each weight unpack for four prompt
+tokens, and float GEMM blocks four tokens per weight load. Measured on the q8
+model with a 128-token prompt: **prefill 117 -> 225 tok/s (+92%), decode
+unchanged**. The KV cache can also be stored at f16/q8/q4 with a configurable
+group size, and an NPU plugin interface (validated before use) is in place.
+
+```bash
+./build/vic bench model.vic --prompt-len 128 -n 32   # prefill/decode, peak RSS
+./build/vic bench model.vic --json                   # machine-readable results
+./build/vic ax model.vic --prompt-len 128            # per-tier accuracy + speed
+./build/vic kv model.vic --prompt-len 256            # KV precision/group sweep
+./build/vic bench model.vic --kv-quant q8 --kv-group 64
+VIC_AX_WIDE=0 ./build/vic bench model.vic            # A/B against phase-1 kernels
+```
+
+`VIC_AX`, `VIC_AX_PRECISION`, `VIC_AX_THREADS`, `VIC_AX_WIDE` and
+`VIC_NPU_PLUGIN` do the same through the environment. The default worker count is the number of physical cores (SMT
 siblings make these small GEMVs slower), bounded by any cgroup CPU quota.
 
 The GPU backend is an OpenCL implementation loaded through `dlopen`, so the
@@ -163,6 +179,12 @@ tok/s. That is roughly **5.5x decode and 6x prefill** over the first version of
 the runtime, from dispatch + W8A8 + batched prefill + thread sizing, without
 changing the file format.
 
+Phase 2 pushed prefill further: 128-token prompts now run at 225 tok/s (was
+117), 512-token prompts at 157 tok/s (was 83), with decode unchanged. KV cache
+in q8 with one scale per head is 3.9x smaller than fp32 and keeps cosine 0.9994
+for about 9% decode cost. Full methodology, per-length tables, cross-tier
+numerics and the NPU plugin ABI are in [docs/AX_PHASE2.md](docs/AX_PHASE2.md).
+
 Quality cost of W8A8 is small and measured: on the 598-token passage, q8 goes
 from 28.96 to 29.05 perplexity and q4 from 35.69 to 35.85 when int8 activations
 are enabled. `--precision fp32` reproduces the dequantised reference logits to
@@ -186,11 +208,14 @@ vic tokenize FILE --text T                 token ids and round-trip text
 vic logits   FILE --prompt T [--out F]     top-k logits, optional raw fp32 dump
 vic convert  DIR -o OUT.vic                Hugging Face safetensors -> .vic
 vic demo     -o OUT.vic                    tiny random model for smoke tests
-vic ax [--bench]                           Vic-AX features, tiers, microbenchmark
+vic ax [FILE] [--bench]                    Vic-AX features, tiers, microbenchmark;
+                                            with FILE: per-tier accuracy and speed
+vic kv       FILE [--prompt-len N]         KV-cache precision/group sweep
 ```
 
 Global options: `--isa scalar|avx2|avx512|vnni|auto`, `--precision int8|fp32|auto`,
-`--threads N`, `--cache-mb N`, `--key`, `--require-signed`, `--no-crc`.
+`--threads N`, `--npu NAME`, `--kv-quant f32|f16|q8|q4`, `--kv-group N`,
+`--cache-mb N`, `--key`, `--require-signed`, `--no-crc`.
 
 `run` options: `-n`, `--temp` (0 = greedy), `--top-k`, `--top-p`, `--rep`,
 `--seed`, `--ctx`, `--cache-mb`, `--chat`, `--stream`, `--stats`.
@@ -242,12 +267,15 @@ docs/FORMAT.md     byte-level specification
    quantisation (W8A8)~~ - done, see `vic ax`.
 2. **GPU validation and tuning**: the OpenCL backend exists and self-tests, but
    its kernels are a baseline; local-memory reduction and tiled GEMM are next.
-3. **KV-cache quantisation** (q8) and paged cache: longer context, less RAM.
-4. **Blocked GEMM for prefill** at larger batch sizes, so prompts reach peak FLOPs.
+3. ~~**KV-cache quantisation** (f16/q8/q4, configurable group)~~ - done, plus a
+   vectorised dequantiser for the remaining decode cost. Paged cache still open.
+4. ~~**Blocked GEMM for prefill**~~ - done (four tokens per weight load), see
+   `docs/AX_PHASE2.md`; next is wider batches and cache blocking for 1k+ prompts.
 5. **Sharded `.vic`** and streaming conversion for 7B+ checkpoints.
 6. **More architectures**: Qwen2 biases, MoE, sliding-window attention.
 7. **Public-key signatures and optional encryption** for distribution.
-8. **Backends**: Metal/CUDA/Vulkan kernels behind the same Vic-AX interface.
+8. **Backends**: Metal/CUDA/Vulkan kernels behind the same Vic-AX interface. The
+   NPU plugin ABI (`vic-npu-*.so`, validated before use) is ready for hardware.
 
 ## License
 

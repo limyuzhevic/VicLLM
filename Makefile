@@ -2,8 +2,9 @@ CXX ?= g++
 # ARCH=-march=native tunes the binary for this machine; `make ARCH=` builds a portable binary.
 ARCH ?= -march=native
 CXXFLAGS ?= -std=c++17 -O3 $(ARCH) -Wall -Wextra -Isrc
-LDFLAGS ?= -fopenmp
-CXXFLAGS += -fopenmp -MMD -MP
+LDFLAGS ?= -fopenmp -ldl
+VIC_ARCH ?= $(ARCH)
+CXXFLAGS += -fopenmp -MMD -MP -DVIC_ARCH="\"$(VIC_ARCH)\""
 
 # AX_GPU=1 builds the experimental OpenCL backend (needs an OpenCL driver at runtime).
 AX_GPU ?= 0
@@ -12,9 +13,9 @@ CXXFLAGS += -DVIC_AX_OPENCL
 LDFLAGS += -ldl
 endif
 
-BUILD := build
+BUILD ?= build
 LIB_SRC := src/json.cpp src/sha256.cpp src/vic.cpp src/tokenizer.cpp src/model.cpp src/convert.cpp \
-           src/ax/ax.cpp src/ax/kernels.cpp src/ax/ax_gpu.cpp
+           src/ax/ax.cpp src/ax/kernels.cpp src/ax/ax_gpu.cpp src/ax/ax_npu.cpp
 LIB_OBJ := $(LIB_SRC:src/%.cpp=$(BUILD)/%.o)
 
 all: $(BUILD)/vic

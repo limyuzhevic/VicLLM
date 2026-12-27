@@ -526,6 +526,246 @@ void test_vic_ax() {
     CHECK(ax::selected_isa() != ax::Isa::Scalar || !ax::cpu().avx2);
 }
 
+
+void test_vic_ax_prefill() {
+    std::cout << "vic-ax wide/blocked prefill kernels\n";
+    const int out_dim = 23, in_dim = 96, group = 32, groups = in_dim / group;
+    std::vector<std::uint8_t> q4(static_cast<std::size_t>(out_dim) * in_dim / 2);
+    std::vector<std::uint16_t> q4s(static_cast<std::size_t>(out_dim) * groups);
+    std::vector<std::int8_t> q8(static_cast<std::size_t>(out_dim) * in_dim);
+    std::vector<std::uint16_t> q8s(static_cast<std::size_t>(out_dim) * groups);
+    std::vector<float> w(static_cast<std::size_t>(out_dim) * in_dim);
+    std::uint32_t seed = 99991;
+    auto next = [&]() {
+        seed = seed * 1664525u + 1013904223u;
+        return seed;
+    };
+    for (auto& v : q4) v = static_cast<std::uint8_t>(next() >> 24);
+    for (auto& v : q8) v = static_cast<std::int8_t>(next() >> 24);
+    for (auto& v : q4s) v = float_to_half(0.002f + 0.0001f * float(next() % 89));
+    for (auto& v : q8s) v = float_to_half(0.002f + 0.0001f * float(next() % 89));
+    for (auto& v : w) v = float(static_cast<int>(next() % 2001) - 1000) / 1000.0f;
+
+    const int max_tokens = 8;
+    std::vector<float> xb(static_cast<std::size_t>(max_tokens) * in_dim);
+    for (int t = 0; t < max_tokens; ++t) {
+        for (int i = 0; i < in_dim; ++i) xb[std::size_t(t) * in_dim + i] = std::sin(0.13f * float(i + 7 * t));
+    }
+    std::vector<float> ref(static_cast<std::size_t>(max_tokens) * out_dim);
+    std::vector<float> got(ref.size());
+
+    for (int tokens = 1; tokens <= max_tokens; ++tokens) {
+        for (const ax::Kernels* k : ax::all_kernels()) {
+            if (k->isa != ax::Isa::Scalar && !ax::select_isa(k->isa)) continue;
+            if (k->gemm_q4_int8_wide != nullptr) {
+                ax::scalar_kernels().gemm_q4_int8(q4.data(), q4s.data(), xb.data(), ref.data(), out_dim, in_dim,
+                                                  tokens, group, out_dim);
+                k->gemm_q4_int8_wide(q4.data(), q4s.data(), xb.data(), got.data(), out_dim, in_dim, tokens, group,
+                                     out_dim);
+                for (int i = 0; i < tokens * out_dim; ++i) CHECK_NEAR(got[std::size_t(i)], ref[std::size_t(i)], 1e-4);
+            }
+            if (k->gemm_q8_int8_wide != nullptr) {
+                ax::scalar_kernels().gemm_q8_int8(q8.data(), q8s.data(), xb.data(), ref.data(), out_dim, in_dim,
+                                                  tokens, group, out_dim);
+                k->gemm_q8_int8_wide(q8.data(), q8s.data(), xb.data(), got.data(), out_dim, in_dim, tokens, group,
+                                     out_dim);
+                for (int i = 0; i < tokens * out_dim; ++i) CHECK_NEAR(got[std::size_t(i)], ref[std::size_t(i)], 1e-4);
+            }
+            if (k->gemm_f32_blocked != nullptr) {
+                ax::scalar_kernels().gemm_f32(w.data(), xb.data(), ref.data(), out_dim, in_dim, tokens, out_dim);
+                k->gemm_f32_blocked(w.data(), xb.data(), got.data(), out_dim, in_dim, tokens, out_dim);
+                for (int i = 0; i < tokens * out_dim; ++i) CHECK_NEAR(got[std::size_t(i)], ref[std::size_t(i)], 1e-4);
+            }
+        }
+    }
+    // Wide q4 GEMM must agree with the non-wide int8 GEMM it replaces.
+    if (ax::kernels().gemm_q4_int8 != nullptr && ax::kernels().gemm_q4_int8_wide != nullptr) {
+        const int tokens = 5;
+        ax::kernels().gemm_q4_int8(q4.data(), q4s.data(), xb.data(), ref.data(), out_dim, in_dim, tokens, group,
+                                   out_dim);
+        ax::kernels().gemm_q4_int8_wide(q4.data(), q4s.data(), xb.data(), got.data(), out_dim, in_dim, tokens, group,
+                                        out_dim);
+        for (int i = 0; i < tokens * out_dim; ++i) CHECK_NEAR(got[std::size_t(i)], ref[std::size_t(i)], 1e-4);
+    }
+    CHECK(ax::select_isa_by_name("auto"));
+}
+
+void test_kv_quant() {
+    std::cout << "kv-cache quantisation\n";
+    const std::string path = temp_path("vic_kv.vic");
+    write_random_demo(path, 64, 2, 4, 2, 160, 256, 7);
+    auto model = VicModel::open(path);
+    const int vocab = 256;
+    const std::vector<std::int32_t> prompt = {11, 22, 33, 44, 55, 66, 77};
+
+    std::vector<float> ref(static_cast<std::size_t>(prompt.size()) * vocab);
+    std::uint64_t ref_bytes = 0;
+    {
+        LlamaRuntime rt(model.get(), 128);
+        rt.forward(prompt.data(), static_cast<int>(prompt.size()), ref.data(), true);
+        ref_bytes = rt.kv_bytes();
+        CHECK(rt.kv_bits() == 32);
+        CHECK(ref_bytes > 0);
+    }
+
+    auto run = [&](KvOptions kv, std::vector<float>* out, std::uint64_t* bytes) {
+        LlamaRuntime rt(model.get(), 128, kv);
+        std::vector<float> logits(out != nullptr ? static_cast<std::size_t>(prompt.size()) * vocab : 1);
+        rt.forward(prompt.data(), static_cast<int>(prompt.size()), logits.data(), out != nullptr);
+        if (out != nullptr) *out = logits;
+        if (bytes != nullptr) *bytes = rt.kv_bytes();
+        return rt.kv_bits();
+    };
+
+    auto cosine = [&](const std::vector<float>& a, const std::vector<float>& b) {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            dot += double(a[i]) * b[i];
+            na += double(a[i]) * a[i];
+            nb += double(b[i]) * b[i];
+        }
+        return (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 1.0;
+    };
+
+    struct Case {
+        KvOptions kv;
+        double min_cos;
+    };
+    // The demo model has head_dim 16, so group sizes must divide 16.
+    const Case cases[] = {
+        {{16, 16}, 0.9999}, {{8, 16}, 0.999}, {{8, 8}, 0.999}, {{4, 16}, 0.98}, {{4, 8}, 0.98},
+    };
+    for (const Case& c : cases) {
+        std::vector<float> logits;
+        std::uint64_t bytes = 0;
+        CHECK(run(c.kv, &logits, &bytes) == c.kv.bits);
+        const double cos = cosine(ref, logits);
+        CHECK(cos > c.min_cos);
+        if (c.kv.bits == 16) CHECK(bytes <= ref_bytes * 55 / 100);
+        if (c.kv.bits == 8) CHECK(bytes <= ref_bytes * 35 / 100);
+        if (c.kv.bits == 4) CHECK(bytes <= ref_bytes * 20 / 100);
+    }
+
+    // Group size must divide head_dim.
+    bool rejected = false;
+    try {
+        LlamaRuntime bad(model.get(), 32, KvOptions{8, 7});
+    } catch (const VicError&) {
+        rejected = true;
+    }
+    CHECK(rejected);
+
+    // Cache growth across forwards must not change the values: 7 + 7 tokens in
+    // two chunks (forcing a capacity grow) equals one 14-token pass.
+    {
+        const std::vector<std::int32_t> longer = {11, 22, 33, 44, 55, 66, 77, 88, 99, 111, 122, 133, 144, 155};
+        for (int bits : {32, 8, 4}) {
+            std::vector<float> one(static_cast<std::size_t>(longer.size()) * vocab);
+            {
+                LlamaRuntime rt(model.get(), 128, KvOptions{bits, 16});
+                rt.forward(longer.data(), static_cast<int>(longer.size()), one.data(), true);
+            }
+            LlamaRuntime rt(model.get(), 128, KvOptions{bits, bits == 32 ? 16 : 16});
+            std::vector<float> first(static_cast<std::size_t>(7) * vocab);
+            rt.forward(longer.data(), 7, first.data(), true);
+            std::vector<float> second(static_cast<std::size_t>(7) * vocab);
+            rt.forward(longer.data() + 7, 7, second.data(), true);
+            double max_diff = 0.0;
+            for (int v = 0; v < vocab; ++v) {
+                max_diff = std::max(max_diff, std::fabs(double(second[std::size_t(6) * vocab + v] -
+                                                               one[std::size_t(13) * vocab + v])));
+            }
+            CHECK(max_diff < 1e-4);
+        }
+    }
+    CHECK(ax::select_isa_by_name("auto"));
+}
+
+void test_npu_backend() {
+    std::cout << "npu backend interface\n";
+    const auto& list = ax::npu_backends();
+    CHECK(list.size() >= 2);
+    bool have_reference = false;
+    for (const auto& b : list) {
+        if (b.name == "cpu-reference") have_reference = b.validated;
+    }
+    CHECK(have_reference);
+    CHECK(!ax::npu_select("definitely-not-a-backend"));
+    CHECK(ax::npu_active() == nullptr);
+    CHECK(ax::npu_select("cpu-reference"));
+    CHECK(ax::npu_active() != nullptr);
+
+    // Backend q4 GEMM against the fp64 reference, at 1 and 5 tokens.
+    const int out_dim = 17, in_dim = 64, group = 32, groups = in_dim / group;
+    std::vector<std::uint8_t> q4(static_cast<std::size_t>(out_dim) * in_dim / 2);
+    std::vector<std::uint16_t> scales(static_cast<std::size_t>(out_dim) * groups);
+    std::vector<float> w(static_cast<std::size_t>(out_dim) * in_dim);
+    std::uint32_t seed = 4242;
+    auto next = [&]() {
+        seed = seed * 1664525u + 1013904223u;
+        return seed;
+    };
+    for (auto& v : q4) v = static_cast<std::uint8_t>(next() >> 24);
+    for (auto& v : scales) v = float_to_half(0.002f + 0.0001f * float(next() % 71));
+    for (auto& v : w) v = float(static_cast<int>(next() % 2001) - 1000) / 1000.0f;
+
+    for (int tokens : {1, 5}) {
+        std::vector<float> x(static_cast<std::size_t>(tokens) * in_dim);
+        for (auto& v : x) v = float(static_cast<int>(next() % 2001) - 1000) / 500.0f;
+        std::vector<float> got(static_cast<std::size_t>(tokens) * out_dim);
+        CHECK(ax::npu_gemm_q4(q4.data(), scales.data(), x.data(), got.data(), out_dim, in_dim, tokens, group, out_dim));
+        for (int t = 0; t < tokens; ++t) {
+            for (int o = 0; o < out_dim; ++o) {
+                const std::uint8_t* qrow = q4.data() + static_cast<std::size_t>(o) * (in_dim / 2);
+                const std::uint16_t* srow = scales.data() + static_cast<std::size_t>(o) * groups;
+                double acc = 0.0;
+                for (int g = 0; g < groups; ++g) {
+                    const double s = double(half_to_float(srow[g]));
+                    for (int j = 0; j < group; ++j) {
+                        const std::uint8_t byte = qrow[g * (group / 2) + j / 2];
+                        const int nib = (j % 2 == 0) ? (byte & 0x0F) : (byte >> 4);
+                        acc += s * double(nib - 8) * double(x[std::size_t(t) * in_dim + g * group + j]);
+                    }
+                }
+                CHECK_NEAR(got[std::size_t(t) * out_dim + o], static_cast<float>(acc), 2e-3);
+            }
+        }
+        std::vector<float> y_ref(static_cast<std::size_t>(tokens) * out_dim);
+        ax::scalar_kernels().gemm_f32(w.data(), x.data(), y_ref.data(), out_dim, in_dim, tokens, out_dim);
+        CHECK(ax::npu_gemm_f32(w.data(), x.data(), got.data(), out_dim, in_dim, tokens, out_dim));
+        for (std::size_t i = 0; i < got.size(); ++i) CHECK_NEAR(got[i], y_ref[i], 1e-4);
+    }
+
+    // A model forward through the NPU dispatch must match the CPU path.
+    const std::string path = temp_path("vic_npu.vic");
+    write_random_demo(path, 64, 2, 4, 2, 160, 256, 11);
+    auto model = VicModel::open(path);
+    const std::vector<std::int32_t> prompt = {3, 5, 7, 9, 11};
+    std::vector<float> cpu_logits(static_cast<std::size_t>(prompt.size()) * 256);
+    {
+        LlamaRuntime rt(model.get(), 64);
+        rt.forward(prompt.data(), static_cast<int>(prompt.size()), cpu_logits.data(), true);
+    }
+    CHECK(ax::npu_select("cpu-vector"));
+    std::vector<float> npu_logits(cpu_logits.size());
+    {
+        LlamaRuntime rt(model.get(), 64);
+        rt.forward(prompt.data(), static_cast<int>(prompt.size()), npu_logits.data(), true);
+    }
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (std::size_t i = 0; i < cpu_logits.size(); ++i) {
+        dot += double(cpu_logits[i]) * npu_logits[i];
+        na += double(cpu_logits[i]) * cpu_logits[i];
+        nb += double(npu_logits[i]) * npu_logits[i];
+    }
+    CHECK(dot / std::sqrt(na * nb) > 0.999);
+    ax::npu_clear();
+    CHECK(ax::npu_active() == nullptr);
+    std::vector<float> x(static_cast<std::size_t>(in_dim), 1.0f), y(static_cast<std::size_t>(out_dim), 0.0f);
+    CHECK(!ax::npu_gemm_q4(q4.data(), scales.data(), x.data(), y.data(), out_dim, in_dim, 1, group, out_dim));
+    CHECK(ax::select_isa_by_name("auto"));
+}
+
 int main() {
     try {
         test_fp16_roundtrip();
@@ -538,6 +778,9 @@ int main() {
         test_forward_and_sampling();
         test_context_limit();
         test_vic_ax();
+        test_vic_ax_prefill();
+        test_kv_quant();
+        test_npu_backend();
     } catch (const std::exception& e) {
         std::cerr << "unexpected exception: " << e.what() << "\n";
         return 1;

@@ -52,6 +52,14 @@ struct Kernels {
                          int out_dim, int in_dim, int tokens, int group, int ldy);
     void (*gemm_f32)(const float* w, const float* x, float* y, int out_dim, int in_dim, int tokens, int ldy);
     void (*rmsnorm)(const float* x, int tokens, int dim, float eps, const float* weight, float* out);
+    // Token-blocked f32 GEMM and wide (multi-group) int8 prefill kernels. Null
+    // when a tier has no such implementation; callers fall back to the plain
+    // gemm_q4_int8 / gemm_q8_int8 slots.
+    void (*gemm_f32_blocked)(const float* w, const float* x, float* y, int out_dim, int in_dim, int tokens, int ldy);
+    void (*gemm_q4_int8_wide)(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y,
+                              int out_dim, int in_dim, int tokens, int group, int ldy);
+    void (*gemm_q8_int8_wide)(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y,
+                              int out_dim, int in_dim, int tokens, int group, int ldy);
 };
 
 // Individual tiers (all always compiled; only the ones the CPU supports are used).
@@ -67,9 +75,11 @@ bool select_isa(Isa isa);              // validates, returns false and keeps cur
 bool select_isa_by_name(const std::string& name);
 Precision precision();                 // int8 only when the selected tier supports it
 bool set_precision_by_name(const std::string& name);
+bool wide_enabled();                  // VIC_AX_WIDE=0 disables wide/blocked prefill kernels
 int threads();
 void set_threads(int n);
 std::string summary();
+std::string build_info();  // compiler, optimiser level, -march
 
 // GPU backend (OpenCL, built only with AX_GPU=1, self-tested before use).
 struct GpuStatus {
@@ -83,6 +93,37 @@ const GpuStatus& gpu_status();
 bool gpu_gemv_q4(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y, int out_dim,
                  int in_dim, int group);
 bool gpu_gemv_f32(const float* w, const float* x, float* y, int out_dim, int in_dim);
+
+// ---------------------------------------------------------------- NPU backend
+// Extensible accelerator interface. A backend is a shared object exporting
+// `vic_npu_query()` with the ABI below; the runtime never talks to NPU hardware
+// directly. Two CPU backends are built in so the interface, the loader and the
+// validation gate can be exercised without an NPU.
+struct NpuBackend {
+    std::string name;
+    std::string vendor;
+    std::string device;
+    std::string source = "builtin";  // "builtin" or the plugin path
+    bool available = false;
+    bool validated = false;
+    std::string reason;
+    // C ABI, return 0 on success (non-zero makes the caller fall back to CPU).
+    // `gemm_q4` multiplies dequantised 4-bit weights by FP32 activations; a
+    // backend may quantise activations internally but must stay within the
+    // validation tolerance of the double-precision reference.
+    int (*gemm_q4)(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y,
+                   int out_dim, int in_dim, int tokens, int group, int ldy) = nullptr;
+    int (*gemm_f32)(const float* w, const float* x, float* y, int out_dim, int in_dim, int tokens, int ldy) = nullptr;
+};
+
+const std::vector<NpuBackend>& npu_backends();
+bool npu_select(const std::string& name);  // validates the backend before use
+void npu_clear();
+const NpuBackend* npu_active();
+std::string npu_status();
+bool npu_gemm_q4(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y, int out_dim,
+                 int in_dim, int tokens, int group, int ldy);
+bool npu_gemm_f32(const float* w, const float* x, float* y, int out_dim, int in_dim, int tokens, int ldy);
 
 struct BenchRow {
     std::string name;

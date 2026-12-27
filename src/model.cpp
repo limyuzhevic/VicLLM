@@ -102,17 +102,196 @@ ModelConfig config_from_header(const json::Value& header) {
     return cfg;
 }
 
-LlamaRuntime::LlamaRuntime(VicModel* model, int ctx) : model_(model) {
+// ---------------------------------------------------------------- KV store
+void KvStore::configure(int bits, int group, int head_dim) {
+    if (bits != 32 && bits != 16 && bits != 8 && bits != 4) throw VicError("kv bits must be 32, 16, 8 or 4");
+    if (head_dim <= 0) throw VicError("kv store needs a positive head_dim");
+    int g = (bits == 8 || bits == 4) ? group : head_dim;
+    if (g <= 0) g = head_dim;
+    if (head_dim % g != 0) throw VicError("kv group size must divide head_dim");
+    bits_ = bits;
+    group_ = g;
+    head_dim_ = head_dim;
+    groups_ = head_dim / g;
+}
+
+void KvStore::reset(int layers, int kv_heads, int capacity) {
+    layers_ = layers;
+    heads_ = kv_heads;
+    capacity_ = capacity;
+    filled_ = 0;
+    const std::size_t rows = std::size_t(layers) * kv_heads;
+    const std::size_t values = rows * std::size_t(capacity) * head_dim_;
+    const std::size_t scales = rows * std::size_t(capacity) * groups_;
+    k_f32_.assign(bits_ == 32 ? values : 0, 0.0f);
+    v_f32_.assign(bits_ == 32 ? values : 0, 0.0f);
+    k_f16_.assign(bits_ == 16 ? values : 0, 0);
+    v_f16_.assign(bits_ == 16 ? values : 0, 0);
+    k_q8_.assign(bits_ == 8 ? values : 0, 0);
+    v_q8_.assign(bits_ == 8 ? values : 0, 0);
+    k_q4_.assign(bits_ == 4 ? values / 2 : 0, 0);
+    v_q4_.assign(bits_ == 4 ? values / 2 : 0, 0);
+    if (bits_ == 8 || bits_ == 4) {
+        k_scale_.assign(scales, 0);
+        v_scale_.assign(scales, 0);
+    } else {
+        k_scale_.clear();
+        v_scale_.clear();
+    }
+}
+
+void KvStore::ensure(int layers, int kv_heads, int capacity) {
+    if (layers <= layers_ && kv_heads <= heads_ && capacity <= capacity_) return;
+    const int new_capacity = std::max(capacity, capacity_ > 0 ? capacity_ * 2 : capacity);
+    const int old_capacity = capacity_;
+    const int old_layers = layers_;
+    const int old_heads = heads_;
+
+    auto grow = [&](auto& buf, std::size_t new_size, std::size_t row_units) {
+        if (buf.empty()) return;
+        std::decay_t<decltype(buf)> next(new_size, typename std::decay_t<decltype(buf)>::value_type{});
+        for (int l = 0; l < old_layers; ++l) {
+            for (int h = 0; h < old_heads; ++h) {
+                const std::size_t old_base = (std::size_t(l) * old_heads + h) * old_capacity * row_units;
+                const std::size_t new_base = (std::size_t(l) * kv_heads + h) * new_capacity * row_units;
+                std::memcpy(next.data() + new_base, buf.data() + old_base, std::size_t(filled_) * row_units *
+                                                                                sizeof(next[0]));
+            }
+        }
+        buf.swap(next);
+    };
+
+    const std::size_t rows = std::size_t(layers) * kv_heads;
+    const std::size_t values = rows * std::size_t(new_capacity) * head_dim_;
+    const std::size_t scale_units = rows * std::size_t(new_capacity) * groups_;
+    if (bits_ == 32) {
+        grow(k_f32_, values, head_dim_);
+        grow(v_f32_, values, head_dim_);
+    } else if (bits_ == 16) {
+        grow(k_f16_, values, head_dim_);
+        grow(v_f16_, values, head_dim_);
+    } else if (bits_ == 8) {
+        grow(k_q8_, values, head_dim_);
+        grow(v_q8_, values, head_dim_);
+        grow(k_scale_, scale_units, groups_);
+        grow(v_scale_, scale_units, groups_);
+    } else {
+        grow(k_q4_, values / 2, head_dim_ / 2);
+        grow(v_q4_, values / 2, head_dim_ / 2);
+        grow(k_scale_, scale_units, groups_);
+        grow(v_scale_, scale_units, groups_);
+    }
+    layers_ = layers;
+    heads_ = kv_heads;
+    capacity_ = new_capacity;
+}
+
+void KvStore::write_row(int layer, int head, int pos, const float* src, bool is_k) {
+    const std::size_t row = (std::size_t(layer) * heads_ + head) * capacity_ + pos;
+    filled_ = std::max(filled_, pos + 1);
+    if (bits_ == 32) {
+        float* dst = (is_k ? k_f32_ : v_f32_).data() + row * head_dim_;
+        std::memcpy(dst, src, std::size_t(head_dim_) * sizeof(float));
+        return;
+    }
+    if (bits_ == 16) {
+        std::uint16_t* dst = (is_k ? k_f16_ : v_f16_).data() + row * head_dim_;
+        for (int i = 0; i < head_dim_; ++i) dst[i] = float_to_half(src[i]);
+        return;
+    }
+    std::uint16_t* scales = (is_k ? k_scale_ : v_scale_).data() + row * groups_;
+    const int qmax = bits_ == 8 ? 127 : 7;
+    for (int g = 0; g < groups_; ++g) {
+        const float* xb = src + g * group_;
+        float absmax = 0.0f;
+        for (int j = 0; j < group_; ++j) absmax = std::max(absmax, std::fabs(xb[j]));
+        const float s = absmax / float(qmax);
+        const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+        scales[g] = float_to_half(s);
+        if (bits_ == 8) {
+            std::int8_t* qb = (is_k ? k_q8_ : v_q8_).data() + row * head_dim_ + g * group_;
+            for (int j = 0; j < group_; ++j) {
+                long v = std::lrint(xb[j] * inv);
+                v = std::max(long(-qmax), std::min(long(qmax), v));
+                qb[j] = static_cast<std::int8_t>(v);
+            }
+        } else {
+            std::uint8_t* qb = (is_k ? k_q4_ : v_q4_).data() + row * (head_dim_ / 2) + g * (group_ / 2);
+            for (int j = 0; j < group_; j += 2) {
+                auto quant = [&](int idx) -> std::uint8_t {
+                    long v = idx < group_ ? std::lrint(xb[idx] * inv) : 0;
+                    v = std::max(-7L, std::min(7L, v));
+                    return static_cast<std::uint8_t>(v + 8);
+                };
+                qb[j / 2] = static_cast<std::uint8_t>(quant(j) | (quant(j + 1) << 4));
+            }
+        }
+    }
+}
+
+void KvStore::read_row(int layer, int head, int pos, float* dst, bool is_k) const {
+    const std::size_t row = (std::size_t(layer) * heads_ + head) * capacity_ + pos;
+    if (bits_ == 32) {
+        std::memcpy(dst, (is_k ? k_f32_ : v_f32_).data() + row * head_dim_, std::size_t(head_dim_) * sizeof(float));
+        return;
+    }
+    if (bits_ == 16) {
+        const std::uint16_t* src = (is_k ? k_f16_ : v_f16_).data() + row * head_dim_;
+        for (int i = 0; i < head_dim_; ++i) dst[i] = half_to_float(src[i]);
+        return;
+    }
+    const std::uint16_t* scales = (is_k ? k_scale_ : v_scale_).data() + row * groups_;
+    if (bits_ == 8) {
+        const std::int8_t* qb = (is_k ? k_q8_ : v_q8_).data() + row * head_dim_;
+        for (int g = 0; g < groups_; ++g) {
+            const float s = half_to_float(scales[g]);
+            for (int j = 0; j < group_; ++j) dst[g * group_ + j] = float(qb[g * group_ + j]) * s;
+        }
+    } else {
+        const std::uint8_t* qb = (is_k ? k_q4_ : v_q4_).data() + row * (head_dim_ / 2);
+        for (int g = 0; g < groups_; ++g) {
+            const float s = half_to_float(scales[g]);
+            for (int j = 0; j < group_; j += 2) {
+                const std::uint8_t byte = qb[g * (group_ / 2) + j / 2];
+                dst[g * group_ + j] = float(int(byte & 0x0F) - 8) * s;
+                dst[g * group_ + j + 1] = float(int(byte >> 4) - 8) * s;
+            }
+        }
+    }
+}
+
+void KvStore::write_k(int layer, int head, int pos, const float* src) { write_row(layer, head, pos, src, true); }
+void KvStore::write_v(int layer, int head, int pos, const float* src) { write_row(layer, head, pos, src, false); }
+void KvStore::read_k(int layer, int head, int pos, float* dst) const { read_row(layer, head, pos, dst, true); }
+void KvStore::read_v(int layer, int head, int pos, float* dst) const { read_row(layer, head, pos, dst, false); }
+
+const float* KvStore::k_row(int layer, int head, int pos) const {
+    return k_f32_.data() + ((std::size_t(layer) * heads_ + head) * capacity_ + pos) * head_dim_;
+}
+const float* KvStore::v_row(int layer, int head, int pos) const {
+    return v_f32_.data() + ((std::size_t(layer) * heads_ + head) * capacity_ + pos) * head_dim_;
+}
+
+std::uint64_t KvStore::bytes() const {
+    std::uint64_t n = 0;
+    n += k_f32_.size() * sizeof(float) + v_f32_.size() * sizeof(float);
+    n += k_f16_.size() * sizeof(std::uint16_t) + v_f16_.size() * sizeof(std::uint16_t);
+    n += k_q8_.size() * sizeof(std::int8_t) + v_q8_.size() * sizeof(std::int8_t);
+    n += k_q4_.size() + v_q4_.size();
+    n += (k_scale_.size() + v_scale_.size()) * sizeof(std::uint16_t);
+    return n;
+}
+
+LlamaRuntime::LlamaRuntime(VicModel* model, int ctx, const KvOptions& kv) : model_(model) {
     if (model == nullptr) throw VicError("LlamaRuntime needs an open .vic model");
     cfg_ = config_from_header(model->header());
     ctx_ = (ctx > 0) ? std::min(ctx, cfg_.max_ctx) : std::min(2048, cfg_.max_ctx);
     if (ctx_ <= 0) throw VicError("invalid context length");
 
     const int hd = cfg_.head_dim;
+    kv_.configure(kv.bits, kv.group, hd);
     kv_capacity_ = std::min(ctx_, 64);
-    const std::size_t cache_elems = std::size_t(cfg_.num_layers) * cfg_.num_kv_heads * kv_capacity_ * hd;
-    k_cache_.assign(cache_elems, 0.0f);
-    v_cache_.assign(cache_elems, 0.0f);
+    kv_.reset(cfg_.num_layers, cfg_.num_kv_heads, kv_capacity_);
 
     const int half = hd / 2;
     rope_cos_.resize(std::size_t(ctx_) * half);
@@ -177,20 +356,7 @@ void LlamaRuntime::ensure_kv_capacity(int needed) {
     if (needed <= kv_capacity_) return;
     int capacity = kv_capacity_;
     while (capacity < needed) capacity = std::min(ctx_, capacity * 2);
-    const int hd = cfg_.head_dim;
-    const int nkv = cfg_.num_kv_heads;
-    std::vector<float> k_new(std::size_t(cfg_.num_layers) * nkv * capacity * hd, 0.0f);
-    std::vector<float> v_new(k_new.size(), 0.0f);
-    for (int l = 0; l < cfg_.num_layers; ++l) {
-        for (int h = 0; h < nkv; ++h) {
-            const std::size_t old_base = ((std::size_t(l) * nkv + h) * kv_capacity_) * hd;
-            const std::size_t new_base = ((std::size_t(l) * nkv + h) * capacity) * hd;
-            std::memcpy(k_new.data() + new_base, k_cache_.data() + old_base, std::size_t(pos_) * hd * sizeof(float));
-            std::memcpy(v_new.data() + new_base, v_cache_.data() + old_base, std::size_t(pos_) * hd * sizeof(float));
-        }
-    }
-    k_cache_.swap(k_new);
-    v_cache_.swap(v_new);
+    kv_.ensure(cfg_.num_layers, cfg_.num_kv_heads, capacity);
     kv_capacity_ = capacity;
 }
 
@@ -223,22 +389,31 @@ void LlamaRuntime::attention(int layer, const float* q, int n, float* out) const
     const int total = pos_ + n;
     const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(hd));
 
+    const bool kvq = kv_.quantized();
     VIC_PARALLEL
     {
     std::vector<float> scores(static_cast<std::size_t>(total));
+    // Dequantisation scratch for quantised KV rows: [k row | v row].
+    std::vector<float> kvbuf(kvq ? std::size_t(2 * hd) : 0);
     VIC_OMP_FOR
     for (int t = 0; t < n; ++t) {
         float* orow = out + std::size_t(t) * nh * hd;
         for (int h = 0; h < nh; ++h) {
             const float* qv = q + (std::size_t(t) * nh + h) * hd;
             const int kvh = h / group;
-            const float* kbase = k_cache_.data() + ((std::size_t(layer) * nkv + kvh) * kv_capacity_) * hd;
-            const float* vbase = v_cache_.data() + ((std::size_t(layer) * nkv + kvh) * kv_capacity_) * hd;
+            const float* kbase = kvq ? nullptr
+                                     : kv_.k_row(layer, kvh, 0);
+            const float* vbase = kvq ? nullptr
+                                     : kv_.v_row(layer, kvh, 0);
             const int limit = pos_ + t + 1;
 
             float max_score = -std::numeric_limits<float>::infinity();
             for (int j = 0; j < limit; ++j) {
-                const float* kj = kbase + std::size_t(j) * hd;
+                const float* kj = kbase ? kbase + std::size_t(j) * hd : nullptr;
+                if (kvq) {
+                    kv_.read_k(layer, kvh, j, kvbuf.data());
+                    kj = kvbuf.data();
+                }
                 float acc = 0.0f;
                 for (int d = 0; d < hd; ++d) acc += qv[d] * kj[d];
                 scores[std::size_t(j)] = acc * inv_sqrt;
@@ -255,7 +430,11 @@ void LlamaRuntime::attention(int layer, const float* q, int n, float* out) const
             for (int d = 0; d < hd; ++d) o[d] = 0.0f;
             for (int j = 0; j < limit; ++j) {
                 const float p = scores[std::size_t(j)] * inv_sum;
-                const float* vj = vbase + std::size_t(j) * hd;
+                const float* vj = vbase ? vbase + std::size_t(j) * hd : nullptr;
+                if (kvq) {
+                    kv_.read_v(layer, kvh, j, kvbuf.data() + hd);
+                    vj = kvbuf.data() + hd;
+                }
                 for (int d = 0; d < hd; ++d) o[d] += p * vj[d];
             }
         }
@@ -291,7 +470,7 @@ void LlamaRuntime::forward(const std::int32_t* ids, int n, float* logits, bool a
     scratch_bytes_ = (x_.size() + h_.size() + q_.size() + k_.size() + v_.size() + attn_.size() + proj_.size() +
                       gate_.size() + up_.size() + act_.size()) *
                          sizeof(float) +
-                     k_cache_.size() * sizeof(float) * 2 + rope_cos_.size() * sizeof(float) * 2;
+                     kv_.bytes() + rope_cos_.size() * sizeof(float) * 2;
 
     model_->embedding_rows("model.embed_tokens.weight", ids, n, x_.data());
 
@@ -310,9 +489,8 @@ void LlamaRuntime::forward(const std::int32_t* ids, int n, float* logits, bool a
         for (int t = 0; t < n; ++t) {
             for (int kh = 0; kh < nkv; ++kh) {
                 const std::size_t src = (std::size_t(t) * nkv + kh) * hd;
-                const std::size_t dst = ((std::size_t(l) * nkv + kh) * kv_capacity_ + pos_ + t) * hd;
-                std::memcpy(k_cache_.data() + dst, k_.data() + src, std::size_t(hd) * sizeof(float));
-                std::memcpy(v_cache_.data() + dst, v_.data() + src, std::size_t(hd) * sizeof(float));
+                kv_.write_k(l, kh, pos_ + t, k_.data() + src);
+                kv_.write_v(l, kh, pos_ + t, v_.data() + src);
             }
         }
 

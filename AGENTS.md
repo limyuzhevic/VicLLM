@@ -37,8 +37,12 @@ determinism, context overflow.
 | `src/ax/ax.*` | Vic-AX scheduler: CPU detection, tier validation, precision, threads, microbench |
 | `src/ax/kernels.cpp` | scalar / AVX2 / AVX-512 / VNNI kernels (GCC target attributes) |
 | `src/ax/ax_gpu.cpp` | OpenCL GPU backend behind `AX_GPU=1`, dlopen + self-test |
+| `src/ax/ax_npu.cpp` | NPU plugin ABI (`vic_npu_query`), loader, fp64 validation gate, built-in `cpu-reference`/`cpu-vector` backends |
 | `src/main.cpp` | `vic` CLI |
 | `docs/FORMAT.md` | frozen v1 byte layout |
+| `docs/AX_PHASE2.md` | prefill/blocked-GEMM/KV-quant/NPU measurements and methodology |
+| `bench/run_phase2.sh` | prefill matrix, cross-tier and KV sweeps -> `bench/results/` |
+| `bench/run_arch_matrix.sh` | builds+tests portable / x86-64-v2 / v3 / native binaries |
 
 ## Invariants that are easy to break
 
@@ -99,8 +103,8 @@ determinism, context overflow.
 Reference numbers on this container (2 physical cores / 4 threads): q4 87.3 MiB
 / q8 137.9 MiB / f16 258.1 MiB for SmolLM-135M; perplexity 35.69 / 28.96 / 28.99
 with fp32 precision, +0.09 (q8) / +0.16 (q4) with the default int8 W8A8 path.
-Decode is 117-126 tok/s (q4/q8) and prefill 138-214 tok/s after Vic-AX, versus
-21.5 / 35 before. f16 logits match `transformers` to 4.7e-5; fp32 fused logits
+Decode is 117-126 tok/s (q4/q8) and prefill 138-225 tok/s after Vic-AX phase 2,
+versus 21.5 / 35 before. f16 logits match `transformers` to 4.7e-5; fp32 fused logits
 match the dequantised cache path to 7e-6. q4 on a 135M model visibly degrades
 greedy chat; q8 is the CLI default for that reason. Update the README table if
 these change materially.
@@ -111,6 +115,12 @@ these change materially.
   `PascalCase` types, `kConstant` constants.
 * Comments explain non-obvious invariants only; no change logs.
 * Prefer `VIC_PARALLEL_FOR` / `VIC_PARALLEL` macros (OpenMP optional builds).
+* Kernels live in `src/ax/kernels.cpp` inside `namespace {}` blocks with GCC
+  target attributes; do **not** use lambdas that capture vector types there
+  (GCC warns about ABI changes for non-target-attributed lambda bodies) and keep
+  every new slot validated against `scalar_kernels()` in `ax.cpp`.
+* Any new accelerated path (CPU tier, GPU, NPU plugin) must be validated before
+  use and must fall back rather than return wrong numbers.
 * Error taxonomy: `NotAVicModelError`, `UnsupportedModelError`,
   `CorruptModelError`, `RuntimeLockError`, base `VicError`. CLI exit codes:
   2 not-a-vic, 3 runtime lock, 4 unsupported, 5 corrupt, 1 other.

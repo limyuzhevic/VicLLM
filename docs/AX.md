@@ -119,3 +119,10 @@ dequantised reference logits to `7e-6`.
 * AVX-512 is used for f32 math; VNNI only for int8. There is no AVX-512 int8
   fallback without VNNI (AVX2 covers q4).
 * The GPU backend is not validated on hardware in this repository.
+
+## Phase 2
+
+The wide prefill kernels (two groups per `vpdpbusd`, four tokens per weight
+load), the token-blocked float GEMM, the quantised KV cache and the NPU plugin
+interface are documented, with measurements and methodology, in
+[AX_PHASE2.md](AX_PHASE2.md).

@@ -1,0 +1,120 @@
+=== ARCH='portable' (BUILD=build/arch1) ===
+7467/7467 checks passed
+features  : avx2 fma avx512f avx512bw avx512vl avx512vnni avx512bf16
+selected  : avx512-vnni (avx512-vnni)
+precision : int8 W8A8
+build     : 14.2.0, optimized, arch 
+npu       : none (2 validated of 2 discovered)
+    scalar : available
+    avx2 : available
+    avx512 : available
+  * avx512-vnni : available, validated
+npu backends:
+  cpu-reference   vic         scalar C++ (oracle)               validated
+  cpu-vector      vic         selected CPU tier: avx512-vnni    validated
+  scalar q4 gemm t8                        1.7    0.000000
+  scalar f32 gemm-blocked t8               6.6    0.000000
+  avx2 q4 gemm-wide t8                    20.8    0.000000
+  avx2 f32 gemm-blocked t8                43.1    0.000004
+  avx512 f32 gemm-blocked t8              41.6    0.000004
+  avx512-vnni q4 gemm t8                  20.0    0.000000
+  avx512-vnni q4 gemm-wide t8             25.8    0.000000
+  avx512-vnni q8 gemm-wide t8             30.9    0.000000
+  avx512-vnni f32 gemm-blocked t8         42.1    0.000004
+
+=== ARCH='-march=x86-64' (BUILD=build/arch2) ===
+7467/7467 checks passed
+features  : avx2 fma avx512f avx512bw avx512vl avx512vnni avx512bf16
+selected  : avx512-vnni (avx512-vnni)
+precision : int8 W8A8
+build     : 14.2.0, optimized, arch -march=x86-64
+npu       : none (2 validated of 2 discovered)
+    scalar : available
+    avx2 : available
+    avx512 : available
+  * avx512-vnni : available, validated
+npu backends:
+  cpu-reference   vic         scalar C++ (oracle)               validated
+  cpu-vector      vic         selected CPU tier: avx512-vnni    validated
+  scalar q4 gemm t8                        2.0    0.000000
+  scalar f32 gemm-blocked t8               5.5    0.000000
+  avx2 q4 gemm-wide t8                    12.5    0.000000
+  avx2 f32 gemm-blocked t8                22.6    0.000004
+  avx512 f32 gemm-blocked t8              22.6    0.000004
+  avx512-vnni q4 gemm t8                  11.9    0.000000
+  avx512-vnni q4 gemm-wide t8             18.2    0.000000
+  avx512-vnni q8 gemm-wide t8             20.3    0.000000
+  avx512-vnni f32 gemm-blocked t8         22.6    0.000004
+
+=== ARCH='-march=x86-64-v2' (BUILD=build/arch3) ===
+7467/7467 checks passed
+features  : avx2 fma avx512f avx512bw avx512vl avx512vnni avx512bf16
+selected  : avx512-vnni (avx512-vnni)
+precision : int8 W8A8
+build     : 14.2.0, optimized, arch -march=x86-64-v2
+npu       : none (2 validated of 2 discovered)
+    scalar : available
+    avx2 : available
+    avx512 : available
+  * avx512-vnni : available, validated
+npu backends:
+  cpu-reference   vic         scalar C++ (oracle)               validated
+  cpu-vector      vic         selected CPU tier: avx512-vnni    validated
+  scalar q4 gemm t8                        2.2    0.000000
+  scalar f32 gemm-blocked t8               5.5    0.000000
+  avx2 q4 gemm-wide t8                    11.7    0.000000
+  avx2 f32 gemm-blocked t8                30.4    0.000004
+  avx512 f32 gemm-blocked t8              30.5    0.000004
+  avx512-vnni q4 gemm t8                   8.5    0.000000
+  avx512-vnni q4 gemm-wide t8             18.0    0.000000
+  avx512-vnni q8 gemm-wide t8             19.0    0.000000
+  avx512-vnni f32 gemm-blocked t8         27.5    0.000004
+
+=== ARCH='-march=x86-64-v3' (BUILD=build/arch4) ===
+7467/7467 checks passed
+features  : avx2 fma avx512f avx512bw avx512vl avx512vnni avx512bf16
+selected  : avx512-vnni (avx512-vnni)
+precision : int8 W8A8
+build     : 14.2.0, optimized, arch -march=x86-64-v3
+npu       : none (2 validated of 2 discovered)
+    scalar : available
+    avx2 : available
+    avx512 : available
+  * avx512-vnni : available, validated
+npu backends:
+  cpu-reference   vic         scalar C++ (oracle)               validated
+  cpu-vector      vic         selected CPU tier: avx512-vnni    validated
+  scalar q4 gemm t8                        2.2    0.000000
+  scalar f32 gemm-blocked t8               2.1    0.000000
+  avx2 q4 gemm-wide t8                    12.8    0.000000
+  avx2 f32 gemm-blocked t8                30.8    0.000004
+  avx512 f32 gemm-blocked t8              30.7    0.000004
+  avx512-vnni q4 gemm t8                  12.2    0.000000
+  avx512-vnni q4 gemm-wide t8             18.7    0.000000
+  avx512-vnni q8 gemm-wide t8             20.8    0.000000
+  avx512-vnni f32 gemm-blocked t8         30.8    0.000004
+
+=== ARCH='-march=native' (BUILD=build/arch5) ===
+7467/7467 checks passed
+features  : avx2 fma avx512f avx512bw avx512vl avx512vnni avx512bf16
+selected  : avx512-vnni (avx512-vnni)
+precision : int8 W8A8
+build     : 14.2.0, optimized, arch -march=native
+npu       : none (2 validated of 2 discovered)
+    scalar : available
+    avx2 : available
+    avx512 : available
+  * avx512-vnni : available, validated
+npu backends:
+  cpu-reference   vic         scalar C++ (oracle)               validated
+  cpu-vector      vic         selected CPU tier: avx512-vnni    validated
+  scalar q4 gemm t8                        1.5    0.000000
+  scalar f32 gemm-blocked t8               2.1    0.000000
+  avx2 q4 gemm-wide t8                    11.8    0.000000
+  avx2 f32 gemm-blocked t8                28.0    0.000004
+  avx512 f32 gemm-blocked t8              31.3    0.000004
+  avx512-vnni q4 gemm t8                  11.2    0.000000
+  avx512-vnni q4 gemm-wide t8             16.2    0.000000
+  avx512-vnni q8 gemm-wide t8             17.8    0.000000
+  avx512-vnni f32 gemm-blocked t8         29.3    0.000004
+

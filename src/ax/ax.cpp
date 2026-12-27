@@ -185,6 +185,49 @@ bool validate(const Kernels& k, std::string* reason) {
         }
     }
 
+    // Batched prefill kernels: blocked f32 GEMM and the wide int8 GEMM. Token
+    // counts 1 and 5 exercise the 4-token block and the scalar tail.
+    {
+        std::vector<float> wf(static_cast<std::size_t>(out_dim) * in_dim);
+        for (auto& v : wf) v = rand_float();
+        std::vector<float> xb(5 * static_cast<std::size_t>(in_dim));
+        for (auto& v : xb) v = rand_float() * 2.0f;
+        std::vector<float> yb(5 * static_cast<std::size_t>(out_dim)), yr(yb.size());
+
+        scalar_kernels().gemm_f32(wf.data(), xb.data(), yr.data(), out_dim, in_dim, 5, out_dim);
+        if (k.gemm_f32_blocked != nullptr) {
+            k.gemm_f32_blocked(wf.data(), xb.data(), yb.data(), out_dim, in_dim, 5, out_dim);
+            if (!max_abs_ok(yb, yr, 2e-4)) {
+                *reason = "f32 blocked gemm mismatch";
+                return false;
+            }
+        }
+        if (k.gemm_q4_int8_wide != nullptr) {
+            for (int tokens : {1, 5}) {
+                scalar_kernels().gemm_q4_int8(q4.data(), q4_scales.data(), xb.data(), yr.data(), out_dim, in_dim,
+                                              tokens, group, out_dim);
+                k.gemm_q4_int8_wide(q4.data(), q4_scales.data(), xb.data(), yb.data(), out_dim, in_dim, tokens,
+                                    group, out_dim);
+                if (!max_abs_ok(yb, yr, 1e-4)) {
+                    *reason = "q4 wide gemm mismatch";
+                    return false;
+                }
+            }
+        }
+        if (k.gemm_q8_int8_wide != nullptr) {
+            for (int tokens : {1, 5}) {
+                scalar_kernels().gemm_q8_int8(q8.data(), q8s16.data(), xb.data(), yr.data(), out_dim, in_dim,
+                                              tokens, group, out_dim);
+                k.gemm_q8_int8_wide(q8.data(), q8s16.data(), xb.data(), yb.data(), out_dim, in_dim, tokens, group,
+                                    out_dim);
+                if (!max_abs_ok(yb, yr, 1e-4)) {
+                    *reason = "q8 wide gemm mismatch";
+                    return false;
+                }
+            }
+        }
+    }
+
     if (k.rmsnorm != nullptr) {
         std::vector<float> weight(static_cast<std::size_t>(in_dim), 1.0f);
         std::vector<float> out_ref(static_cast<std::size_t>(in_dim)), out_got(out_ref.size());
@@ -360,6 +403,14 @@ bool set_precision_by_name(const std::string& name) {
     return false;
 }
 
+bool wide_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("VIC_AX_WIDE");
+        return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+    }();
+    return enabled;
+}
+
 int threads() {
     ensure_init();
     return omp_get_max_threads();
@@ -367,6 +418,26 @@ int threads() {
 
 void set_threads(int n) {
     omp_set_num_threads(std::max(1, n));
+}
+
+std::string build_info() {
+    std::ostringstream out;
+#ifdef __VERSION__
+    out << __VERSION__;
+#else
+    out << "unknown compiler";
+#endif
+#ifdef __OPTIMIZE__
+    out << ", optimized";
+#else
+    out << ", unoptimized";
+#endif
+#ifdef VIC_ARCH
+    out << ", arch " << VIC_ARCH;
+#else
+    out << ", arch default";
+#endif
+    return out.str();
 }
 
 std::string summary() {
@@ -386,6 +457,8 @@ std::string summary() {
     out << "\n";
     out << "selected  : " << isa_name(g_isa) << " (" << kernels().name << ")\n";
     out << "precision : " << (precision() == Precision::Int8 ? "int8 W8A8" : "fp32") << "\n";
+    out << "build     : " << build_info() << "\n";
+    out << "npu       : " << npu_status() << "\n";
     out << "gpu       : " << gpu_status().api << " - " << gpu_status().reason << "\n";
     for (const Kernels* k : all_kernels()) {
         const int idx = static_cast<int>(k->isa);
@@ -455,6 +528,90 @@ std::vector<BenchRow> microbench(int out_dim, int in_dim, int group, int reps) {
             rows.push_back(r2);
         }
     }
+
+    // Prefill kernels: 8 prompt tokens at once. The plain path processes one
+    // token per parallel sweep; the wide/blocked path reuses each weight load
+    // for four tokens.
+    {
+        const int tokens = 8;
+        std::vector<float> xb(static_cast<std::size_t>(tokens) * in_dim);
+        for (auto& v : xb) v = rand_float();
+        std::vector<float> yb(static_cast<std::size_t>(tokens) * out_dim), yr(yb.size());
+        std::vector<float> wf(static_cast<std::size_t>(out_dim) * in_dim);
+        for (auto& v : wf) v = rand_float();
+
+        for (const Kernels* k : all_kernels()) {
+            if (!cpu_supports(k->isa)) continue;
+            std::string reason;
+            if (!validate(*k, &reason)) continue;
+            auto time_it = [&](auto fn) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < reps; ++r) fn();
+                return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            };
+            const double macs = double(tokens) * out_dim * in_dim * reps / 1e9;
+
+            if (k->gemm_q4_int8 != nullptr) {
+                scalar_kernels().gemm_q4_int8(q4.data(), q4s.data(), xb.data(), yr.data(), out_dim, in_dim, tokens,
+                                              group, out_dim);
+                BenchRow row;
+                row.name = std::string(k->name) + " q4 gemm t8";
+                row.gmacs = macs / time_it([&] {
+                    k->gemm_q4_int8(q4.data(), q4s.data(), xb.data(), yb.data(), out_dim, in_dim, tokens, group,
+                                    out_dim);
+                });
+                double err = 0.0;
+                for (std::size_t i = 0; i < yb.size(); ++i) err = std::max(err, std::fabs(double(yb[i] - yr[i])));
+                row.max_error = err;
+                row.ok = err < 1e-3;
+                rows.push_back(row);
+            }
+            if (k->gemm_q4_int8_wide != nullptr) {
+                scalar_kernels().gemm_q4_int8(q4.data(), q4s.data(), xb.data(), yr.data(), out_dim, in_dim, tokens,
+                                              group, out_dim);
+                BenchRow row;
+                row.name = std::string(k->name) + " q4 gemm-wide t8";
+                row.gmacs = macs / time_it([&] {
+                    k->gemm_q4_int8_wide(q4.data(), q4s.data(), xb.data(), yb.data(), out_dim, in_dim, tokens, group,
+                                         out_dim);
+                });
+                double err = 0.0;
+                for (std::size_t i = 0; i < yb.size(); ++i) err = std::max(err, std::fabs(double(yb[i] - yr[i])));
+                row.max_error = err;
+                row.ok = err < 1e-3;
+                rows.push_back(row);
+            }
+            if (k->gemm_q8_int8_wide != nullptr) {
+                scalar_kernels().gemm_q8_int8(q8.data(), q8s.data(), xb.data(), yr.data(), out_dim, in_dim, tokens,
+                                              group, out_dim);
+                BenchRow row;
+                row.name = std::string(k->name) + " q8 gemm-wide t8";
+                row.gmacs = macs / time_it([&] {
+                    k->gemm_q8_int8_wide(q8.data(), q8s.data(), xb.data(), yb.data(), out_dim, in_dim, tokens, group,
+                                         out_dim);
+                });
+                double err = 0.0;
+                for (std::size_t i = 0; i < yb.size(); ++i) err = std::max(err, std::fabs(double(yb[i] - yr[i])));
+                row.max_error = err;
+                row.ok = err < 1e-3;
+                rows.push_back(row);
+            }
+            if (k->gemm_f32_blocked != nullptr) {
+                scalar_kernels().gemm_f32(wf.data(), xb.data(), yr.data(), out_dim, in_dim, tokens, out_dim);
+                BenchRow row;
+                row.name = std::string(k->name) + " f32 gemm-blocked t8";
+                row.gmacs = macs / time_it([&] {
+                    k->gemm_f32_blocked(wf.data(), xb.data(), yb.data(), out_dim, in_dim, tokens, out_dim);
+                });
+                double err = 0.0;
+                for (std::size_t i = 0; i < yb.size(); ++i) err = std::max(err, std::fabs(double(yb[i] - yr[i])));
+                row.max_error = err;
+                row.ok = err < 1e-3;
+                rows.push_back(row);
+            }
+        }
+    }
+
     return rows;
 }
 

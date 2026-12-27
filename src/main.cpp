@@ -91,12 +91,16 @@ void usage() {
         "  compare  A.vic B.vic       Compare logits / greedy output of two models\n"
         "  perplex  FILE --file TEXT  Score text: loss and perplexity\n"
         "  logits   FILE --prompt T   Top-k next-token logits (debug/validation)\n"
-        "  ax                         Show Vic-AX capabilities; --bench for a microbenchmark\n"
+        "  ax [FILE]                  Vic-AX capabilities; with FILE, cross-tier accuracy/speed\n"
+        "  kv       FILE              KV-cache quantisation study (f32/f16/q8/q4, groups)\n"
         "\n"
         "global options:\n"
         "  --isa NAME                force kernel tier: scalar|avx2|avx512|vnni|auto\n"
         "  --precision NAME          int8|fp32|auto (int8 = W8A8 decode)\n"
-        "  --threads N               worker threads (default: all cores)\n"
+        "  --threads N               worker threads (default: physical cores)\n"
+        "  --npu NAME                use a validated NPU backend (cpu-vector, cpu-reference, plugin)\n"
+        "  --kv-quant f32|f16|q8|q4  KV-cache precision (default f32)\n"
+        "  --kv-group N              KV group size for q8/q4 (default 32)\n"
         "  --key K / --key-env VAR   signing key (default $VIC_SIGNING_KEY)\n"
         "  --require-signed          refuse unsigned .vic files\n"
         "  --no-crc                  skip per-tensor CRC (faster load)\n"
@@ -116,6 +120,17 @@ void usage() {
         "  --system TEXT   system message used by --chat\n"
         "  --stream        print tokens as they are produced\n"
         "  --stats         print timing to stderr\n"
+        "\n"
+        "bench options:\n"
+        "  -n N            generated tokens (default 64)\n"
+        "  --prompt-len N  repeat the prompt to N tokens (prefill sizing)\n"
+        "  --runs N        repetitions, best pass reported (default 3)\n"
+        "  --json          one-line JSON with throughput, KV bytes and peak RSS\n"
+        "\n"
+        "kv options:\n"
+        "  --prompt-len N  prompt length (default 128)\n"
+        "  --modes LIST    f32,f16,q8,q4 (default all)\n"
+        "  --groups LIST   KV group sizes for q8/q4 (default 16,32,64)\n"
         "\n"
         "convert options:\n"
         "  --quant q4|q8|f16   matrix scheme (default q8; q4 is ~3x smaller but lossier on small models)\n"
@@ -152,6 +167,47 @@ OpenOptions open_options(const Args& args) {
     }
     opts.require_signed = args.has("require-signed");
     return opts;
+}
+
+// --kv-quant f32|f16|q8|q4 plus --kv-group N
+KvOptions kv_options(const Args& args) {
+    KvOptions kv;
+    const std::string mode = args.get("kv-quant", "f32");
+    if (mode == "f32" || mode == "32") kv.bits = 32;
+    else if (mode == "f16" || mode == "16") kv.bits = 16;
+    else if (mode == "q8" || mode == "8" || mode == "int8") kv.bits = 8;
+    else if (mode == "q4" || mode == "4" || mode == "int4") kv.bits = 4;
+    else throw VicError("unknown --kv-quant '" + mode + "' (use f32, f16, q8 or q4)");
+    kv.group = static_cast<int>(args.get_int("kv-group", 32));
+    return kv;
+}
+
+// Repeats the prompt token ids until at least `want` tokens, then truncates.
+std::vector<std::int32_t> build_ids(const Tokenizer& tokenizer, const std::string& prompt, long long want) {
+    std::vector<std::int32_t> ids = tokenizer.encode(prompt);
+    if (ids.empty()) throw VicError("prompt tokenised to nothing");
+    if (want <= 0 || static_cast<long long>(ids.size()) >= want) {
+        if (want > 0) ids.resize(static_cast<std::size_t>(want));
+        return ids;
+    }
+    const std::vector<std::int32_t> seed = ids;
+    while (static_cast<long long>(ids.size()) < want) {
+        ids.insert(ids.end(), seed.begin(), seed.end());
+    }
+    ids.resize(static_cast<std::size_t>(want));
+    return ids;
+}
+
+std::uint64_t peak_rss_bytes() {
+    std::ifstream in("/proc/self/status");
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("VmHWM:", 0) == 0) {
+            const std::size_t kb = std::strtoull(line.c_str() + 6, nullptr, 10);
+            return static_cast<std::uint64_t>(kb) * 1024;
+        }
+    }
+    return 0;
 }
 
 std::string fmt_count(std::uint64_t n) {
@@ -347,7 +403,7 @@ int cmd_run(const Args& args) {
     sample.seed = static_cast<std::uint64_t>(args.get_int("seed", static_cast<long long>(sample.seed)));
 
     const int ctx = static_cast<int>(args.get_int("ctx", 2048));
-    LlamaRuntime runtime(model.get(), ctx);
+    LlamaRuntime runtime(model.get(), ctx, kv_options(args));
     const bool stream = args.has("stream");
     std::string output;
     auto on_token = [&](std::int32_t id, const std::string&) {
@@ -376,20 +432,178 @@ int cmd_run(const Args& args) {
 
 int cmd_ax(const Args& args) {
     std::cout << "VIC Acceleration Engine (vic-AX)\n\n" << ax::summary();
+    const auto backends = ax::npu_backends();
+    if (!backends.empty()) {
+        std::cout << "\nnpu backends:\n";
+        for (const auto& b : backends) {
+            std::cout << "  " << std::left << std::setw(16) << b.name << std::setw(12) << b.vendor << std::setw(34)
+                      << b.device << (b.validated ? "validated" : "rejected: " + b.reason) << "\n";
+        }
+    }
     if (args.has("bench")) {
         const int out_dim = static_cast<int>(args.get_int("out", 1024));
         const int in_dim = static_cast<int>(args.get_int("in", 1024));
         const int reps = static_cast<int>(args.get_int("runs", 20));
         const auto rows = ax::microbench(out_dim, in_dim, 32, reps);
         std::cout << "\nmicrobench " << out_dim << "x" << in_dim << " (best of " << reps << "):\n";
-        std::cout << "  " << std::left << std::setw(22) << "kernel" << std::right << std::setw(12) << "GMAC/s"
+        std::cout << "  " << std::left << std::setw(32) << "kernel" << std::right << std::setw(12) << "GMAC/s"
                   << std::setw(12) << "max err" << "\n";
         for (const auto& row : rows) {
-            std::cout << "  " << std::left << std::setw(22) << row.name << std::right << std::setw(12)
+            std::cout << "  " << std::left << std::setw(32) << row.name << std::right << std::setw(12)
                       << std::fixed << std::setprecision(1) << row.gmacs << std::setw(12) << std::setprecision(6)
                       << row.max_error << (row.ok ? "" : "  MISMATCH") << "\n";
         }
     }
+    return 0;
+}
+
+int cmd_kv(const Args& args) {
+    if (args.positional.empty()) throw VicError("kv needs a .vic file");
+    auto model = VicModel::open(args.positional[0], open_options(args));
+    Tokenizer tokenizer = Tokenizer::from_header(model->header());
+    const std::string prompt = args.get("prompt", "The quick brown fox jumps over the lazy dog. ");
+    const std::vector<std::int32_t> ids = build_ids(tokenizer, prompt, args.get_int("prompt-len", 128));
+    const int gen = static_cast<int>(args.get_int("n", 16));
+    const int ctx = static_cast<int>(ids.size()) + gen;
+
+    std::vector<std::string> modes;
+    {
+        std::stringstream ss(args.get("modes", "f32,f16,q8,q4"));
+        std::string item;
+        while (std::getline(ss, item, ',')) modes.push_back(item);
+    }
+    std::vector<int> groups;
+    {
+        std::stringstream ss(args.get("groups", "16,32,64"));
+        std::string item;
+        while (std::getline(ss, item, ',')) groups.push_back(std::atoi(item.c_str()));
+    }
+
+    const int vocab = config_from_header(model->header()).vocab_size;
+    std::vector<float> ref_logits(static_cast<std::size_t>(vocab > 0 ? vocab : 1), 0.0f);
+    {
+        LlamaRuntime rt(model.get(), ctx, KvOptions{});
+        rt.forward(ids.data(), static_cast<int>(ids.size()), ref_logits.data());
+    }
+
+    std::cout << "kv-quant study: " << model->path() << ", prompt " << ids.size() << " tokens, " << gen
+              << " generated, ctx " << ctx << "\n";
+    std::cout << "engine: isa " << ax::isa_name(ax::selected_isa()) << ", precision "
+              << (ax::precision() == ax::Precision::Int8 ? "int8" : "fp32") << ", threads " << ax::threads()
+              << "\n\n";
+    std::printf("%-5s %6s %10s %13s %13s %10s %10s %6s\n", "mode", "group", "kv MiB", "prefill tok/s",
+                "decode tok/s", "cos", "max|d|", "top1");
+
+    auto run_mode = [&](const std::string& mode, int group) {
+        KvOptions kv;
+        if (mode == "f32") kv.bits = 32;
+        else if (mode == "f16") kv.bits = 16;
+        else if (mode == "q8") kv.bits = 8;
+        else if (mode == "q4") kv.bits = 4;
+        else return;
+        kv.group = group;
+
+        LlamaRuntime rt(model.get(), ctx, kv);
+        std::vector<float> logits(static_cast<std::size_t>(vocab));
+        const auto t0 = std::chrono::steady_clock::now();
+        rt.forward(ids.data(), static_cast<int>(ids.size()), logits.data());
+        const double prefill_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+        double dot = 0.0, na = 0.0, nb = 0.0, maxd = 0.0;
+        int top_ref = 0, top_got = 0;
+        for (int i = 0; i < vocab; ++i) {
+            dot += double(ref_logits[std::size_t(i)]) * logits[std::size_t(i)];
+            na += double(ref_logits[std::size_t(i)]) * ref_logits[std::size_t(i)];
+            nb += double(logits[std::size_t(i)]) * logits[std::size_t(i)];
+            maxd = std::max(maxd, double(std::fabs(logits[std::size_t(i)] - ref_logits[std::size_t(i)])));
+            if (ref_logits[std::size_t(i)] > ref_logits[std::size_t(top_ref)]) top_ref = i;
+            if (logits[std::size_t(i)] > logits[std::size_t(top_got)]) top_got = i;
+        }
+        const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 1.0;
+        const double kv_mib = double(rt.kv_bytes()) / (1024.0 * 1024.0);
+
+        rt.reset();
+        SampleOptions so;
+        so.max_new_tokens = gen;
+        so.temperature = 0.0f;
+        GenerationStats st;
+        rt.generate(ids, so, nullptr, &st);
+        std::printf("%-5s %6d %10.2f %13.1f %13.1f %10.6f %10.4f %6s\n", mode.c_str(), group, kv_mib,
+                    ids.size() / prefill_s, st.tokens_per_second, cos, maxd, top_ref == top_got ? "yes" : "NO");
+    };
+
+    for (const std::string& mode : modes) {
+        if (mode == "q8" || mode == "q4") {
+            for (int g : groups) run_mode(mode, g);
+        } else {
+            run_mode(mode, 0);
+        }
+    }
+    std::cout << "\npeak rss: " << human_bytes(peak_rss_bytes()) << " (whole process, including model mapping)\n";
+    return 0;
+}
+
+int cmd_ax_model(const Args& args, const std::string& path) {
+    auto model = VicModel::open(path, open_options(args));
+    Tokenizer tokenizer = Tokenizer::from_header(model->header());
+    const std::string prompt = args.get("prompt", "The quick brown fox jumps over the lazy dog. ");
+    const std::vector<std::int32_t> ids = build_ids(tokenizer, prompt, args.get_int("prompt-len", 64));
+    const int gen = static_cast<int>(args.get_int("n", 16));
+    const int ctx = static_cast<int>(ids.size()) + gen;
+    const int vocab = config_from_header(model->header()).vocab_size;
+
+    std::vector<float> ref(static_cast<std::size_t>(vocab), 0.0f);
+    ax::select_isa(ax::Isa::Scalar);
+    ax::set_precision_by_name("fp32");
+    {
+        LlamaRuntime rt(model.get(), ctx, kv_options(args));
+        rt.forward(ids.data(), static_cast<int>(ids.size()), ref.data());
+    }
+    ax::select_isa_by_name("auto");
+
+    std::cout << "cross-tier check: " << path << ", prompt " << ids.size() << " tokens, threads " << ax::threads()
+              << "\nreference: scalar kernels, fp32 precision\n\n";
+    std::printf("%-14s %-8s %10s %10s %10s %8s %13s %13s\n", "tier", "precis.", "cos", "max|d|", "rel rms",
+                "top1", "prefill tok/s", "decode tok/s");
+
+    for (ax::Isa isa : {ax::Isa::Scalar, ax::Isa::Avx2, ax::Isa::Avx512, ax::Isa::Avx512Vnni}) {
+        if (!ax::select_isa(isa)) continue;
+        for (const char* prec : {"fp32", "int8"}) {
+            if (!ax::set_precision_by_name(prec)) continue;
+            if (std::string(prec) == "int8" && !ax::kernels().has_int8) continue;
+            LlamaRuntime rt(model.get(), ctx, kv_options(args));
+            std::vector<float> logits(static_cast<std::size_t>(vocab));
+            const auto t0 = std::chrono::steady_clock::now();
+            rt.forward(ids.data(), static_cast<int>(ids.size()), logits.data());
+            const double prefill_s =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            double dot = 0.0, na = 0.0, nb = 0.0, maxd = 0.0, sumsq = 0.0;
+            int top_ref = 0, top_got = 0;
+            for (int i = 0; i < vocab; ++i) {
+                const double a = ref[std::size_t(i)], b = logits[std::size_t(i)];
+                dot += a * b;
+                na += a * a;
+                nb += b * b;
+                maxd = std::max(maxd, std::fabs(a - b));
+                sumsq += (a - b) * (a - b);
+                if (a > ref[std::size_t(top_ref)]) top_ref = i;
+                if (b > logits[std::size_t(top_got)]) top_got = i;
+            }
+            const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 1.0;
+            const double rms = std::sqrt(sumsq / std::max(1, vocab));
+            rt.reset();
+            SampleOptions so;
+            so.max_new_tokens = gen;
+            so.temperature = 0.0f;
+            GenerationStats st;
+            rt.generate(ids, so, nullptr, &st);
+            std::printf("%-14s %-8s %10.7f %10.4f %10.5f %8s %13.1f %13.1f\n", ax::isa_name(isa), prec, cos, maxd,
+                        rms, top_ref == top_got ? "yes" : "NO", ids.size() / prefill_s, st.tokens_per_second);
+        }
+    }
+    ax::select_isa_by_name("auto");
+    ax::set_precision_by_name("auto");
     return 0;
 }
 
@@ -398,11 +612,11 @@ int cmd_bench(const Args& args) {
     auto model = VicModel::open(args.positional[0], open_options(args));
     Tokenizer tokenizer = Tokenizer::from_header(model->header());
     const std::string prompt = args.get("prompt", "The quick brown fox jumps over the lazy dog. ");
-    const std::vector<std::int32_t> ids = tokenizer.encode(prompt);
+    const std::vector<std::int32_t> ids = build_ids(tokenizer, prompt, args.get_int("prompt-len", 0));
     const int n = static_cast<int>(args.get_int("n", 64));
     const int runs = static_cast<int>(std::max<long long>(1, args.get_int("runs", 3)));
 
-    LlamaRuntime runtime(model.get(), static_cast<int>(args.get_int("ctx", 2048)));
+    LlamaRuntime runtime(model.get(), static_cast<int>(args.get_int("ctx", 2048)), kv_options(args));
     SampleOptions sample;
     sample.max_new_tokens = n;
     sample.temperature = 0.0f;  // greedy: deterministic work per step
@@ -415,6 +629,20 @@ int cmd_bench(const Args& args) {
         if (r == 0 || s.tokens_per_second > best.tokens_per_second) best = s;
     }
     const double total = best.prefill_seconds + best.decode_seconds;
+    if (args.has("json")) {
+        std::cout << "{\"model\":\"" << model->path() << "\",\"file_bytes\":" << model->file_size()
+                  << ",\"prompt_tokens\":" << best.prompt_tokens << ",\"generated\":" << best.generated_tokens
+                  << ",\"prefill_s\":" << std::fixed << std::setprecision(6) << best.prefill_seconds
+                  << ",\"prefill_tps\":" << (best.prefill_seconds > 0 ? best.prompt_tokens / best.prefill_seconds : 0.0)
+                  << ",\"decode_s\":" << best.decode_seconds << ",\"decode_tps\":" << best.tokens_per_second
+                  << ",\"e2e_tps\":" << (total > 0 ? best.generated_tokens / total : 0.0)
+                  << ",\"peak_rss_bytes\":" << peak_rss_bytes() << ",\"kv_bits\":" << runtime.kv_bits()
+                  << ",\"kv_group\":" << runtime.kv_group() << ",\"kv_bytes\":" << runtime.kv_bytes()
+                  << ",\"threads\":" << ax::threads() << ",\"isa\":\"" << ax::isa_name(ax::selected_isa())
+                  << "\",\"precision\":\"" << (ax::precision() == ax::Precision::Int8 ? "int8" : "fp32")
+                  << "\",\"wide\":" << (ax::wide_enabled() ? "true" : "false") << "}\n";
+        return 0;
+    }
     std::cout << "model        : " << model->path() << "\n";
     std::cout << "file size    : " << human_bytes(model->file_size()) << "\n";
     std::cout << "weights cache: " << (args.get("cache-mb", "auto")) << " MiB budget, scratch "
@@ -425,6 +653,9 @@ int cmd_bench(const Args& args) {
     std::cout << "decode       : " << best.decode_seconds << " s for " << best.generated_tokens << " tokens\n";
     std::cout << "throughput   : " << best.tokens_per_second << " tokens/s\n";
     std::cout << "end to end   : " << (total > 0 ? best.generated_tokens / total : 0.0) << " tokens/s (incl. prefill)\n";
+    std::cout << "kv cache     : " << runtime.kv_bits() << "-bit, group " << runtime.kv_group() << ", "
+              << human_bytes(runtime.kv_bytes()) << " for context " << runtime.kv_capacity() << "\n";
+    std::cout << "peak rss     : " << human_bytes(peak_rss_bytes()) << "\n";
     return 0;
 }
 
@@ -460,7 +691,7 @@ int cmd_logits(const Args& args) {
     Tokenizer tokenizer = Tokenizer::from_header(model->header());
     const std::string prompt = args.get("prompt", "The capital of France is");
     const std::vector<std::int32_t> ids = tokenizer.encode(prompt);
-    LlamaRuntime runtime(model.get(), static_cast<int>(args.get_int("ctx", 2048)));
+    LlamaRuntime runtime(model.get(), static_cast<int>(args.get_int("ctx", 2048)), kv_options(args));
     const int vocab = runtime.config().vocab_size;
     std::vector<float> logits(static_cast<std::size_t>(vocab));
     runtime.forward(ids.data(), static_cast<int>(ids.size()), logits.data());
@@ -506,7 +737,7 @@ int cmd_perplex(const Args& args) {
     LlamaRuntime probe(model.get(), 2048);
     const int window = static_cast<int>(std::min<long long>(
         requested > 0 ? requested : 256, probe.config().max_ctx));
-    LlamaRuntime runtime(model.get(), window);
+    LlamaRuntime runtime(model.get(), window, kv_options(args));
 
     std::vector<float> logits;
     double nll = 0.0;
@@ -641,6 +872,12 @@ int main(int argc, char** argv) {
             }
         }
         if (!args.get("threads").empty()) ax::set_threads(static_cast<int>(args.get_int("threads", 0)));
+        if (!args.get("npu").empty()) {
+            if (!ax::npu_select(args.get("npu"))) {
+                throw VicError("no validated NPU backend named '" + args.get("npu") +
+                               "' (try `vic ax` for the list, or the built-in cpu-vector)");
+            }
+        }
         if (command == "help" || command == "--help" || command == "-h" || args.has("help")) {
             usage();
             return 0;
@@ -650,7 +887,11 @@ int main(int argc, char** argv) {
         if (command == "tokenize") return cmd_tokenize(args);
         if (command == "run") return cmd_run(args);
         if (command == "bench") return cmd_bench(args);
-        if (command == "ax") return cmd_ax(args);
+        if (command == "ax") {
+            if (!args.positional.empty()) return cmd_ax_model(args, args.positional[0]);
+            return cmd_ax(args);
+        }
+        if (command == "kv") return cmd_kv(args);
         if (command == "convert") return cmd_convert(args);
         if (command == "demo") return cmd_demo(args);
         if (command == "compare") return cmd_compare(args);

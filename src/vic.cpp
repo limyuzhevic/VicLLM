@@ -117,57 +117,6 @@ std::string human_bytes(std::uint64_t bytes) {
 }
 
 // ---------------------------------------------------------------- fp16
-float half_to_float(std::uint16_t h) {
-    std::uint32_t sign = std::uint32_t(h & 0x8000u) << 16;
-    std::uint32_t exp = (h >> 10) & 0x1Fu;
-    std::uint32_t man = h & 0x3FFu;
-    std::uint32_t bits;
-    if (exp == 0) {
-        if (man == 0) {
-            bits = sign;
-        } else {
-            exp = 127 - 15 + 1;
-            while ((man & 0x400u) == 0) {
-                man <<= 1;
-                --exp;
-            }
-            man &= 0x3FFu;
-            bits = sign | (exp << 23) | (man << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (man << 13);
-    } else {
-        bits = sign | ((exp - 15 + 127) << 23) | (man << 13);
-    }
-    float f;
-    std::memcpy(&f, &bits, sizeof f);
-    return f;
-}
-
-std::uint16_t float_to_half(float value) {
-    std::uint32_t x;
-    std::memcpy(&x, &value, sizeof x);
-    std::uint32_t sign = (x >> 16) & 0x8000u;
-    std::uint32_t exp_bits = (x >> 23) & 0xFFu;
-    std::uint32_t man = x & 0x007FFFFFu;
-    if (exp_bits == 0xFF) return std::uint16_t(sign | 0x7C00u | (man ? 0x0200u : 0u));
-    int exp = static_cast<int>(exp_bits) - 127 + 15;
-    if (exp >= 31) return std::uint16_t(sign | 0x7C00u);
-    if (exp <= 0) {
-        if (exp < -10) return std::uint16_t(sign);
-        man |= 0x00800000u;
-        int shift = 14 - exp;
-        std::uint32_t half_man = man >> shift;
-        std::uint32_t rem = man & ((1u << shift) - 1u);
-        std::uint32_t halfway = 1u << (shift - 1);
-        if (rem > halfway || (rem == halfway && (half_man & 1u))) ++half_man;
-        return std::uint16_t(sign | half_man);
-    }
-    std::uint32_t half = sign | (std::uint32_t(exp) << 10) | (man >> 13);
-    std::uint32_t rem = man & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (half & 1u))) ++half;
-    return std::uint16_t(half);
-}
 
 // ---------------------------------------------------------------- matmul
 void matmul(const float* w, const float* x, float* y, int out_dim, int in_dim, int tokens, int ldy) {
@@ -176,6 +125,13 @@ void matmul(const float* w, const float* x, float* y, int out_dim, int in_dim, i
     if (tokens == 1) {
         if (ax::gpu_gemv_f32(w, x, y, out_dim, in_dim)) return;
         k.gemv_f32(w, x, y, out_dim, in_dim);
+        return;
+    }
+    if (ax::npu_active() != nullptr && tokens >= 2 && ax::npu_gemm_f32(w, x, y, out_dim, in_dim, tokens, ldy)) {
+        return;
+    }
+    if (tokens >= 4 && ax::wide_enabled() && k.gemm_f32_blocked != nullptr) {
+        k.gemm_f32_blocked(w, x, y, out_dim, in_dim, tokens, ldy);
         return;
     }
     k.gemm_f32(w, x, y, out_dim, in_dim, tokens, ldy);
@@ -818,6 +774,21 @@ void VicModel::linear(const std::string& name, const float* x, int tokens, float
             return;
         }
         if (int8) {
+            if (entry->dtype == DType::Q4 && ax::npu_active() != nullptr &&
+                ax::npu_gemm_q4(q, scales, x, y, out_dim, in_dim, tokens, entry->group, out_dim)) {
+                return;
+            }
+            if (tokens >= 2 && ax::wide_enabled()) {
+                if (entry->dtype == DType::Q4 && k.gemm_q4_int8_wide != nullptr) {
+                    k.gemm_q4_int8_wide(q, scales, x, y, out_dim, in_dim, tokens, entry->group, out_dim);
+                    return;
+                }
+                if (entry->dtype == DType::Q8 && k.gemm_q8_int8_wide != nullptr) {
+                    k.gemm_q8_int8_wide(reinterpret_cast<const std::int8_t*>(q), scales, x, y, out_dim, in_dim,
+                                        tokens, entry->group, out_dim);
+                    return;
+                }
+            }
             if (entry->dtype == DType::Q4 && k.gemm_q4_int8 != nullptr) {
                 k.gemm_q4_int8(q, scales, x, y, out_dim, in_dim, tokens, entry->group, out_dim);
                 return;

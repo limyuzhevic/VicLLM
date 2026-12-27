@@ -29,6 +29,54 @@ struct ModelConfig {
 
 ModelConfig config_from_header(const json::Value& header);
 
+// KV-cache storage precision. `group` only applies to 8/4-bit modes and must
+// divide head_dim. bits == 32 keeps the original fp32 path.
+struct KvOptions {
+    int bits = 32;
+    int group = 32;
+};
+
+// Quantised KV storage with a float accessor. The fp32 mode uses the same
+// buffers the runtime always had; other modes store packed values plus one
+// fp16 scale per group and dequantise on read.
+class KvStore {
+ public:
+    void configure(int bits, int group, int head_dim);
+    void reset(int layers, int kv_heads, int capacity);
+    void ensure(int layers, int kv_heads, int capacity);
+    void write_k(int layer, int head, int pos, const float* src);
+    void write_v(int layer, int head, int pos, const float* src);
+    void read_k(int layer, int head, int pos, float* dst) const;
+    void read_v(int layer, int head, int pos, float* dst) const;
+    const float* k_row(int layer, int head, int pos) const;  // fp32 mode only
+    const float* v_row(int layer, int head, int pos) const;
+
+    int bits() const { return bits_; }
+    int group() const { return group_; }
+    bool quantized() const { return bits_ != 32; }
+    std::uint64_t bytes() const;
+    std::uint64_t capacity() const { return static_cast<std::uint64_t>(capacity_); }
+
+ private:
+    void grow(int layers, int kv_heads, int capacity);
+    void write_row(int layer, int head, int pos, const float* src, bool is_k);
+    void read_row(int layer, int head, int pos, float* dst, bool is_k) const;
+
+    int bits_ = 32;
+    int group_ = 32;
+    int head_dim_ = 0;
+    int groups_ = 1;
+    int layers_ = 0;
+    int heads_ = 0;
+    int capacity_ = 0;
+    int filled_ = 0;  // rows written so far, for growth copies
+    std::vector<float> k_f32_, v_f32_;
+    std::vector<std::uint16_t> k_f16_, v_f16_;
+    std::vector<std::int8_t> k_q8_, v_q8_;
+    std::vector<std::uint8_t> k_q4_, v_q4_;
+    std::vector<std::uint16_t> k_scale_, v_scale_;  // (layer*heads + head)*capacity*groups
+};
+
 struct SampleOptions {
     int max_new_tokens = 64;
     float temperature = 0.8f;
@@ -49,7 +97,7 @@ struct GenerationStats {
 
 class LlamaRuntime {
  public:
-    LlamaRuntime(VicModel* model, int ctx);
+    LlamaRuntime(VicModel* model, int ctx, const KvOptions& kv = {});
 
     const ModelConfig& config() const { return cfg_; }
     int position() const { return pos_; }
@@ -65,6 +113,10 @@ class LlamaRuntime {
 
     void reset();
     std::uint64_t scratch_bytes() const { return scratch_bytes_; }
+    std::uint64_t kv_bytes() const { return kv_.bytes(); }
+    int kv_bits() const { return kv_.bits(); }
+    int kv_group() const { return kv_.group(); }
+    std::uint64_t kv_capacity() const { return kv_.capacity(); }
 
  private:
     void rms_norm(const float* x, int n, const float* weight, float* out) const;
@@ -78,9 +130,7 @@ class LlamaRuntime {
     int ctx_ = 0;
     int pos_ = 0;
     int kv_capacity_ = 0;
-
-    std::vector<float> k_cache_;
-    std::vector<float> v_cache_;
+    KvStore kv_;
     std::vector<float> rope_cos_;
     std::vector<float> rope_sin_;
     std::unordered_map<std::string, std::vector<float>> norm_cache_;

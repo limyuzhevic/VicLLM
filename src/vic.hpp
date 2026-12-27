@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <deque>
 #include <memory>
@@ -102,8 +103,59 @@ std::vector<float> dequantize_tensor(const TensorEntry& entry, const std::uint8_
 void dequantize_rows(const TensorEntry& entry, const std::uint8_t* payload, std::uint32_t row_begin,
                      std::uint32_t row_end, float* out);
 
-float half_to_float(std::uint16_t h);
-std::uint16_t float_to_half(float f);
+// Inline: these sit in the inner loop of every fp16 dequantise, so keeping them
+// out of line cost ~2x on fp16 KV reads.
+inline float half_to_float(std::uint16_t h) {
+    std::uint32_t sign = std::uint32_t(h & 0x8000u) << 16;
+    std::uint32_t exp = (h >> 10) & 0x1Fu;
+    std::uint32_t man = h & 0x3FFu;
+    std::uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {
+            exp = 127 - 15 + 1;
+            while ((man & 0x400u) == 0) {
+                man <<= 1;
+                --exp;
+            }
+            man &= 0x3FFu;
+            bits = sign | (exp << 23) | (man << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (man << 13);
+    } else {
+        bits = sign | ((exp - 15 + 127) << 23) | (man << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
+inline std::uint16_t float_to_half(float value) {
+    std::uint32_t x;
+    std::memcpy(&x, &value, sizeof x);
+    std::uint32_t sign = (x >> 16) & 0x8000u;
+    std::uint32_t exp_bits = (x >> 23) & 0xFFu;
+    std::uint32_t man = x & 0x007FFFFFu;
+    if (exp_bits == 0xFF) return std::uint16_t(sign | 0x7C00u | (man ? 0x0200u : 0u));
+    int exp = static_cast<int>(exp_bits) - 127 + 15;
+    if (exp >= 31) return std::uint16_t(sign | 0x7C00u);
+    if (exp <= 0) {
+        if (exp < -10) return std::uint16_t(sign);
+        man |= 0x00800000u;
+        int shift = 14 - exp;
+        std::uint32_t half_man = man >> shift;
+        std::uint32_t rem = man & ((1u << shift) - 1u);
+        std::uint32_t halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (half_man & 1u))) ++half_man;
+        return std::uint16_t(sign | half_man);
+    }
+    std::uint32_t half = sign | (std::uint32_t(exp) << 10) | (man >> 13);
+    std::uint32_t rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half & 1u))) ++half;
+    return std::uint16_t(half);
+}
 
 // y[t * ldy + o] = sum_k x[t * in_dim + k] * w[o * in_dim + k]
 void matmul(const float* w, const float* x, float* y, int out_dim, int in_dim, int tokens,
