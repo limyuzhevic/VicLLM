@@ -1,0 +1,381 @@
+#include "convert.hpp"
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <random>
+#include <sstream>
+
+#include "tokenizer.hpp"
+#include "vic.hpp"
+
+namespace vic {
+namespace {
+
+std::string read_file(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw VicError("cannot read '" + path + "': " + std::strerror(errno));
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+std::string read_optional(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+class SafeTensors {
+ public:
+    struct Tensor {
+        std::string name;
+        std::string dtype;
+        std::vector<std::uint32_t> shape;
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+    };
+
+    explicit SafeTensors(const std::string& path) : path_(path) {
+        fd_ = ::open(path.c_str(), O_RDONLY);
+        if (fd_ < 0) throw VicError("cannot open '" + path + "': " + std::strerror(errno));
+        struct stat st{};
+        if (fstat(fd_, &st) != 0) throw VicError("cannot stat '" + path + "'");
+        size_ = static_cast<std::size_t>(st.st_size);
+        if (size_ < 8) throw VicError("'" + path + "' is not a safetensors file");
+        void* m = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+        if (m == MAP_FAILED) throw VicError("cannot mmap '" + path + "'");
+        map_ = static_cast<const std::uint8_t*>(m);
+        std::uint64_t header_len = 0;
+        std::memcpy(&header_len, map_, 8);
+        if (header_len == 0 || 8 + header_len > size_) throw VicError("'" + path + "' has a bad safetensors header");
+        const std::string header_text(reinterpret_cast<const char*>(map_ + 8), header_len);
+        json::Value header = json::parse(header_text);
+        data_begin_ = 8 + header_len;
+        for (const auto& kv : header.object) {
+            if (kv.first == "__metadata__") continue;
+            const json::Value& v = kv.second;
+            if (!v.is_object()) continue;
+            Tensor t;
+            t.name = kv.first;
+            if (const json::Value* dtype = v.find("dtype"); dtype != nullptr && dtype->is_string()) {
+                t.dtype = dtype->string;
+            }
+            if (const json::Value* shape = v.find("shape"); shape != nullptr && shape->is_array()) {
+                for (const auto& d : shape->array) t.shape.push_back(static_cast<std::uint32_t>(d.number));
+            }
+            if (const json::Value* offs = v.find("data_offsets"); offs != nullptr && offs->is_array() &&
+                offs->array.size() == 2) {
+                t.begin = static_cast<std::uint64_t>(offs->array[0].number);
+                t.end = static_cast<std::uint64_t>(offs->array[1].number);
+            }
+            if (data_begin_ + t.end > size_ || t.end < t.begin) {
+                throw VicError("tensor '" + t.name + "' is out of bounds in '" + path + "'");
+            }
+            tensors_.push_back(std::move(t));
+        }
+    }
+
+    ~SafeTensors() {
+        if (map_ != nullptr) munmap(const_cast<std::uint8_t*>(map_), size_);
+        if (fd_ >= 0) ::close(fd_);
+    }
+    SafeTensors(const SafeTensors&) = delete;
+    SafeTensors& operator=(const SafeTensors&) = delete;
+
+    const std::vector<Tensor>& tensors() const { return tensors_; }
+
+    std::vector<float> get_f32(const Tensor& t) const {
+        const std::uint8_t* p = map_ + data_begin_ + t.begin;
+        const std::size_t nbytes = static_cast<std::size_t>(t.end - t.begin);
+        std::size_t n = 1;
+        for (auto d : t.shape) n *= d;
+        std::vector<float> out(n);
+        if (t.dtype == "F32") {
+            if (nbytes != n * 4) throw VicError("bad F32 size for " + t.name);
+            std::memcpy(out.data(), p, n * 4);
+        } else if (t.dtype == "F16") {
+            if (nbytes != n * 2) throw VicError("bad F16 size for " + t.name);
+            const auto* src = reinterpret_cast<const std::uint16_t*>(p);
+            for (std::size_t i = 0; i < n; ++i) out[i] = half_to_float(src[i]);
+        } else if (t.dtype == "BF16") {
+            if (nbytes != n * 2) throw VicError("bad BF16 size for " + t.name);
+            const auto* src = reinterpret_cast<const std::uint16_t*>(p);
+            for (std::size_t i = 0; i < n; ++i) {
+                const std::uint32_t bits = std::uint32_t(src[i]) << 16;
+                std::memcpy(&out[i], &bits, 4);
+            }
+        } else if (t.dtype == "F64") {
+            if (nbytes != n * 8) throw VicError("bad F64 size for " + t.name);
+            const auto* src = reinterpret_cast<const double*>(p);
+            for (std::size_t i = 0; i < n; ++i) out[i] = static_cast<float>(src[i]);
+        } else {
+            throw UnsupportedModelError("unsupported safetensors dtype '" + t.dtype + "' for tensor " + t.name);
+        }
+        return out;
+    }
+
+ private:
+    std::string path_;
+    int fd_ = -1;
+    const std::uint8_t* map_ = nullptr;
+    std::size_t size_ = 0;
+    std::uint64_t data_begin_ = 0;
+    std::vector<Tensor> tensors_;
+};
+
+std::array<std::uint32_t, 4> shape_array(const std::vector<std::uint32_t>& shape) {
+    if (shape.size() > 4) throw UnsupportedModelError("tensors with more than 4 dimensions are not supported");
+    std::array<std::uint32_t, 4> out{1, 1, 1, 1};
+    for (std::size_t i = 0; i < shape.size(); ++i) out[i] = (i < shape.size()) ? shape[i] : 1;
+    return out;
+}
+
+void collect_eos(const json::Value* source, std::vector<std::int32_t>& out) {
+    if (source == nullptr) return;
+    if (source->is_number()) {
+        out.push_back(static_cast<std::int32_t>(source->number));
+    } else if (source->is_array()) {
+        for (const auto& v : source->array) {
+            if (v.is_number()) out.push_back(static_cast<std::int32_t>(v.number));
+        }
+    }
+}
+
+std::string default_model_name(const std::string& dir) {
+    std::filesystem::path p(dir);
+    std::string name = p.filename().string();
+    if (name.empty()) name = p.parent_path().filename().string();
+    return name.empty() ? "vic-model" : name;
+}
+
+}  // namespace
+
+ConvertStats convert_hf_model(const std::string& model_dir, const std::string& out_path,
+                              const ConvertOptions& options) {
+    const std::filesystem::path dir(model_dir);
+    const std::string config_path = (dir / "config.json").string();
+    const std::string tokenizer_path = (dir / "tokenizer.json").string();
+    if (!std::filesystem::exists(config_path)) {
+        throw VicError("no config.json in '" + model_dir + "' (point vic convert at a Hugging Face model folder)");
+    }
+    if (!std::filesystem::exists(tokenizer_path)) {
+        throw VicError("no tokenizer.json in '" + model_dir + "'; VicLLM needs a BPE tokenizer to embed");
+    }
+
+    json::Value config = json::parse(read_file(config_path));
+    json::Value tokenizer_json = json::parse(read_file(tokenizer_path));
+    Tokenizer tokenizer = Tokenizer::from_json(tokenizer_json);
+
+    std::vector<std::int32_t> eos;
+    const std::string gen_raw = read_optional((dir / "generation_config.json").string());
+    if (!gen_raw.empty()) {
+        try {
+            json::Value gen = json::parse(gen_raw);
+            collect_eos(gen.find("eos_token_id"), eos);
+        } catch (const std::exception&) {
+            // A malformed generation_config.json is not fatal; config.json still applies.
+        }
+    }
+    if (eos.empty()) collect_eos(config.find("eos_token_id"), eos);
+    tokenizer.set_eos_ids(eos);
+
+    json::Value tokenizer_header = tokenizer.to_header_value();
+    const std::string tok_config_raw = read_optional((dir / "tokenizer_config.json").string());
+    if (!tok_config_raw.empty()) {
+        try {
+            json::Value tok_config = json::parse(tok_config_raw);
+            if (const json::Value* tmpl = tok_config.find("chat_template"); tmpl != nullptr) {
+                if (tmpl->is_string()) {
+                    tokenizer_header.set("chat_template", json::Value::string_of(tmpl->string));
+                } else if (tmpl->is_array()) {
+                    for (const auto& item : tmpl->array) {
+                        if (item.is_object()) {
+                            if (const json::Value* name = item.find("name");
+                                name != nullptr && name->is_string() && name->string == "default") {
+                                if (const json::Value* t = item.find("template"); t != nullptr && t->is_string()) {
+                                    tokenizer_header.set("chat_template", json::Value::string_of(t->string));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (const std::exception&) {
+            // tokenizer_config.json is optional; ignore malformed content.
+        }
+    }
+
+    json::Value header = json::Value::object_of();
+    header.set("name", json::Value::string_of(options.name.empty() ? default_model_name(model_dir)
+                                                                   : options.name));
+    header.set("arch", json::Value::string_of("llama"));
+    header.set("config", config);
+    header.set("tokenizer", tokenizer_header);
+    json::Value quant = json::Value::object_of();
+    quant.set("scheme", json::Value::string_of(options.quant));
+    quant.set("group", json::Value::number_of(double(options.group)));
+    quant.set("policy", json::Value::string_of("matrices=" + options.quant + ",embeddings=" + options.embed_quant +
+                                                ",1d=" + options.norm_quant));
+    header.set("quant", quant);
+    json::Value source = json::Value::object_of();
+    source.set("format", json::Value::string_of("safetensors"));
+    header.set("source", source);
+
+    std::string warn;
+    if (const json::Value* mt = config.find("model_type"); mt != nullptr && mt->is_string()) {
+        if (mt->string != "llama" && mt->string != "mistral") {
+            warn = "model_type '" + mt->string + "' is being treated as llama";
+        }
+    }
+
+    const std::string* sign_key = options.sign_key.empty() ? nullptr : &options.sign_key;
+    VicWriter writer(out_path, header, sign_key);
+
+    std::vector<std::string> shards;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().extension() == ".safetensors") shards.push_back(entry.path().string());
+    }
+    std::sort(shards.begin(), shards.end());
+    if (shards.empty()) throw VicError("no *.safetensors files in '" + model_dir + "'");
+    if (options.verbose) std::cerr << "vic: reading " << shards.size() << " shard(s)\n";
+
+    std::map<std::string, std::size_t> scheme_counts;
+    std::size_t skipped = 0;
+    for (const auto& shard : shards) {
+        SafeTensors st(shard);
+        if (options.verbose) std::cerr << "vic: " << std::filesystem::path(shard).filename().string() << ": "
+                                       << st.tensors().size() << " tensors\n";
+        for (const auto& t : st.tensors()) {
+            if (t.name.find("rotary_emb") != std::string::npos) {
+                ++skipped;
+                continue;
+            }
+            if (t.name.rfind("model.", 0) != 0 && t.name.rfind("lm_head.", 0) != 0) {
+                ++skipped;
+                continue;
+            }
+            std::vector<float> data = st.get_f32(t);
+
+            std::string scheme = options.norm_quant;
+            if (t.shape.size() == 2) {
+                const bool embed = t.name.find("embed_tokens") != std::string::npos ||
+                                   t.name.find("lm_head") != std::string::npos;
+                scheme = embed ? options.embed_quant : options.quant;
+                if (options.group == 0 || t.shape[1] % options.group != 0) scheme = "f16";
+            } else if (t.shape.size() > 2) {
+                scheme = "f16";
+            }
+            const auto shape = shape_array(t.shape);
+            const std::uint8_t ndim = static_cast<std::uint8_t>(t.shape.size());
+            writer.add(quantize_tensor(t.name, data.data(), shape, ndim, scheme, options.group));
+            ++scheme_counts[scheme];
+        }
+    }
+
+    const WriteResult result = writer.finish();
+    if (options.verbose) {
+        std::cerr << "vic: wrote " << out_path << " (" << human_bytes(result.file_size) << ", "
+                  << result.tensor_count << " tensors, " << skipped << " skipped)\n";
+    }
+    if (!warn.empty()) std::cerr << "vic: warning: " << warn << "\n";
+
+    ConvertStats stats;
+    stats.tensor_count = result.tensor_count;
+    stats.params = result.param_count;
+    stats.file_bytes = result.file_size;
+    stats.fp16_bytes = result.param_count * 2;
+    for (const auto& kv : scheme_counts) stats.per_scheme.emplace_back(kv.first, kv.second);
+    return stats;
+}
+
+ConvertStats write_random_demo(const std::string& out_path, int hidden, int layers, int heads, int kv_heads, int ffn,
+                               int vocab, std::uint64_t seed) {
+    if (hidden % heads != 0) throw VicError("demo hidden size must be divisible by heads");
+    if (heads % kv_heads != 0) throw VicError("demo heads must be divisible by kv heads");
+    const int hd = hidden / heads;
+
+    json::Value config = json::Value::object_of();
+    config.set("model_type", json::Value::string_of("llama"));
+    config.set("hidden_size", json::Value::number_of(hidden));
+    config.set("num_hidden_layers", json::Value::number_of(layers));
+    config.set("num_attention_heads", json::Value::number_of(heads));
+    config.set("num_key_value_heads", json::Value::number_of(kv_heads));
+    config.set("intermediate_size", json::Value::number_of(ffn));
+    config.set("vocab_size", json::Value::number_of(vocab));
+    config.set("rms_norm_eps", json::Value::number_of(1e-5));
+    config.set("rope_theta", json::Value::number_of(10000.0));
+    config.set("max_position_embeddings", json::Value::number_of(2048));
+    config.set("tie_word_embeddings", json::Value::boolean_of(true));
+
+    json::Value header = json::Value::object_of();
+    header.set("name", json::Value::string_of("victest-demo"));
+    header.set("arch", json::Value::string_of("llama"));
+    header.set("config", config);
+    header.set("tokenizer", Tokenizer::bytes().to_header_value());
+    json::Value quant = json::Value::object_of();
+    quant.set("scheme", json::Value::string_of("q4"));
+    quant.set("group", json::Value::number_of(32));
+    quant.set("policy", json::Value::string_of("matrices=q4,embeddings=q8,1d=f16"));
+    header.set("quant", quant);
+    json::Value demo = json::Value::object_of();
+    demo.set("kind", json::Value::string_of("random-weights"));
+    demo.set("seed", json::Value::number_of(double(seed)));
+    header.set("demo", demo);
+
+    VicWriter writer(out_path, header, nullptr);
+    std::mt19937_64 rng(seed);
+    std::normal_distribution<float> normal(0.0f, 0.02f);
+
+    auto add_random = [&](const std::string& name, std::vector<std::uint32_t> shape, const std::string& scheme) {
+        std::size_t n = 1;
+        for (auto d : shape) n *= d;
+        std::vector<float> w(n);
+        for (auto& v : w) v = normal(rng);
+        writer.add(quantize_tensor(name, w.data(), shape_array(shape), static_cast<std::uint8_t>(shape.size()),
+                                   scheme, 32));
+    };
+    auto add_ones = [&](const std::string& name, std::uint32_t cols) {
+        std::vector<float> w(cols, 1.0f);
+        writer.add(quantize_tensor(name, w.data(), shape_array({cols}), 1, "f16", 32));
+    };
+
+    add_random("model.embed_tokens.weight", {std::uint32_t(vocab), std::uint32_t(hidden)}, "q8");
+    for (int l = 0; l < layers; ++l) {
+        const std::string b = "model.layers." + std::to_string(l);
+        add_ones(b + ".input_layernorm.weight", std::uint32_t(hidden));
+        add_ones(b + ".post_attention_layernorm.weight", std::uint32_t(hidden));
+        add_random(b + ".self_attn.q_proj.weight", {std::uint32_t(hidden), std::uint32_t(hidden)}, "q4");
+        add_random(b + ".self_attn.k_proj.weight",
+                   {std::uint32_t(kv_heads * hd), std::uint32_t(hidden)}, "q4");
+        add_random(b + ".self_attn.v_proj.weight",
+                   {std::uint32_t(kv_heads * hd), std::uint32_t(hidden)}, "q4");
+        add_random(b + ".self_attn.o_proj.weight", {std::uint32_t(hidden), std::uint32_t(hidden)}, "q4");
+        add_random(b + ".mlp.gate_proj.weight", {std::uint32_t(ffn), std::uint32_t(hidden)}, "q4");
+        add_random(b + ".mlp.up_proj.weight", {std::uint32_t(ffn), std::uint32_t(hidden)}, "q4");
+        add_random(b + ".mlp.down_proj.weight", {std::uint32_t(hidden), std::uint32_t(ffn)}, "q4");
+    }
+    add_ones("model.norm.weight", std::uint32_t(hidden));
+
+    const WriteResult result = writer.finish();
+    ConvertStats stats;
+    stats.tensor_count = result.tensor_count;
+    stats.params = result.param_count;
+    stats.file_bytes = result.file_size;
+    stats.fp16_bytes = result.param_count * 2;
+    return stats;
+}
+
+}  // namespace vic

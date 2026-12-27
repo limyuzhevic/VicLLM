@@ -1,0 +1,444 @@
+// VicLLM test suite: real code paths, no mocks.
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "convert.hpp"
+#include "json.hpp"
+#include "model.hpp"
+#include "tokenizer.hpp"
+#include "vic.hpp"
+
+using namespace vic;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                                         \
+    do {                                                                    \
+        ++g_checks;                                                         \
+        if (!(cond)) {                                                      \
+            ++g_failures;                                                   \
+            std::cerr << "  FAIL " << __LINE__ << ": " #cond "\n";          \
+        }                                                                   \
+    } while (0)
+
+#define CHECK_NEAR(a, b, tol)                                                                   \
+    do {                                                                                        \
+        ++g_checks;                                                                             \
+        const double va = (a), vb = (b);                                                        \
+        if (std::fabs(va - vb) > (tol)) {                                                       \
+            ++g_failures;                                                                       \
+            std::cerr << "  FAIL " << __LINE__ << ": " #a "=" << va << " vs " #b "=" << vb       \
+                      << " (tol " << (tol) << ")\n";                                            \
+        }                                                                                       \
+    } while (0)
+
+template <typename E, typename F>
+void check_throws(F&& fn, const std::string& what) {
+    ++g_checks;
+    try {
+        fn();
+        ++g_failures;
+        std::cerr << "  FAIL: expected " << what << " but nothing was thrown\n";
+    } catch (const E&) {
+        // expected
+    } catch (const std::exception& e) {
+        ++g_failures;
+        std::cerr << "  FAIL: expected " << what << " but got: " << e.what() << "\n";
+    }
+}
+
+std::string temp_path(const std::string& name) {
+    return (std::filesystem::temp_directory_path() / name).string();
+}
+
+void write_file(const std::string& path, const std::string& data) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+}
+
+std::string read_file(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return data;
+}
+
+void flip_byte(const std::string& path, std::size_t offset) {
+    std::string data = read_file(path);
+    data[offset] = static_cast<char>(data[offset] ^ 0xFF);
+    write_file(path, data);
+}
+
+json::Value base_header() {
+    json::Value config = json::Value::object_of();
+    config.set("hidden_size", json::Value::number_of(32));
+    config.set("num_hidden_layers", json::Value::number_of(1));
+    config.set("num_attention_heads", json::Value::number_of(2));
+    config.set("num_key_value_heads", json::Value::number_of(1));
+    config.set("intermediate_size", json::Value::number_of(64));
+    config.set("vocab_size", json::Value::number_of(256));
+    config.set("rms_norm_eps", json::Value::number_of(1e-5));
+    config.set("rope_theta", json::Value::number_of(10000.0));
+    config.set("max_position_embeddings", json::Value::number_of(64));
+    json::Value header = json::Value::object_of();
+    header.set("name", json::Value::string_of("unit-test"));
+    header.set("arch", json::Value::string_of("llama"));
+    header.set("config", config);
+    header.set("tokenizer", Tokenizer::bytes().to_header_value());
+    return header;
+}
+
+void add_random_tensor(VicWriter& writer, const std::string& name, std::vector<std::uint32_t> shape,
+                       const std::string& scheme, std::uint64_t seed) {
+    std::size_t n = 1;
+    for (auto d : shape) n *= d;
+    std::vector<float> data(n);
+    std::uint64_t state = seed;
+    for (auto& v : data) {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        v = (static_cast<float>((state >> 33) & 0xFFFF) / 32768.0f - 1.0f) * 0.05f;
+    }
+    std::array<std::uint32_t, 4> s{1, 1, 1, 1};
+    for (std::size_t i = 0; i < shape.size(); ++i) s[i] = shape[i];
+    writer.add(quantize_tensor(name, data.data(), s, static_cast<std::uint8_t>(shape.size()), scheme, 32));
+}
+
+// ------------------------------------------------------------------ tests
+void test_fp16_roundtrip() {
+    std::cout << "fp16 roundtrip\n";
+    const float exact[] = {0.0f, 1.0f, -2.0f, 0.5f, 1024.0f, -0.25f};
+    for (float v : exact) CHECK_NEAR(half_to_float(float_to_half(v)), v, 1e-6);
+    for (float v : {0.1f, 1.0f / 3.0f, 12345.678f, -9.81f}) {
+        const double rel = std::fabs(double(half_to_float(float_to_half(v)) - v)) / std::max(1e-30, double(std::fabs(v)));
+        CHECK(rel < 6e-4);
+    }
+    // fp16 subnormals: absolute error stays below the smallest subnormal step.
+    CHECK(std::fabs(double(half_to_float(float_to_half(1e-7f)))) < 1e-6);
+    CHECK(std::isinf(half_to_float(float_to_half(1e30f))));
+}
+
+void test_quant_error() {
+    std::cout << "quantisation error bounds\n";
+    std::vector<float> values(1024);
+    std::uint64_t state = 7;
+    for (auto& v : values) {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        v = static_cast<float>((state >> 40) & 0xFFFF) / 32768.0f - 1.0f;
+    }
+    for (const std::string scheme : {"q8", "q4"}) {
+        EncodedTensor enc = quantize_tensor("w", values.data(), {32, 32}, 2, scheme, 32);
+        std::vector<std::uint8_t> payload = enc.data;
+        payload.insert(payload.end(), enc.scales.begin(), enc.scales.end());
+        TensorEntry entry;
+        entry.name = enc.name;
+        entry.dtype = enc.dtype;
+        entry.ndim = enc.ndim;
+        entry.group = enc.group;
+        entry.shape = enc.shape;
+        entry.nbytes = payload.size();
+        entry.scale_nbytes = static_cast<std::uint32_t>(enc.scales.size());
+        const std::vector<float> back = dequantize_tensor(entry, payload.data());
+
+        for (std::size_t g = 0; g < values.size() / 32; ++g) {
+            const double step = double(half_to_float(
+                reinterpret_cast<const std::uint16_t*>(enc.scales.data())[g]));
+            double max_err = 0.0;
+            for (int j = 0; j < 32; ++j) {
+                max_err = std::max(max_err, std::fabs(double(back[g * 32 + j] - values[g * 32 + j])));
+            }
+            CHECK(max_err <= step * 0.5 + 1e-6);
+        }
+        const double bits = double(enc.nbytes()) * 8.0 / double(values.size());
+        CHECK(bits < (scheme == "q8" ? 9.2 : 5.2));
+        CHECK(enc.nbytes() < values.size() * 2);
+    }
+}
+
+void test_container_roundtrip() {
+    std::cout << "container roundtrip\n";
+    const std::string path = temp_path("vic_roundtrip.vic");
+    std::vector<float> f32(6 * 4);
+    for (std::size_t i = 0; i < f32.size(); ++i) f32[i] = static_cast<float>(i) * 0.25f - 1.0f;
+    {
+        VicWriter writer(path, base_header());
+        writer.add(quantize_tensor("exact", f32.data(), {6, 4}, 2, "f32", 32));
+        add_random_tensor(writer, "quant", {8, 32}, "q4", 1);
+        writer.finish();
+    }
+    auto model = VicModel::open(path);
+    CHECK(model->tensors().size() == 2);
+    const std::vector<float> back = model->tensor_f32("exact");
+    CHECK(back.size() == f32.size());
+    for (std::size_t i = 0; i < f32.size(); ++i) CHECK(back[i] == f32[i]);
+    CHECK(model->file_size() % 64 == 0);
+    CHECK(model->header().find("stats") != nullptr);
+    CHECK(model->param_count() == f32.size() + 8 * 32);
+    std::filesystem::remove(path);
+}
+
+void test_runtime_lock() {
+    std::cout << "runtime lock\n";
+    const std::string base = temp_path("vic_lock");
+    {
+        VicWriter writer(base + ".vic", base_header());
+        add_random_tensor(writer, "t", {4, 32}, "q8", 2);
+        writer.finish();
+    }
+    auto ok = VicModel::open(base + ".vic");
+    CHECK(ok->tensors().size() == 1);
+    ok.reset();
+
+    // Wrong suffix, right content.
+    std::filesystem::copy_file(base + ".vic", base + ".bin", std::filesystem::copy_options::overwrite_existing);
+    check_throws<NotAVicModelError>([&] { VicModel::open(base + ".bin"); }, "NotAVicModelError for .bin");
+
+    // Bad magic.
+    std::string data = read_file(base + ".vic");
+    data[0] = 'X';
+    write_file(base + "_magic.vic", data);
+    check_throws<NotAVicModelError>([&] { VicModel::open(base + "_magic.vic"); }, "NotAVicModelError for bad magic");
+
+    // ABI too new.
+    {
+        json::Value header = base_header();
+        json::Value runtime = json::Value::object_of();
+        runtime.set("min_abi", json::Value::number_of(99));
+        header.set("runtime", runtime);
+        VicWriter writer(base + "_abi.vic", header);
+        add_random_tensor(writer, "t", {4, 32}, "q8", 3);
+        writer.finish();
+    }
+    check_throws<UnsupportedModelError>([&] { VicModel::open(base + "_abi.vic"); }, "UnsupportedModelError for ABI");
+
+    // Not executable.
+    {
+        json::Value header = base_header();
+        json::Value runtime = json::Value::object_of();
+        json::Value caps = json::Value::array_of();
+        caps.array.push_back(json::Value::string_of("inspect"));
+        runtime.set("capabilities", caps);
+        header.set("runtime", runtime);
+        VicWriter writer(base + "_inspect.vic", header);
+        add_random_tensor(writer, "t", {4, 32}, "q8", 4);
+        writer.finish();
+    }
+    check_throws<RuntimeLockError>([&] { VicModel::open(base + "_inspect.vic"); }, "RuntimeLockError for capability");
+
+    for (const std::string& p : {base + ".vic", base + ".bin", base + "_magic.vic", base + "_abi.vic",
+                                 base + "_inspect.vic"}) {
+        std::filesystem::remove(p);
+    }
+}
+
+void test_integrity() {
+    std::cout << "integrity checks\n";
+    const std::string path = temp_path("vic_crc.vic");
+    {
+        VicWriter writer(path, base_header());
+        add_random_tensor(writer, "t", {16, 32}, "q4", 5);
+        writer.finish();
+    }
+    // Flip a byte inside the first tensor payload.
+    std::uint64_t payload_start = 0;
+    {
+        auto model = VicModel::open(path);
+        payload_start = model->data_offset() + model->tensors()[0].offset;
+    }
+    flip_byte(path, static_cast<std::size_t>(payload_start + 3));
+    check_throws<CorruptModelError>([&] { VicModel::open(path); }, "CorruptModelError for CRC");
+    std::filesystem::remove(path);
+
+    const std::string path2 = temp_path("vic_hdr.vic");
+    {
+        VicWriter writer(path2, base_header());
+        add_random_tensor(writer, "t", {16, 32}, "q4", 6);
+        writer.finish();
+    }
+    flip_byte(path2, 120);  // inside the JSON header
+    check_throws<CorruptModelError>([&] { VicModel::open(path2); }, "CorruptModelError for header digest");
+    std::filesystem::remove(path2);
+}
+
+void test_signature() {
+    std::cout << "signatures\n";
+    const std::string path = temp_path("vic_signed.vic");
+    const std::string key = "correct horse battery staple";
+    {
+        VicWriter writer(path, base_header(), &key);
+        add_random_tensor(writer, "t", {8, 32}, "q8", 7);
+        writer.finish();
+    }
+    OpenOptions opts;
+    opts.sign_key = &key;
+    auto model = VicModel::open(path, opts);
+    CHECK(model->tensors().size() == 1);
+    model.reset();
+
+    check_throws<RuntimeLockError>([&] { VicModel::open(path); }, "RuntimeLockError without key");
+    const std::string wrong = "wrong key";
+    OpenOptions bad;
+    bad.sign_key = &wrong;
+    check_throws<RuntimeLockError>([&] { VicModel::open(path, bad); }, "RuntimeLockError with wrong key");
+
+    // Tampering with the stored signature must be caught even with the right key.
+    std::string data = read_file(path);
+    const std::size_t pos = data.find("hmac_sha256");
+    CHECK(pos != std::string::npos);
+    if (pos != std::string::npos) {
+        const std::size_t hex_pos = pos + std::strlen("hmac_sha256") + 4;
+        data[hex_pos] = data[hex_pos] == 'a' ? 'b' : 'a';
+        write_file(temp_path("vic_tampered.vic"), data);
+        OpenOptions right;
+        right.sign_key = &key;
+        check_throws<CorruptModelError>(
+            [&] { VicModel::open(temp_path("vic_tampered.vic"), right); }, "CorruptModelError on tampered signature");
+        std::filesystem::remove(temp_path("vic_tampered.vic"));
+    }
+    std::filesystem::remove(path);
+}
+
+void test_tokenizers() {
+    std::cout << "tokenizers\n";
+    Tokenizer bytes = Tokenizer::bytes();
+    const std::string text = "hi\x01\xFF";
+    CHECK(bytes.decode(bytes.encode(text)) == text);
+    CHECK(bytes.encode("A")[0] == 65);
+
+    const char* tokenizer_json = R"({
+      "model": {
+        "type": "BPE",
+        "vocab": {"a": 0, "b": 1, "ab": 2, "\u0120": 3, "c": 4, "\u0120c": 5, "\u0120ab": 6},
+        "merges": ["a b", "\u0120 ab", "\u0120 c"]
+      },
+      "pre_tokenizer": {"type": "ByteLevel", "use_regex": true},
+      "added_tokens": [{"content": "<eos>", "id": 7, "special": true}]
+    })";
+    Tokenizer bpe = Tokenizer::from_json(json::parse(tokenizer_json));
+    CHECK(bpe.vocab_size() == 8);
+    const std::vector<std::int32_t> ab = bpe.encode("ab");
+    CHECK(ab.size() == 1 && ab[0] == 2);
+    const std::vector<std::int32_t> spaced = bpe.encode(" ab");
+    CHECK(spaced.size() == 1 && spaced[0] == 6);
+    const std::vector<std::int32_t> two = bpe.encode(" c");
+    CHECK(two.size() == 1 && two[0] == 5);
+    const std::vector<std::int32_t> special = bpe.encode("ab<eos>ab");
+    CHECK(special.size() == 3 && special[1] == 7);
+    CHECK(bpe.decode(special) == "ab<eos>ab");
+    CHECK(bpe.is_special(7));
+    CHECK(!bpe.is_special(2));
+}
+
+void test_forward_and_sampling() {
+    std::cout << "forward pass, causality, sampling\n";
+    const std::string path = temp_path("vic_model.vic");
+    write_random_demo(path, 64, 2, 4, 2, 160, 256, 42);
+    auto model = VicModel::open(path);
+    LlamaRuntime runtime(model.get(), 32);
+    const int vocab = 256;
+    const std::vector<std::int32_t> prompt = {11, 22, 33, 44, 55};
+    std::vector<float> all(prompt.size() * vocab);
+    runtime.forward(prompt.data(), static_cast<int>(prompt.size()), all.data(), true);
+
+    // Causality: the logits at position k must match a run that only saw 0..k.
+    for (int k : {0, 2, 4}) {
+        std::vector<float> shorter(static_cast<std::size_t>(k + 1) * vocab);
+        runtime.reset();
+        runtime.forward(prompt.data(), k + 1, shorter.data(), true);
+        double max_diff = 0.0;
+        for (int v = 0; v < vocab; ++v) {
+            max_diff = std::max(max_diff, std::fabs(double(shorter[std::size_t(k) * vocab + v] -
+                                                             all[std::size_t(k) * vocab + v])));
+        }
+        CHECK_NEAR(max_diff, 0.0, 1e-4);
+    }
+
+    // Fused quantised GEMV must agree with the reference dequantised matmul.
+    const std::vector<float> w = model->tensor_f32("model.layers.0.self_attn.q_proj.weight");
+    const int out_dim = 64, in_dim = 64;
+    std::vector<float> x(in_dim);
+    for (int i = 0; i < in_dim; ++i) x[i] = std::sin(0.37f * float(i));
+    std::vector<float> y_ref(out_dim, 0.0f);
+    for (int o = 0; o < out_dim; ++o) {
+        double acc = 0.0;
+        for (int i = 0; i < in_dim; ++i) acc += double(w[std::size_t(o) * in_dim + i]) * x[i];
+        y_ref[o] = static_cast<float>(acc);
+    }
+    std::vector<float> y_fused(out_dim, 0.0f);
+    model->linear("model.layers.0.self_attn.q_proj.weight", x.data(), 1, y_fused.data());
+    for (int o = 0; o < out_dim; ++o) CHECK_NEAR(y_fused[o], y_ref[o], 2e-5);
+
+    // Greedy generation is deterministic, different seeds differ.
+    SampleOptions greedy;
+    greedy.max_new_tokens = 8;
+    greedy.temperature = 0.0f;
+    const std::vector<std::int32_t> first = runtime.generate({1, 2, 3}, greedy);
+    const std::vector<std::int32_t> second = runtime.generate({1, 2, 3}, greedy);
+    CHECK(first == second);
+    CHECK(first.size() == 8);
+
+    SampleOptions sampled;
+    sampled.max_new_tokens = 6;
+    sampled.temperature = 1.5f;
+    sampled.seed = 1;
+    const std::vector<std::int32_t> a = runtime.generate({1, 2, 3}, sampled);
+    sampled.seed = 2;
+    const std::vector<std::int32_t> b = runtime.generate({1, 2, 3}, sampled);
+    CHECK(a != b);
+    sampled.seed = 1;
+    const std::vector<std::int32_t> c = runtime.generate({1, 2, 3}, sampled);
+    CHECK(a == c);
+    for (auto id : c) CHECK(id >= 0 && id < 256);
+
+    // Embedding rows agree with the dequantised table.
+    const std::vector<float> table = model->tensor_f32("model.embed_tokens.weight");
+    const std::int32_t ids[] = {0, 7, 255};
+    std::vector<float> rows(3 * 64);
+    model->embedding_rows("model.embed_tokens.weight", ids, 3, rows.data());
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 64; ++c) {
+            CHECK_NEAR(rows[std::size_t(r) * 64 + c], table[std::size_t(ids[r]) * 64 + c], 1e-7);
+        }
+    }
+    std::filesystem::remove(path);
+}
+
+void test_context_limit() {
+    std::cout << "context limit\n";
+    const std::string path = temp_path("vic_ctx.vic");
+    write_random_demo(path, 32, 1, 2, 1, 64, 64, 9);
+    auto model = VicModel::open(path);
+    LlamaRuntime runtime(model.get(), 8);
+    std::vector<std::int32_t> ids(9, 1);
+    std::vector<float> logits(64);
+    check_throws<VicError>([&] { runtime.forward(ids.data(), 9, logits.data()); }, "VicError on ctx overflow");
+    std::filesystem::remove(path);
+}
+
+}  // namespace
+
+int main() {
+    try {
+        test_fp16_roundtrip();
+        test_quant_error();
+        test_container_roundtrip();
+        test_runtime_lock();
+        test_integrity();
+        test_signature();
+        test_tokenizers();
+        test_forward_and_sampling();
+        test_context_limit();
+    } catch (const std::exception& e) {
+        std::cerr << "unexpected exception: " << e.what() << "\n";
+        return 1;
+    }
+    std::cout << "\n" << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
+    return g_failures == 0 ? 0 : 1;
+}

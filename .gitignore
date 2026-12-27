@@ -1,0 +1,6 @@
+build/
+.models/
+*.vic
+.venv/
+__pycache__/
+*.o

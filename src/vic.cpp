@@ -1,0 +1,927 @@
+#include "vic.hpp"
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#include <ctime>
+#include <limits>
+
+#include "sha256.hpp"
+
+namespace vic {
+
+const char kMagic[8] = {'V', 'I', 'C', 'L', 'L', 'M', '0', '1'};
+
+namespace {
+
+constexpr std::uint32_t kFlagSigned = 1u;
+
+inline void put_u16(std::uint8_t* p, std::uint16_t v) {
+    p[0] = std::uint8_t(v);
+    p[1] = std::uint8_t(v >> 8);
+}
+inline void put_u32(std::uint8_t* p, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) p[i] = std::uint8_t(v >> (8 * i));
+}
+inline void put_u64(std::uint8_t* p, std::uint64_t v) {
+    for (int i = 0; i < 8; ++i) p[i] = std::uint8_t(v >> (8 * i));
+}
+inline std::uint16_t get_u16(const std::uint8_t* p) {
+    return std::uint16_t(p[0]) | (std::uint16_t(p[1]) << 8);
+}
+inline std::uint32_t get_u32(const std::uint8_t* p) {
+    std::uint32_t v = 0;
+    for (int i = 3; i >= 0; --i) v = (v << 8) | p[i];
+    return v;
+}
+inline std::uint64_t get_u64(const std::uint8_t* p) {
+    std::uint64_t v = 0;
+    for (int i = 7; i >= 0; --i) v = (v << 8) | p[i];
+    return v;
+}
+
+bool ends_with_ci(const std::string& s, const std::string& suffix) {
+    if (s.size() < suffix.size()) return false;
+    for (std::size_t i = 0; i < suffix.size(); ++i) {
+        char a = s[s.size() - suffix.size() + i];
+        char b = suffix[i];
+        if (std::tolower(static_cast<unsigned char>(a)) != std::tolower(static_cast<unsigned char>(b)))
+            return false;
+    }
+    return true;
+}
+
+std::string iso8601_now() {
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
+    gmtime_r(&t, &tm);
+    char buf[32];
+    std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return buf;
+}
+
+std::uint64_t align_up(std::uint64_t v, std::uint64_t a) { return (v + a - 1) / a * a; }
+
+}  // namespace
+
+// ---------------------------------------------------------------- basics
+const char* dtype_name(DType dtype) {
+    switch (dtype) {
+        case DType::F32: return "f32";
+        case DType::F16: return "f16";
+        case DType::Q8: return "q8";
+        case DType::Q4: return "q4";
+    }
+    return "?";
+}
+
+DType dtype_from_name(const std::string& name) {
+    if (name == "f32") return DType::F32;
+    if (name == "f16") return DType::F16;
+    if (name == "q8") return DType::Q8;
+    if (name == "q4") return DType::Q4;
+    throw VicError("unknown storage scheme '" + name + "' (expected f32, f16, q8 or q4)");
+}
+
+std::uint64_t TensorEntry::n_elements() const {
+    std::uint64_t n = 1;
+    for (int i = 0; i < ndim; ++i) n *= shape[i];
+    return n;
+}
+
+std::uint64_t EncodedTensor::n_elements() const {
+    std::uint64_t n = 1;
+    for (int i = 0; i < ndim; ++i) n *= shape[i];
+    return n;
+}
+
+std::string human_bytes(std::uint64_t bytes) {
+    static const char* units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+    double v = static_cast<double>(bytes);
+    int u = 0;
+    while (v >= 1024.0 && u < 4) {
+        v /= 1024.0;
+        ++u;
+    }
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%.1f %s", v, units[u]);
+    return buf;
+}
+
+// ---------------------------------------------------------------- fp16
+float half_to_float(std::uint16_t h) {
+    std::uint32_t sign = std::uint32_t(h & 0x8000u) << 16;
+    std::uint32_t exp = (h >> 10) & 0x1Fu;
+    std::uint32_t man = h & 0x3FFu;
+    std::uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {
+            exp = 127 - 15 + 1;
+            while ((man & 0x400u) == 0) {
+                man <<= 1;
+                --exp;
+            }
+            man &= 0x3FFu;
+            bits = sign | (exp << 23) | (man << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (man << 13);
+    } else {
+        bits = sign | ((exp - 15 + 127) << 23) | (man << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
+std::uint16_t float_to_half(float value) {
+    std::uint32_t x;
+    std::memcpy(&x, &value, sizeof x);
+    std::uint32_t sign = (x >> 16) & 0x8000u;
+    std::uint32_t exp_bits = (x >> 23) & 0xFFu;
+    std::uint32_t man = x & 0x007FFFFFu;
+    if (exp_bits == 0xFF) return std::uint16_t(sign | 0x7C00u | (man ? 0x0200u : 0u));
+    int exp = static_cast<int>(exp_bits) - 127 + 15;
+    if (exp >= 31) return std::uint16_t(sign | 0x7C00u);
+    if (exp <= 0) {
+        if (exp < -10) return std::uint16_t(sign);
+        man |= 0x00800000u;
+        int shift = 14 - exp;
+        std::uint32_t half_man = man >> shift;
+        std::uint32_t rem = man & ((1u << shift) - 1u);
+        std::uint32_t halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (half_man & 1u))) ++half_man;
+        return std::uint16_t(sign | half_man);
+    }
+    std::uint32_t half = sign | (std::uint32_t(exp) << 10) | (man >> 13);
+    std::uint32_t rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half & 1u))) ++half;
+    return std::uint16_t(half);
+}
+
+// ---------------------------------------------------------------- matmul
+void matmul(const float* w, const float* x, float* y, int out_dim, int in_dim, int tokens, int ldy) {
+    if (ldy < 0) ldy = out_dim;
+    if (tokens == 1) {
+        VIC_PARALLEL_FOR
+        for (int o = 0; o < out_dim; ++o) {
+            const float* wr = w + static_cast<std::size_t>(o) * in_dim;
+            float acc = 0.0f;
+            for (int k = 0; k < in_dim; ++k) acc += wr[k] * x[k];
+            y[o] = acc;
+        }
+        return;
+    }
+    VIC_PARALLEL_FOR
+    for (int o = 0; o < out_dim; ++o) {
+        const float* wr = w + static_cast<std::size_t>(o) * in_dim;
+        for (int t = 0; t < tokens; ++t) {
+            const float* xt = x + static_cast<std::size_t>(t) * in_dim;
+            float acc = 0.0f;
+            for (int k = 0; k < in_dim; ++k) acc += wr[k] * xt[k];
+            y[static_cast<std::size_t>(t) * ldy + o] = acc;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- quantise
+EncodedTensor quantize_tensor(const std::string& name, const float* src,
+                              const std::array<std::uint32_t, 4>& shape, std::uint8_t ndim,
+                              const std::string& scheme, std::uint16_t group) {
+    EncodedTensor out;
+    out.name = name;
+    out.shape = shape;
+    out.ndim = ndim;
+    out.dtype = dtype_from_name(scheme);
+
+    std::uint64_t n = 1;
+    for (int i = 0; i < ndim; ++i) n *= shape[i];
+
+    if (out.dtype == DType::F32) {
+        out.data.resize(n * 4);
+        std::memcpy(out.data.data(), src, n * 4);
+        return out;
+    }
+    if (out.dtype == DType::F16) {
+        out.data.resize(n * 2);
+        auto* dst = reinterpret_cast<std::uint16_t*>(out.data.data());
+        for (std::uint64_t i = 0; i < n; ++i) dst[i] = float_to_half(src[i]);
+        return out;
+    }
+    if (group == 0) throw VicError("quantised tensors need a non-zero group size");
+    if (ndim == 2 && shape[1] % group != 0) {
+        throw VicError("tensor '" + name + "' has " + std::to_string(shape[1]) +
+                       " columns which is not a multiple of group " + std::to_string(group));
+    }
+    out.group = group;
+    std::uint64_t n_groups = (n + group - 1) / group;
+    out.scales.resize(n_groups * 2);
+    auto* scales = reinterpret_cast<std::uint16_t*>(out.scales.data());
+
+    if (out.dtype == DType::Q8) {
+        out.data.resize(n_groups * group);
+        auto* q = reinterpret_cast<std::int8_t*>(out.data.data());
+        for (std::uint64_t g = 0; g < n_groups; ++g) {
+            std::uint64_t begin = g * group;
+            std::uint64_t end = std::min<std::uint64_t>(begin + group, n);
+            float absmax = 0.0f;
+            for (std::uint64_t i = begin; i < end; ++i) absmax = std::max(absmax, std::fabs(src[i]));
+            float scale = absmax / 127.0f;
+            scales[g] = float_to_half(scale);
+            float s = half_to_float(scales[g]);
+            float inv = s > 0.0f ? 1.0f / s : 0.0f;
+            for (std::uint64_t i = begin; i < end; ++i) {
+                long v = std::lrint(src[i] * inv);
+                v = std::max(-127L, std::min(127L, v));
+                q[i] = static_cast<std::int8_t>(v);
+            }
+            for (std::uint64_t i = end; i < begin + group; ++i) q[i] = 0;
+        }
+        return out;
+    }
+
+    // Q4: two signed values per byte, stored biased by +8.
+    out.data.resize(n_groups * group / 2);
+    auto* packed = out.data.data();
+    for (std::uint64_t g = 0; g < n_groups; ++g) {
+        std::uint64_t begin = g * group;
+        std::uint64_t end = std::min<std::uint64_t>(begin + group, n);
+        float absmax = 0.0f;
+        for (std::uint64_t i = begin; i < end; ++i) absmax = std::max(absmax, std::fabs(src[i]));
+        float scale = absmax / 7.0f;
+        scales[g] = float_to_half(scale);
+        float s = half_to_float(scales[g]);
+        float inv = s > 0.0f ? 1.0f / s : 0.0f;
+        std::uint8_t* block = packed + g * group / 2;
+        for (std::uint64_t j = 0; j < group; j += 2) {
+            std::uint64_t i0 = begin + j;
+            std::uint64_t i1 = i0 + 1;
+            auto quant = [&](std::uint64_t idx) -> std::uint8_t {
+                if (idx >= end) return 8;
+                long v = std::lrint(src[idx] * inv);
+                v = std::max(-8L, std::min(7L, v));
+                return static_cast<std::uint8_t>(v + 8);
+            };
+            std::uint8_t lo = quant(i0);
+            std::uint8_t hi = quant(i1);
+            block[j / 2] = std::uint8_t(lo | (hi << 4));
+        }
+    }
+    return out;
+}
+
+namespace {
+
+// Fused dequantise+dot for single-token (decode) matrix-vector products. The
+// weight stays in its 4/8-bit form, so a token reads ~4x fewer bytes than the
+// cached fp32 path and large models do not need hundreds of MiB of cache.
+// Per-group scales let us accumulate integer*float products first and apply the
+// scale once per group; q4 additionally folds the +8 bias into sum(x).
+void gemv_quantized(const TensorEntry& e, const std::uint8_t* payload, const float* x, float* y) {
+    const int out_dim = static_cast<int>(e.rows());
+    const int in_dim = static_cast<int>(e.cols());
+    const int group = e.group;
+    const int groups = in_dim / group;
+    const auto* scales = reinterpret_cast<const std::uint16_t*>(payload + e.data_nbytes());
+
+    std::vector<float> sumx(static_cast<std::size_t>(groups), 0.0f);
+    for (int g = 0; g < groups; ++g) {
+        float s = 0.0f;
+        const float* xb = x + g * group;
+        for (int j = 0; j < group; ++j) s += xb[j];
+        sumx[std::size_t(g)] = s;
+    }
+
+    if (e.dtype == DType::Q4) {
+        const int row_bytes = in_dim / 2;
+        VIC_PARALLEL_FOR
+        for (int o = 0; o < out_dim; ++o) {
+            const std::uint8_t* qrow = payload + std::size_t(o) * row_bytes;
+            const std::uint16_t* srow = scales + std::size_t(o) * groups;
+            float acc = 0.0f;
+            for (int g = 0; g < groups; ++g) {
+                const float s = half_to_float(srow[g]);
+                const std::uint8_t* qb = qrow + g * (group / 2);
+                const float* xb = x + g * group;
+                float sub = 0.0f;
+                for (int j = 0; j < group / 2; ++j) {
+                    const std::uint8_t byte = qb[j];
+                    sub += float(byte & 0x0F) * xb[2 * j];
+                    sub += float(byte >> 4) * xb[2 * j + 1];
+                }
+                acc += s * (sub - 8.0f * sumx[std::size_t(g)]);
+            }
+            y[o] = acc;
+        }
+        return;
+    }
+
+    const int row_bytes = in_dim;
+    VIC_PARALLEL_FOR
+    for (int o = 0; o < out_dim; ++o) {
+        const auto* qrow = reinterpret_cast<const std::int8_t*>(payload) + std::size_t(o) * row_bytes;
+        const std::uint16_t* srow = scales + std::size_t(o) * groups;
+        float acc = 0.0f;
+        for (int g = 0; g < groups; ++g) {
+            const float s = half_to_float(srow[g]);
+            const std::int8_t* qb = qrow + g * group;
+            const float* xb = x + g * group;
+            float sub = 0.0f;
+            for (int j = 0; j < group; ++j) sub += float(qb[j]) * xb[j];
+            acc += s * sub;
+        }
+        y[o] = acc;
+    }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- dequantise
+std::vector<float> dequantize_tensor(const TensorEntry& entry, const std::uint8_t* payload) {
+    const std::uint64_t n = entry.n_elements();
+    std::vector<float> out(n);
+    if (entry.dtype == DType::F32) {
+        std::memcpy(out.data(), payload, n * 4);
+        return out;
+    }
+    if (entry.dtype == DType::F16) {
+        auto* src = reinterpret_cast<const std::uint16_t*>(payload);
+        for (std::uint64_t i = 0; i < n; ++i) out[i] = half_to_float(src[i]);
+        return out;
+    }
+    const std::uint8_t* scales_ptr = payload + entry.data_nbytes();
+    auto* scales = reinterpret_cast<const std::uint16_t*>(scales_ptr);
+    const std::uint16_t group = entry.group;
+    if (group == 0) throw CorruptModelError("quantised tensor has group size 0");
+    const std::uint64_t n_groups = (n + group - 1) / group;
+    if (entry.dtype == DType::Q8) {
+        auto* q = reinterpret_cast<const std::int8_t*>(payload);
+        for (std::uint64_t g = 0; g < n_groups; ++g) {
+            float s = half_to_float(scales[g]);
+            std::uint64_t begin = g * group;
+            std::uint64_t end = std::min<std::uint64_t>(begin + group, n);
+            for (std::uint64_t i = begin; i < end; ++i) out[i] = float(q[i]) * s;
+        }
+        return out;
+    }
+    if (entry.dtype == DType::Q4) {
+        for (std::uint64_t g = 0; g < n_groups; ++g) {
+            float s = half_to_float(scales[g]);
+            std::uint64_t begin = g * group;
+            std::uint64_t end = std::min<std::uint64_t>(begin + group, n);
+            const std::uint8_t* block = payload + g * group / 2;
+            for (std::uint64_t i = begin; i < end; ++i) {
+                std::uint64_t j = i - begin;
+                std::uint8_t byte = block[j / 2];
+                int v = (j % 2 == 0) ? (byte & 0x0F) : (byte >> 4);
+                out[i] = float(v - 8) * s;
+            }
+        }
+        return out;
+    }
+    throw CorruptModelError("unknown storage scheme");
+}
+
+void dequantize_rows(const TensorEntry& entry, const std::uint8_t* payload, std::uint32_t row_begin,
+                     std::uint32_t row_end, float* out) {
+    if (!entry.is_matrix()) throw VicError("dequantize_rows needs a 2-D tensor");
+    if (row_begin >= row_end || row_end > entry.rows()) throw VicError("row range out of bounds");
+    const std::uint32_t cols = entry.cols();
+    if (entry.dtype == DType::F32) {
+        std::memcpy(out, payload + std::size_t(row_begin) * cols * 4, std::size_t(row_end - row_begin) * cols * 4);
+        return;
+    }
+    if (entry.dtype == DType::F16) {
+        auto* src = reinterpret_cast<const std::uint16_t*>(payload) + std::size_t(row_begin) * cols;
+        const std::uint64_t n = std::uint64_t(row_end - row_begin) * cols;
+        for (std::uint64_t i = 0; i < n; ++i) out[i] = half_to_float(src[i]);
+        return;
+    }
+    if (entry.group == 0 || cols % entry.group != 0) {
+        throw UnsupportedModelError("quantised tensor rows are not group aligned");
+    }
+    const std::uint32_t groups_per_row = cols / entry.group;
+    const std::uint8_t* scales_ptr = payload + entry.data_nbytes();
+    auto* scales = reinterpret_cast<const std::uint16_t*>(scales_ptr);
+    if (entry.dtype == DType::Q8) {
+        const std::int8_t* q = reinterpret_cast<const std::int8_t*>(payload);
+        for (std::uint32_t r = row_begin; r < row_end; ++r) {
+            const std::int8_t* qrow = q + std::size_t(r) * cols;
+            const std::uint16_t* srow = scales + std::size_t(r) * groups_per_row;
+            float* orow = out + std::size_t(r - row_begin) * cols;
+            for (std::uint32_t g = 0; g < groups_per_row; ++g) {
+                float s = half_to_float(srow[g]);
+                const std::int8_t* qb = qrow + g * entry.group;
+                float* ob = orow + g * entry.group;
+                for (std::uint32_t j = 0; j < entry.group; ++j) ob[j] = float(qb[j]) * s;
+            }
+        }
+        return;
+    }
+    if (entry.dtype == DType::Q4) {
+        const std::uint32_t row_bytes = cols / 2;
+        for (std::uint32_t r = row_begin; r < row_end; ++r) {
+            const std::uint8_t* qrow = payload + std::size_t(r) * row_bytes;
+            const std::uint16_t* srow = scales + std::size_t(r) * groups_per_row;
+            float* orow = out + std::size_t(r - row_begin) * cols;
+            for (std::uint32_t g = 0; g < groups_per_row; ++g) {
+                float s = half_to_float(srow[g]);
+                const std::uint8_t* qb = qrow + g * entry.group / 2;
+                float* ob = orow + g * entry.group;
+                for (std::uint32_t j = 0; j < entry.group; ++j) {
+                    std::uint8_t byte = qb[j / 2];
+                    int v = (j % 2 == 0) ? (byte & 0x0F) : (byte >> 4);
+                    ob[j] = float(v - 8) * s;
+                }
+            }
+        }
+        return;
+    }
+    throw CorruptModelError("unknown storage scheme");
+}
+
+// ---------------------------------------------------------------- writer
+VicWriter::VicWriter(const std::string& path, json::Value header, const std::string* sign_key,
+                     std::size_t header_reserve)
+    : path_(path), header_(std::move(header)) {
+    if (!ends_with_ci(path_, ".vic")) {
+        throw NotAVicModelError("VicLLM models live in .vic files; refusing to write '" + path_ + "'");
+    }
+    header_.set("format", json::Value::string_of("vic"));
+    header_.set("format_version", json::Value::number_of(kFormatVersion));
+
+    json::Value runtime = header_.find("runtime") ? *header_.find("runtime") : json::Value::object_of();
+    if (!runtime.find("min_abi")) runtime.set("min_abi", json::Value::number_of(kRuntimeAbi));
+    if (!runtime.find("requires")) {
+        json::Value req = json::Value::array_of();
+        req.array.push_back(json::Value::string_of(std::string("vicllm>=") + VIC_VERSION));
+        runtime.set("requires", req);
+    }
+    if (!runtime.find("capabilities")) {
+        json::Value caps = json ::Value::array_of();
+        caps.array.push_back(json::Value::string_of("exec"));
+        runtime.set("capabilities", caps);
+    }
+    header_.set("runtime", runtime);
+    header_.set("producer", json::Value::string_of(std::string("vicc ") + VIC_VERSION));
+    if (!header_.find("created")) header_.set("created", json::Value::string_of(iso8601_now()));
+
+    if (sign_key != nullptr) {
+        sign_key_ = *sign_key;
+        signed_ = true;
+        json::Value integrity = json::Value::object_of();
+        integrity.set("hmac_sha256", json::Value::string_of(std::string(64, '0')));
+        header_.set("integrity", integrity);
+    }
+
+    const std::size_t estimate = json::dump(header_, -1).size();
+    const std::size_t reserve = std::max<std::size_t>(header_reserve, estimate + 262144);
+    data_offset_ = kPreambleSize + align_up(reserve, 64);
+    file_ = std::fopen(path_.c_str(), "wb+");
+    if (file_ == nullptr) {
+        throw VicError("cannot create '" + path_ + "': " + std::strerror(errno));
+    }
+}
+
+VicWriter::~VicWriter() {
+    if (file_ != nullptr) std::fclose(file_);
+}
+
+void VicWriter::add(EncodedTensor tensor) {
+    if (finished_) throw VicError("writer already finished");
+    if (tensor.name.size() > 63) throw VicError("tensor name longer than 63 bytes: " + tensor.name);
+    const std::uint64_t pad = (kTensorAlign - (cursor_ % kTensorAlign)) % kTensorAlign;
+    cursor_ += pad;
+    if (std::fseek(file_, static_cast<long>(data_offset_ + cursor_), SEEK_SET) != 0) {
+        throw VicError("seek failed while writing " + tensor.name);
+    }
+    if (!tensor.data.empty()) std::fwrite(tensor.data.data(), 1, tensor.data.size(), file_);
+    if (!tensor.scales.empty()) std::fwrite(tensor.scales.data(), 1, tensor.scales.size(), file_);
+    if (std::ferror(file_)) throw VicError("write failed for " + tensor.name);
+
+    TensorEntry entry;
+    entry.name = tensor.name;
+    entry.dtype = tensor.dtype;
+    entry.ndim = tensor.ndim;
+    entry.group = tensor.group;
+    entry.shape = tensor.shape;
+    entry.offset = cursor_;
+    entry.nbytes = tensor.nbytes();
+    entry.scale_nbytes = static_cast<std::uint32_t>(tensor.scales.size());
+    std::uint32_t crc = crc32(tensor.data.data(), tensor.data.size());
+    crc = crc32(tensor.scales.data(), tensor.scales.size(), crc);
+    entry.crc = crc;
+    entries_.push_back(std::move(entry));
+    cursor_ += tensor.nbytes();
+}
+
+WriteResult VicWriter::finish() {
+    if (finished_) throw VicError("writer already finished");
+    if (entries_.empty()) throw VicError("refusing to write a .vic model with no tensors");
+
+    std::uint64_t params = 0;
+    std::uint64_t fp16_bytes = 0;
+    for (const auto& e : entries_) {
+        params += e.n_elements();
+        fp16_bytes += e.n_elements() * 2;
+    }
+
+    json::Value stats = json::Value::object_of();
+    stats.set("tensor_count", json::Value::number_of(double(entries_.size())));
+    stats.set("params", json::Value::number_of(double(params)));
+    stats.set("storage_bytes", json::Value::number_of(double(cursor_)));
+    stats.set("fp16_bytes", json::Value::number_of(double(fp16_bytes)));
+    stats.set("bits_per_weight", json::Value::number_of(double(cursor_) * 8.0 / double(params)));
+    stats.set("compression_vs_fp16", json::Value::number_of(double(fp16_bytes) / double(cursor_)));
+    header_.set("stats", stats);
+
+    std::vector<std::uint8_t> dir(entries_.size() * kDirEntrySize, 0);
+    std::uint64_t schemes[4] = {0, 0, 0, 0};
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        const TensorEntry& e = entries_[i];
+        std::uint8_t* d = dir.data() + i * kDirEntrySize;
+        std::memcpy(d, e.name.data(), e.name.size());
+        d[64] = static_cast<std::uint8_t>(e.dtype);
+        d[65] = e.ndim;
+        put_u16(d + 66, e.group);
+        for (int k = 0; k < 4; ++k) put_u32(d + 68 + k * 4, e.shape[k]);
+        put_u64(d + 84, e.offset);
+        put_u64(d + 92, e.nbytes);
+        put_u32(d + 100, e.crc);
+        put_u32(d + 104, e.scale_nbytes);
+        ++schemes[static_cast<int>(e.dtype)];
+    }
+
+    json::Value quant = header_.find("quant") ? *header_.find("quant") : json::Value::object_of();
+    json::Value counts = json::Value::object_of();
+    for (int k = 0; k < 4; ++k) {
+        if (schemes[k] > 0) counts.set(dtype_name(DType(k)), json::Value::number_of(double(schemes[k])));
+    }
+    quant.set("tensor_counts", counts);
+    if (!quant.find("scheme")) quant.set("scheme", json::Value::string_of("mixed"));
+    header_.set("quant", quant);
+    header_.set("tensor_count", json::Value::number_of(double(entries_.size())));
+
+    std::string header_bytes = json::dump(header_, -1);
+    if (signed_) {
+        json::Value unsigned_header = header_;
+        json::Value integrity = json::Value::object_of();
+        const json::Value* old = header_.find("integrity");
+        if (old != nullptr && old->is_object()) {
+            for (const auto& kv : old->object) {
+                if (kv.first != "hmac_sha256") integrity.set(kv.first, kv.second);
+            }
+        }
+        unsigned_header.set("integrity", integrity);
+        std::string message = "vic-sig-v1";
+        message.push_back('\0');
+        message += json::dump(unsigned_header, -1);
+        message.append(reinterpret_cast<const char*>(dir.data()), dir.size());
+        Sha256Digest sig = hmac_sha256(sign_key_, message.data(), message.size());
+        json::Value integ = json::Value::object_of();
+        integ.set("hmac_sha256", json::Value::string_of(hex(sig)));
+        header_.set("integrity", integ);
+        header_bytes = json::dump(header_, -1);
+    }
+
+    const Sha256Digest digest = sha256(header_bytes);
+    const std::uint64_t file_size = data_offset_ + align_up(cursor_, 64);
+    if (kPreambleSize + header_bytes.size() + dir.size() > data_offset_) {
+        throw VicError("header metadata does not fit its reserved region; rebuild with a larger reserve");
+    }
+
+    std::vector<std::uint8_t> preamble(kPreambleSize, 0);
+    std::memcpy(preamble.data(), kMagic, 8);
+    put_u16(preamble.data() + 8, kFormatVersion);
+    put_u16(preamble.data() + 10, kRuntimeAbi);
+    put_u32(preamble.data() + 12, signed_ ? kFlagSigned : 0u);
+    put_u32(preamble.data() + 16, static_cast<std::uint32_t>(header_bytes.size()));
+    put_u32(preamble.data() + 20, static_cast<std::uint32_t>(dir.size()));
+    put_u32(preamble.data() + 24, static_cast<std::uint32_t>(entries_.size()));
+    put_u64(preamble.data() + 28, data_offset_);
+    put_u64(preamble.data() + 36, file_size);
+    std::memcpy(preamble.data() + 44, digest.data(), 16);
+
+    if (std::fseek(file_, 0, SEEK_SET) != 0) throw VicError("seek failed");
+    std::fwrite(preamble.data(), 1, preamble.size(), file_);
+    std::fwrite(header_bytes.data(), 1, header_bytes.size(), file_);
+    std::fwrite(dir.data(), 1, dir.size(), file_);
+    std::fflush(file_);
+    if (std::ferror(file_)) throw VicError("failed writing .vic header");
+
+    if (ftruncate(fileno(file_), static_cast<off_t>(file_size)) != 0) {
+        throw VicError("failed to size .vic file: " + std::string(std::strerror(errno)));
+    }
+    std::fclose(file_);
+    file_ = nullptr;
+    finished_ = true;
+
+    WriteResult result;
+    result.file_size = file_size;
+    result.data_bytes = cursor_;
+    result.param_count = params;
+    result.tensor_count = entries_.size();
+    return result;
+}
+
+// ---------------------------------------------------------------- reader
+std::unique_ptr<VicModel> VicModel::open(const std::string& path, const OpenOptions& opts) {
+    if (opts.require_dot_vic && !ends_with_ci(path, ".vic")) {
+        throw NotAVicModelError("VicLLM only executes .vic files; '" + path + "' is not one");
+    }
+    std::unique_ptr<VicModel> model(new VicModel());
+    model->path_ = path;
+    model->fused_gemv_ = opts.fused_gemv;
+
+    model->fd_ = ::open(path.c_str(), O_RDONLY);
+    if (model->fd_ < 0) throw VicError("cannot open '" + path + "': " + std::strerror(errno));
+    struct stat st{};
+    if (fstat(model->fd_, &st) != 0) throw VicError("cannot stat '" + path + "'");
+    model->file_size_ = static_cast<std::uint64_t>(st.st_size);
+    if (model->file_size_ < kPreambleSize) {
+        throw NotAVicModelError("'" + path + "' is too small to be a .vic model");
+    }
+    model->map_size_ = static_cast<std::size_t>(st.st_size);
+    void* mapped = mmap(nullptr, model->map_size_, PROT_READ, MAP_PRIVATE, model->fd_, 0);
+    if (mapped == MAP_FAILED) {
+        ::close(model->fd_);
+        model->fd_ = -1;
+        throw VicError("cannot mmap '" + path + "'");
+    }
+    model->map_ = static_cast<const std::uint8_t*>(mapped);
+    ::close(model->fd_);
+    model->fd_ = -1;
+
+    const std::uint8_t* p = model->map_;
+    if (std::memcmp(p, kMagic, 8) != 0) {
+        throw NotAVicModelError("'" + path + "' does not start with the VICLLM magic; not a .vic model");
+    }
+    const std::uint16_t version = get_u16(p + 8);
+    const std::uint16_t abi = get_u16(p + 10);
+    const std::uint32_t flags = get_u32(p + 12);
+    const std::uint32_t header_len = get_u32(p + 16);
+    const std::uint32_t dir_len = get_u32(p + 20);
+    const std::uint32_t n_tensors = get_u32(p + 24);
+    model->data_offset_ = get_u64(p + 28);
+    const std::uint64_t declared_size = get_u64(p + 36);
+
+    if (version != kFormatVersion) {
+        throw UnsupportedModelError("format version " + std::to_string(version) + " is not supported by this runtime (expects " +
+                                   std::to_string(kFormatVersion) + ")");
+    }
+    if (abi > kRuntimeAbi) {
+        throw UnsupportedModelError("model requires VicLLM runtime ABI " + std::to_string(abi) +
+                                    "; this runtime is ABI " + std::to_string(kRuntimeAbi));
+    }
+    if (declared_size != model->file_size_) {
+        throw CorruptModelError("file size mismatch: header says " + std::to_string(declared_size) + ", file is " +
+                                std::to_string(model->file_size_));
+    }
+    if (header_len > (64u << 20) || dir_len != n_tensors * kDirEntrySize) {
+        throw CorruptModelError("invalid header/directory sizes");
+    }
+    if (model->data_offset_ % 64 != 0 || model->data_offset_ + std::max<std::uint64_t>(dir_len, 0) > model->file_size_ ||
+        kPreambleSize + std::uint64_t(header_len) + dir_len > model->data_offset_) {
+        throw CorruptModelError("invalid data offset");
+    }
+
+    const std::uint8_t* header_ptr = p + kPreambleSize;
+    const std::string header_bytes(reinterpret_cast<const char*>(header_ptr), header_len);
+    const Sha256Digest digest = sha256(header_bytes);
+    if (std::memcmp(digest.data(), p + 44, 16) != 0) {
+        throw CorruptModelError("header digest mismatch (the .vic metadata was modified)");
+    }
+    try {
+        model->header_ = json::parse(header_bytes);
+    } catch (const std::exception& e) {
+        throw CorruptModelError(std::string("cannot parse .vic header: ") + e.what());
+    }
+
+    const json::Value* runtime = model->header_.find("runtime");
+    if (runtime != nullptr && runtime->is_object()) {
+        const json::Value* min_abi = runtime->find("min_abi");
+        if (min_abi != nullptr && min_abi->is_number() && min_abi->number > kRuntimeAbi) {
+            throw UnsupportedModelError("model requires runtime ABI " + std::to_string(int(min_abi->number)) +
+                                        "; this is ABI " + std::to_string(kRuntimeAbi) + ". Upgrade VicLLM.");
+        }
+        const json::Value* caps = runtime->find("capabilities");
+        bool executable = (caps == nullptr);
+        if (caps != nullptr && caps->is_array()) {
+            for (const auto& c : caps->array) {
+                if (c.is_string() && c.string == "exec") executable = true;
+            }
+        }
+        if (!executable) throw RuntimeLockError("this .vic is not marked executable by VicLLM");
+    }
+
+    const json::Value* integrity = model->header_.find("integrity");
+    const bool is_signed = (flags & kFlagSigned) != 0;
+    if (is_signed) {
+        if (opts.sign_key == nullptr) {
+            throw RuntimeLockError("this .vic is signed; provide the signing key to execute it");
+        }
+        if (integrity == nullptr || integrity->find("hmac_sha256") == nullptr) {
+            throw CorruptModelError("signed .vic is missing its signature");
+        }
+        json::Value unsigned_header = model->header_;
+        json::Value clean = json::Value::object_of();
+        for (const auto& kv : integrity->object) {
+            if (kv.first != "hmac_sha256") clean.set(kv.first, kv.second);
+        }
+        unsigned_header.set("integrity", clean);
+        std::string message = "vic-sig-v1";
+        message.push_back('\0');
+        message += json::dump(unsigned_header, -1);
+        message.append(reinterpret_cast<const char*>(header_ptr + header_len), dir_len);
+        const Sha256Digest expected = hmac_sha256(*opts.sign_key, message.data(), message.size());
+        if (hex(expected) != integrity->find("hmac_sha256")->str_or("")) {
+            throw RuntimeLockError("signature mismatch: this .vic was not signed with that key");
+        }
+    } else if (opts.require_signed) {
+        throw RuntimeLockError("this .vic is unsigned and the runtime was asked for signed models only");
+    }
+
+    const std::uint8_t* dir_ptr = header_ptr + header_len;
+    model->entries_.reserve(n_tensors);
+    model->data_region_bytes_ = model->file_size_ - model->data_offset_;
+    for (std::uint32_t i = 0; i < n_tensors; ++i) {
+        const std::uint8_t* d = dir_ptr + std::size_t(i) * kDirEntrySize;
+        TensorEntry e;
+        std::size_t name_len = 0;
+        while (name_len < 64 && d[name_len] != 0) ++name_len;
+        if (name_len == 0 || name_len == 64) throw CorruptModelError("bad tensor name in directory");
+        e.name.assign(reinterpret_cast<const char*>(d), name_len);
+        e.ndim = d[65];
+        if (e.ndim > 4) throw CorruptModelError("bad tensor rank for " + e.name);
+        e.dtype = static_cast<DType>(d[64]);
+        if (static_cast<int>(e.dtype) > 3) throw CorruptModelError("bad tensor dtype for " + e.name);
+        e.group = get_u16(d + 66);
+        for (int k = 0; k < 4; ++k) e.shape[k] = get_u32(d + 68 + k * 4);
+        e.offset = get_u64(d + 84);
+        e.nbytes = get_u64(d + 92);
+        e.crc = get_u32(d + 100);
+        e.scale_nbytes = get_u32(d + 104);
+        for (int k = 0; k < e.ndim; ++k) {
+            if (e.shape[k] == 0) throw CorruptModelError("zero-sized dimension for " + e.name);
+        }
+        if (e.scale_nbytes > e.nbytes) throw CorruptModelError("bad scale size for " + e.name);
+        if (e.offset + e.nbytes > model->data_region_bytes_) {
+            throw CorruptModelError("tensor '" + e.name + "' points outside the data region");
+        }
+        if ((e.dtype == DType::Q8 || e.dtype == DType::Q4) && e.group == 0) {
+            throw CorruptModelError("quantised tensor '" + e.name + "' has no group size");
+        }
+        if (model->index_.count(e.name) != 0) throw CorruptModelError("duplicate tensor '" + e.name + "'");
+        model->param_count_ += e.n_elements();
+        model->index_[e.name] = model->entries_.size();
+        model->entries_.push_back(std::move(e));
+    }
+
+    if (opts.cache_bytes != 0) {
+        model->cache_budget_ = opts.cache_bytes;
+    } else {
+        const std::uint64_t ideal = model->param_count_ * sizeof(float);
+        const std::uint64_t with_slack = ideal + ideal / 4 + (256ull << 20);
+        model->cache_budget_ = std::min<std::uint64_t>(std::max<std::uint64_t>(with_slack, 512ull << 20),
+                                                     8ull << 30);
+    }
+
+    if (opts.verify_crc) {
+        for (const auto& e : model->entries_) {
+            const std::uint32_t crc = crc32(model->payload(e), e.nbytes);
+            if (crc != e.crc) {
+                throw CorruptModelError("CRC mismatch for tensor '" + e.name + "' (file damaged)");
+            }
+        }
+    }
+    return model;
+}
+
+VicModel::~VicModel() {
+    if (map_ != nullptr) munmap(const_cast<std::uint8_t*>(map_), map_size_);
+    if (fd_ >= 0) ::close(fd_);
+}
+
+const TensorEntry* VicModel::find(const std::string& name) const {
+    auto it = index_.find(name);
+    if (it == index_.end()) return nullptr;
+    return &entries_[it->second];
+}
+
+const std::uint8_t* VicModel::data(const TensorEntry& entry) const {
+    if (data_offset_ + entry.offset + entry.nbytes > file_size_) throw CorruptModelError("tensor out of bounds");
+    return map_ + data_offset_ + entry.offset;
+}
+
+const std::uint8_t* VicModel::scales(const TensorEntry& entry) const {
+    return data(entry) + entry.data_nbytes();
+}
+
+std::vector<float> VicModel::tensor_f32(const std::string& name) const {
+    const TensorEntry* entry = find(name);
+    if (entry == nullptr) throw VicError("missing tensor '" + name + "'");
+    return dequantize_tensor(*entry, payload(*entry));
+}
+
+const std::vector<float>* VicModel::cache_get(const std::string& name) const {
+    auto it = cache_.find(name);
+    if (it == cache_.end()) return nullptr;
+    for (auto o = cache_order_.begin(); o != cache_order_.end(); ++o) {
+        if (*o == name) {
+            cache_order_.erase(o);
+            break;
+        }
+    }
+    cache_order_.push_back(name);
+    return &it->second;
+}
+
+void VicModel::cache_put(const std::string& name, std::vector<float>&& weights) const {
+    const std::uint64_t bytes = weights.size() * sizeof(float);
+    if (bytes > cache_budget_) return;
+    while (cache_bytes_used_ + bytes > cache_budget_ && !cache_order_.empty()) {
+        const std::string victim = cache_order_.front();
+        cache_order_.pop_front();
+        auto it = cache_.find(victim);
+        if (it != cache_.end()) {
+            cache_bytes_used_ -= it->second.size() * sizeof(float);
+            cache_.erase(it);
+        }
+    }
+    cache_bytes_used_ += bytes;
+    cache_order_.push_back(name);
+    cache_[name] = std::move(weights);
+}
+
+void VicModel::clear_cache() {
+    cache_.clear();
+    cache_order_.clear();
+    cache_bytes_used_ = 0;
+}
+
+void VicModel::linear(const std::string& name, const float* x, int tokens, float* y) {
+    const TensorEntry* entry = find(name);
+    if (entry == nullptr) throw VicError("missing tensor '" + name + "'");
+    if (!entry->is_matrix()) throw VicError("tensor '" + name + "' is not a matrix");
+    const int out_dim = static_cast<int>(entry->rows());
+    const int in_dim = static_cast<int>(entry->cols());
+    if (tokens <= 0) return;
+
+    if (tokens == 1 && fused_gemv_ && (entry->dtype == DType::Q4 || entry->dtype == DType::Q8) &&
+        entry->group > 0 && in_dim % entry->group == 0) {
+        gemv_quantized(*entry, payload(*entry), x, y);
+        return;
+    }
+    if (const std::vector<float>* cached = cache_get(name)) {
+        matmul(cached->data(), x, y, out_dim, in_dim, tokens);
+        return;
+    }
+    const std::uint64_t bytes = entry->n_elements() * sizeof(float);
+    if (bytes <= cache_budget_) {
+        std::vector<float> weights = dequantize_tensor(*entry, payload(*entry));
+        matmul(weights.data(), x, y, out_dim, in_dim, tokens);
+        cache_put(name, std::move(weights));
+        return;
+    }
+    const std::uint64_t target = 16ull << 20;
+    std::uint32_t rows_per_chunk = static_cast<std::uint32_t>(
+        std::max<std::uint64_t>(1, target / (std::uint64_t(in_dim) * sizeof(float))));
+    std::vector<float> buffer(std::size_t(rows_per_chunk) * in_dim);
+    for (std::uint32_t r0 = 0; r0 < entry->rows(); r0 += rows_per_chunk) {
+        const std::uint32_t r1 = std::min<std::uint32_t>(entry->rows(), r0 + rows_per_chunk);
+        dequantize_rows(*entry, payload(*entry), r0, r1, buffer.data());
+        matmul(buffer.data(), x, y + r0, static_cast<int>(r1 - r0), in_dim, tokens, out_dim);
+    }
+}
+
+void VicModel::embedding_rows(const std::string& name, const std::int32_t* ids, int count, float* out) {
+    const TensorEntry* entry = find(name);
+    if (entry == nullptr) throw VicError("missing embedding tensor '" + name + "'");
+    if (!entry->is_matrix()) throw VicError("embedding tensor is not a matrix");
+    const std::uint32_t cols = entry->cols();
+    if (const std::vector<float>* cached = cache_get(name)) {
+        for (int i = 0; i < count; ++i) {
+            const std::int32_t id = ids[i];
+            if (id < 0 || std::uint32_t(id) >= entry->rows()) throw VicError("token id out of range");
+            std::memcpy(out + std::size_t(i) * cols, cached->data() + std::size_t(id) * cols, cols * sizeof(float));
+        }
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        const std::int32_t id = ids[i];
+        if (id < 0 || std::uint32_t(id) >= entry->rows()) throw VicError("token id out of range");
+        dequantize_rows(*entry, payload(*entry), std::uint32_t(id), std::uint32_t(id) + 1,
+                        out + std::size_t(i) * cols);
+    }
+}
+
+}  // namespace vic
