@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "box/box.hpp"
 #include "convert.hpp"
 #include "http.hpp"
 #include "json.hpp"
@@ -1016,6 +1017,27 @@ void test_studio() {
     CHECK(logo.status == 200);
     CHECK(logo.body.find("<svg") != std::string::npos);
     CHECK(http_call(port, "GET", "/../etc/passwd").status == 404);
+
+    // ---- the sandbox and the tools agents call
+    const HttpReply tools_reply = http_call(port, "GET", "/api/tools");
+    CHECK(tools_reply.status == 200);
+    CHECK(tools_reply.body.find("box_run") != std::string::npos);
+    CHECK(tools_reply.body.find("web_fetch") != std::string::npos);
+    const HttpReply images_reply = http_call(port, "GET", "/api/box/images");
+    CHECK(images_reply.status == 200);
+    CHECK(images_reply.body.find("\"root\":") != std::string::npos);
+    CHECK(http_call(port, "GET", "/api/box/run").status == 405);
+    CHECK(http_call(port, "GET", "/api/box/nope").status == 404);
+    json::Value fetch_body = json::Value::object_of();
+    fetch_body.set("url", json::Value::string_of("file:///etc/passwd"));
+    const HttpReply fetch_reply = http_call(port, "POST", "/api/tools/fetch", json::dump(fetch_body));
+    CHECK(fetch_reply.status == 400);
+    CHECK(fetch_reply.body.find("http") != std::string::npos);
+    json::Value box_body = json::Value::object_of();
+    box_body.set("image", json::Value::string_of("probe"));
+    const HttpReply box_reply = http_call(port, "POST", "/api/box/run", json::dump(box_body));
+    CHECK(box_reply.status == 200);                                        // a stream, always
+    CHECK(box_reply.body.find("\"type\":\"error\"") != std::string::npos);  // either not root or no image
     // rebinding guard: a loopback-bound server refuses a foreign Host header
     CHECK(http_call(port, "GET", "/api/state", "", "evil.example.com").status == 403);
     CHECK(http_call(port, "GET", "/api/state", "", "127.0.0.1:" + std::to_string(port)).status == 200);
@@ -1156,22 +1178,377 @@ void test_studio() {
     std::filesystem::remove_all(home);
 }
 
-int main() {
+
+// ---------------------------------------------------------------- vic box
+
+std::string write_text_file(const std::string& path, const std::string& text) {
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+    std::ofstream out(path, std::ios::binary);
+    out << text;
+    return path;
+}
+
+void test_box() {
+    std::cout << "vic box\n";
+    namespace fs = std::filesystem;
+    const fs::path home = fs::temp_directory_path() / ("vic-box-test-" + std::to_string(::getpid()));
+    fs::remove_all(home);
+    fs::create_directories(home);
+
+    // ---- CONTAINERFILE parsing: comments, case, continuations, errors
+    {
+        const std::string text =
+            "# a comment\n"
+            "from scratch\n"
+            "\n"
+            "RUN echo one \\\n"
+            "    two\n"
+            "copy a b /dst/\n"
+            "ENV A=1 B=\"x y\"\n"
+            "CMD [\"/bin/sh\", \"-c\", \"echo hi\"]\n";
+        std::string error;
+        const auto steps = box::parse_containerfile(text, &error);
+        CHECK(error.empty());
+        CHECK(steps.size() == 5);
+        CHECK(steps[0].op == "FROM" && steps[0].args == "scratch");
+        CHECK(steps[1].op == "RUN");
+        CHECK(steps[1].args.rfind("echo one", 0) == 0);          // the continuation joined
+        CHECK(steps[1].args.find("two") != std::string::npos);
+        CHECK(steps[1].args.find('\\') == std::string::npos);  // and lost its backslash
+        CHECK(steps[2].op == "COPY");
+        CHECK(steps[3].op == "ENV");
+        CHECK(steps[4].op == "CMD");
+
+        CHECK(box::parse_containerfile("BOGUS thing\n", &error).empty());
+        CHECK(error.find("unknown instruction") != std::string::npos);
+        error.clear();
+        CHECK(box::parse_containerfile("RUN echo \\", &error).empty());
+        CHECK(error.find("continuation") != std::string::npos);
+
+        const auto words = box::split_words("  a 'b c' \"d \\\"e\\\"\" f\\ g ");
+        CHECK(words.size() == 4);
+        CHECK(words[1] == "b c");
+        CHECK(words[2] == "d \"e\"");
+        CHECK(words[3] == "f g");
+    }
+
+    // ---- store: save, load, digest, remove
+    {
+        const fs::path rootfs = home / "rootfs-a";
+        write_text_file((rootfs / "hello.txt").string(), "hello");
+        fs::create_directories(rootfs / "sub");
+        fs::create_directories((rootfs / "bin").string());
+        // a symlink must be stored as a link, never followed out of the tree
+        fs::create_symlink("/bin/sh", rootfs / "bin" / "sh");
+
+        box::Store store(home.string());
+        box::ImageInfo info;
+        info.name = "t1";
+        info.cmd = {"/bin/sh"};
+        info.workdir = "/srv";
+        info.env = {"A=1"};
+        std::string error;
+        CHECK(store.save(info, rootfs.string(), &error));
+        CHECK(error.empty());
+
+        box::ImageInfo loaded;
+        CHECK(store.load("t1", &loaded, &error));
+        CHECK(loaded.name == "t1");
+        CHECK(loaded.cmd.size() == 1 && loaded.cmd[0] == "/bin/sh");
+        CHECK(loaded.workdir == "/srv");
+        CHECK(loaded.env.size() == 1 && loaded.env[0] == "A=1");
+        CHECK(loaded.files == 1);
+        CHECK(loaded.bytes == 5);
+        CHECK(loaded.digest.rfind("sha256:", 0) == 0);
+        CHECK(fs::is_symlink(store.rootfs_dir("t1") + "/bin/sh"));
+        CHECK(fs::read_symlink(store.rootfs_dir("t1") + "/bin/sh") == "/bin/sh");
+
+        // the digest follows the content
+        write_text_file((rootfs / "hello.txt").string(), "hello again");
+        CHECK(store.save(info, rootfs.string(), &error));
+        box::ImageInfo changed;
+        CHECK(store.load("t1", &changed, &error));
+        CHECK(changed.digest != loaded.digest);
+        CHECK(changed.bytes == 11);
+
+        CHECK(store.images().size() == 1);
+        CHECK(store.images()[0].name == "t1");
+
+        box::ImageInfo second;
+        CHECK(!store.load("nope", &second, &error));
+        CHECK(error.find("no such image") != std::string::npos);
+        CHECK(!store.load("../etc", &second, &error));
+        CHECK(!box::Store::valid_name("Upper"));
+        CHECK(!box::Store::valid_name("with space"));
+        CHECK(box::Store::valid_name("ok-name_1.2"));
+
+        // resolve accepts a plain directory (the builder's scratch workspace)
+        std::string resolved;
+        CHECK(store.resolve(rootfs.string(), &resolved, nullptr, &error));
+        CHECK(resolved == rootfs.string());
+
+        std::string removed_error;
+        CHECK(store.remove("t1", &removed_error));
+        CHECK(!store.remove("t1", &removed_error));
+        CHECK(!fs::exists(store.image_dir("t1")));
+    }
+
+    // ---- build without RUN: FROM scratch + COPY + ENV + CMD needs no root
+    {
+        const fs::path context = home / "context";
+        write_text_file((context / "app.sh").string(), "#!/bin/sh\necho app\n");
+        write_text_file((context / "CONTAINERFILE").string(),
+                        "FROM scratch\n"
+                        "COPY app.sh /app/app.sh\n"
+                        "COPY app.sh /app/\n"
+                        "ENV GREETING=hi\n"
+                        "WORKDIR /work\n"
+                        "CMD [\"/app/app.sh\"]\n");
+        box::Store store(home.string());
+        box::BuildOptions options;
+        options.tag = "built";
+        options.context = context.string();
+        std::vector<std::string> seen;
+        std::string error;
+        const box::ImageInfo image = box::build(
+            store, options,
+            [&](const box::BuildStep& step) { seen.push_back(step.instruction); }, &error);
+        CHECK(error.empty());
+        CHECK(image.name == "built");
+        CHECK(seen.size() == 6);
+        CHECK(fs::is_regular_file(store.rootfs_dir("built") + "/app/app.sh"));
+        CHECK(fs::is_regular_file(store.rootfs_dir("built") + "/app/app.sh"));  // dir form copies in
+        CHECK(fs::is_directory(store.rootfs_dir("built") + "/work"));
+        CHECK(image.cmd.size() == 1 && image.cmd[0] == "/app/app.sh");
+        CHECK(image.workdir == "/work");
+        CHECK(image.env.size() == 1 && image.env[0] == "GREETING=hi");
+
+        box::BuildOptions bad = options;
+        bad.context = (home / "empty-context").string();
+        fs::create_directories(bad.context);
+        write_text_file(bad.context + "/CONTAINERFILE", "COPY missing /x\n");
+        error.clear();
+        box::build(store, bad, nullptr, &error);
+        CHECK(error.find("first instruction must be FROM") != std::string::npos);
+
+        write_text_file(bad.context + "/CONTAINERFILE", "FROM scratch\nCOPY missing /x\n");
+        error.clear();
+        box::build(store, bad, nullptr, &error);
+        CHECK(error.find("no such file or directory") != std::string::npos);
+
+        bad.tag = "Bad Name";
+        write_text_file(bad.context + "/CONTAINERFILE", "FROM scratch\n");
+        error.clear();
+        box::build(store, bad, nullptr, &error);
+        CHECK(error.find("invalid image name") != std::string::npos);
+    }
+
+#ifndef _WIN32
+    // ---- the real engine. Needs root and a statically linked probe.
+    const std::string probe = "build/box_probe";
+    if (::geteuid() != 0) {
+        std::cout << "  (skipping container runs: needs root, run `sudo ./build/tests`)\n";
+    } else if (!fs::exists(probe)) {
+        std::cout << "  (skipping container runs: no static build/box_probe)\n";
+    } else {
+        setenv("VIC_BOX_HOME", home.string().c_str(), 1);
+        const fs::path rootfs = home / "probe-rootfs";
+        fs::create_directories(rootfs / "tmp");
+        fs::create_directories(rootfs / "proc");
+        fs::create_directories(rootfs / "bin");
+        fs::copy_file(probe, rootfs / "box_probe");
+        fs::copy_file(probe, rootfs / "bin" / "sh");  // the probe answers -c
+        fs::permissions(rootfs / "box_probe", fs::perms::owner_all | fs::perms::group_read | fs::perms::others_read);
+        fs::permissions(rootfs / "bin" / "sh", fs::perms::owner_all | fs::perms::group_read | fs::perms::others_read);
+        box::Store store(home.string());
+        box::ImageInfo info;
+        info.name = "probe";
+        info.cmd = {"/box_probe", "echo", "default-cmd"};
+        std::string error;
+        CHECK(store.save(info, rootfs.string(), &error));
+
+        auto run_probe = [&](const std::vector<std::string>& argv, const box::Limits& limits, bool network,
+                             int timeout_ms, std::string* output) {
+            box::Spec spec;
+            spec.image = "probe";
+            spec.cmd = argv;
+            spec.limits = limits;
+            spec.network = network;
+            spec.hostname = "test-box";
+            std::string collected;
+            const box::Result result = box::run(
+                spec,
+                output != nullptr ? std::function<void(const char*, std::size_t)>(
+                                        [&collected](const char* data, std::size_t n) { collected.append(data, n); })
+                                  : nullptr,
+                timeout_ms);
+            if (output != nullptr) *output = collected;
+            return result;
+        };
+
+        box::Limits limits;
+        limits.memory_bytes = 256ll << 20;
+        limits.cpus = 1.0;
+        limits.pids = 64;
+        limits.writable_bytes = 64ll << 20;
+
+        std::string out;
+        box::Result result = run_probe({"/box_probe", "pid"}, limits, true, 0, &out);
+        CHECK(result.ok());
+        CHECK(result.exit_code == 0);
+        CHECK(out == "1\n");  // PID namespace init
+        CHECK(result.id.rfind("b", 0) == 0);
+
+        result = run_probe({"/box_probe", "hostname"}, limits, true, 0, &out);
+        CHECK(out == "test-box\n");
+
+        result = run_probe({"/box_probe", "ls", "/"}, limits, true, 0, &out);
+        CHECK(out.find("box_probe") != std::string::npos);
+        CHECK(out.find("home") == std::string::npos);  // the host root is not visible
+
+        // the writable layer holds writes for the life of one container
+        result = run_probe({"/box_probe", "roundtrip", "/tmp/inside"}, limits, true, 0, &out);
+        CHECK(out.find("written-by-box-probe") != std::string::npos);
+
+        result = run_probe({"/box_probe", "mount"}, limits, true, 0, &out);
+        CHECK(out.find("mount-denied") != std::string::npos);  // seccomp
+
+        result = run_probe({"/box_probe", "interfaces"}, limits, false, 0, &out);
+        CHECK(out == "1\n");  // private net namespace: loopback only
+        result = run_probe({"/box_probe", "interfaces"}, limits, true, 0, &out);
+        CHECK(out == "2\n");
+
+        result = run_probe({"/box_probe", "exit", "7"}, limits, true, 0, &out);
+        CHECK(result.ok());
+        CHECK(result.exit_code == 7);
+
+        box::Spec spec;
+        spec.image = "probe";
+        spec.cmd = {"/box_probe", "env", "GREETING"};
+        spec.env = {"GREETING=from-spec"};
+        spec.limits = limits;
+        result = box::run(spec);
+        CHECK(result.ok() && result.exit_code == 0);  // inherited stdio path
+
+        // limits are enforced, not just recorded
+        box::Limits small = limits;
+        small.memory_bytes = 64ll << 20;
+        result = run_probe({"/box_probe", "alloc", "200"}, small, true, 0, &out);
+        CHECK(result.exit_code != 0);  // OOM-killed by the cgroup
+
+        box::Limits few = limits;
+        few.pids = 8;
+        result = run_probe({"/box_probe", "fork", "40"}, few, true, 0, &out);
+        CHECK(out.find("failed 0") == std::string::npos);
+
+        // the timeout kills the container and reports 124
+        const auto started = std::chrono::steady_clock::now();
+        result = run_probe({"/box_probe", "sleep", "30"}, limits, true, 1000, &out);
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - started)
+                                 .count();
+        CHECK(result.exit_code == 124);
+        CHECK(elapsed < 10000);
+
+        // an orphaned child does not outlive the container record
+        result = run_probe({"/bin/sh", "-c", "/box_probe sleep 30"}, limits, true, 1000, &out);
+        CHECK(result.exit_code == 124);
+
+        // a writable rootfs (what RUN steps use) keeps its writes
+        box::Spec mutable_spec;
+        mutable_spec.image = rootfs.string();  // a directory image
+        mutable_spec.cmd = {"/box_probe", "write", "/persisted"};
+        mutable_spec.limits = limits;
+        mutable_spec.writable_root = true;
+        result = box::run(mutable_spec);
+        CHECK(result.ok() && result.exit_code == 0);
+        CHECK(fs::is_regular_file(rootfs / "persisted"));
+
+        // ... and the default container layer does not
+        result = run_probe({"/box_probe", "write", "/ephemeral"}, limits, true, 0, &out);
+        CHECK(result.exit_code == 0);
+        CHECK(!fs::exists(rootfs / "ephemeral"));
+
+        // a missing binary is a setup error, not an exit code
+        result = run_probe({"/definitely-not-here"}, limits, true, 0, &out);
+        CHECK(!result.ok());
+        CHECK(result.error.find("cannot run") != std::string::npos);
+        CHECK(result.exit_code == -1);
+
+        // FROM scratch + COPY + RUN persists through the builder
+        const fs::path context = home / "build-context";
+        fs::create_directories(context);
+        fs::copy_file(probe, context / "box_probe");
+        write_text_file((context / "CONTAINERFILE").string(),
+                        "FROM scratch\n"
+                        "COPY box_probe /box_probe\n"
+                        "COPY box_probe /bin/sh\n"
+                        "RUN /box_probe write /persisted\n"
+                        "CMD [\"/box_probe\", \"cat\", \"/persisted\"]\n");
+        box::BuildOptions options;
+        options.tag = "built-box";
+        options.context = context.string();
+        options.limits = limits;
+        error.clear();
+        const box::ImageInfo built = box::build(store, options, nullptr, &error);
+        CHECK(error.empty());
+        CHECK(built.name == "built-box");
+        box::Spec built_spec;
+        built_spec.image = "built-box";
+        built_spec.limits = limits;
+        std::string built_out;
+        const box::Result built_run = box::run(
+            built_spec, [&built_out](const char* data, std::size_t n) { built_out.append(data, n); }, 0);
+        CHECK(built_run.ok());
+        CHECK(built_out.find("written-by-box-probe") != std::string::npos);
+
+        // --keep leaves a record behind (docker's default); the rest clean up
+        box::Spec kept;
+        kept.image = "probe";
+        kept.cmd = {"/box_probe", "echo", "kept"};
+        kept.limits = limits;
+        kept.keep = true;
+        const box::Result kept_run = box::run(kept);
+        CHECK(kept_run.ok());
+        bool found = false;
+        for (const auto& container : store.containers()) found = found || container.id == kept_run.id;
+        CHECK(found);
+        std::string remove_error;
+        CHECK(store.remove_container(kept_run.id, &remove_error));
+        CHECK(!store.remove_container(kept_run.id, &remove_error));
+        CHECK(store.containers().empty());
+    }
+#endif
+
+    fs::remove_all(home);
+}
+
+int main(int argc, char** argv) {
+    // An optional argument runs just the groups whose name contains it, which
+    // is how the container tests run as root: `sudo ./build/tests box`.
+    const std::string filter = argc > 1 ? argv[1] : "";
+    const std::pair<const char*, void (*)()> groups[] = {
+        {"fp16", test_fp16_roundtrip},
+        {"quantisation", test_quant_error},
+        {"container", test_container_roundtrip},
+        {"lock", test_runtime_lock},
+        {"integrity", test_integrity},
+        {"signature", test_signature},
+        {"tokenizer", test_tokenizers},
+        {"forward", test_forward_and_sampling},
+        {"context", test_context_limit},
+        {"vic-ax", test_vic_ax},
+        {"prefill", test_vic_ax_prefill},
+        {"kv", test_kv_quant},
+        {"npu", test_npu_backend},
+        {"studio", test_studio},
+        {"box", test_box},
+    };
     try {
-        test_fp16_roundtrip();
-        test_quant_error();
-        test_container_roundtrip();
-        test_runtime_lock();
-        test_integrity();
-        test_signature();
-        test_tokenizers();
-        test_forward_and_sampling();
-        test_context_limit();
-        test_vic_ax();
-        test_vic_ax_prefill();
-        test_kv_quant();
-        test_npu_backend();
-        test_studio();
+        for (const auto& group : groups) {
+            if (!filter.empty() && std::string(group.first).find(filter) == std::string::npos) continue;
+            group.second();
+        }
     } catch (const std::exception& e) {
         std::cerr << "unexpected exception: " << e.what() << "\n";
         return 1;

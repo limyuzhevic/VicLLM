@@ -12,9 +12,14 @@ the tokenizer are deliberately hand-written.
 ## Build and test
 
 ```bash
+make test                 # ~8600 checks, unprivileged
+sudo ./build/tests box    # engine tests (namespaces, cgroups, seccomp)
+```
+
+```bash
 make            # build/vic, -O3 -march=native -fopenmp
 make ARCH=      # portable binary
-make test       # build/tests, must stay green (8535 checks)
+make test       # build/tests, must stay green (8605 checks unprivileged)
 make assets     # web/* -> src/ui_assets.cpp (python3), needed after UI edits
 make clean
 ```
@@ -106,6 +111,29 @@ determinism, context overflow.
   implemented; unknown tokenizer models must throw, not guess. Parity was
   validated against HF `tokenizers` 0.21 on 150 randomised strings and must be
   re-checked if `pretokenize`/`bpe_piece` change.
+
+## vic box (the container engine)
+
+`src/box/box.{hpp,cpp}` is a container runtime: `unshare` mount/pid/uts/ipc
+namespaces, `pivot_root`, tmpfs writable layer (overlayfs when the kernel
+allows it), cgroup v2 limits, seccomp. `vic box ...` in `src/main.cpp` is the
+CLI; `src/studio.cpp` exposes `POST /api/box/run` (SSE) and
+`POST /api/tools/fetch` for agents.
+
+Things that bite:
+
+* Container runs need root (`geteuid() == 0`). `make test` covers the logic;
+  `sudo ./build/tests box` covers the engine. Never make the unprivileged suite
+  depend on root.
+* Symlinks in image trees are copied as links and `lexically_relative`, never
+  `fs::relative` - the latter resolves links and can walk out of the tree.
+* `RUN` steps run with `Spec::writable_root` (bind mount of the work rootfs);
+  normal runs use the tmpfs layer and lose their writes.
+* The supervisor must reap everything it adopts (`PR_SET_CHILD_SUBREAPER` +
+  `cgroup.kill` + waitpid until `ECHILD`); a SIGKILLed supervisor leaves
+  zombies under the host's init.
+* `sudo vic box run ...` in a terminal-managed pty can look hung after the
+  container exits; redirect stdout/stderr when driving it from a script.
 
 ## Vic Studio (the UI)
 

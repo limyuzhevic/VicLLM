@@ -143,6 +143,10 @@ class Studio {
     void api_chat(const http::Request& req, http::Response& res);
     void api_chats(const http::Request& req, http::Response& res);
     void api_jobs(http::Response& res);
+    // Sandbox + tools: the surface agents call (see docs/BOX.md).
+    void api_box(const http::Request& req, http::Response& res);
+    void api_tools(const http::Request& req, http::Response& res);
+    void api_box_run(const http::Request& req, http::Response& res);
     void static_asset(const http::Request& req, http::Response& res);
 
     void start_job(const std::string& kind, const std::string& model_id, const std::string& label);
@@ -166,6 +170,8 @@ class Studio {
 
     // Generation is serialised: one model, one GPU-less CPU pipeline.
     mutable std::mutex gen_mu_;
+    // One container at a time: a sandbox per request would fight over limits.
+    mutable std::mutex box_mu_;
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> running_{false};
     std::unique_ptr<http::Server> server_;

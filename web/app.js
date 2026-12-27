@@ -45,6 +45,20 @@ const els = {
   askCancel: $('#askCancel'),
   askConfirm: $('#askConfirm'),
   toasts: $('#toasts'),
+  boxForm: $('#boxForm'),
+  boxImage: $('#boxImage'),
+  boxCmd: $('#boxCmd'),
+  boxMem: $('#boxMem'),
+  boxCpus: $('#boxCpus'),
+  boxTimeout: $('#boxTimeout'),
+  boxNet: $('#boxNet'),
+  boxRunBtn: $('#boxRunBtn'),
+  boxClear: $('#boxClear'),
+  boxRefresh: $('#boxRefresh'),
+  boxImageList: $('#boxImageList'),
+  boxConsole: $('#boxConsole'),
+  boxExit: $('#boxExit'),
+  boxNote: $('#boxNote'),
 };
 
 const state = {
@@ -61,6 +75,8 @@ const state = {
   controller: null,
   view: 'agent',
   lastStateJson: '',
+  boxImages: [],
+  boxIdle: true,
 };
 
 /* ------------------------------------------------------------------- utils */
@@ -142,6 +158,7 @@ function markdown(text) {
 function syncUrl() {
   const params = new URLSearchParams(location.search);
   if (state.view === 'models') params.set('view', 'models');
+  else if (state.view === 'sandbox') params.set('view', 'sandbox');
   else params.delete('view');
   if (state.chat && state.chat.id) params.set('chat', state.chat.id);
   else params.delete('chat');
@@ -156,6 +173,7 @@ function setView(view) {
   els.nav.forEach((n) => n.classList.toggle('is-active', n.dataset.view === view));
   if (view === 'agent') setTimeout(() => els.input.focus(), 60);
   if (view === 'models') refresh();
+  if (view === 'sandbox') refreshBox();
 }
 
 function setCollapsed(collapsed) {
@@ -627,6 +645,128 @@ function autoGrow() {
   t.style.height = `${Math.min(t.scrollHeight, 220)}px`;
 }
 
+
+/* --------------------------------------------------------------- sandbox */
+
+async function refreshBox() {
+  try {
+    const res = await fetch('/api/box/images');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    state.boxImages = data.images || [];
+    if (!data.root) {
+      els.boxNote.hidden = false;
+      els.boxNote.textContent =
+        'The sandbox runs containers, so it needs root: restart with `sudo vic ui` (the rest of the studio works unprivileged).';
+    } else if (!state.boxImages.length) {
+      els.boxNote.hidden = false;
+      els.boxNote.innerHTML =
+        'No images yet. Build one with <code>sudo vic box build DIR -t mybox</code>, or import a rootfs with <code>sudo vic box import NAME /path/to/rootfs</code>.';
+    } else {
+      els.boxNote.hidden = true;
+    }
+    els.boxImage.innerHTML = state.boxImages
+      .map((img) => `<option value="${esc(img.name)}">${esc(img.name)} · ${bytes(img.bytes)}</option>`)
+      .join('');
+    els.boxImageList.innerHTML = state.boxImages
+      .map(
+        (img) =>
+          `<button type="button" class="box-img" data-image="${esc(img.name)}" aria-pressed="${
+            els.boxImage.value === img.name
+          }"><b>${esc(img.name)}</b><span>${bytes(img.bytes)} · ${img.files} files</span></button>`
+      )
+      .join('');
+    $$('.box-img').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        els.boxImage.value = btn.dataset.image;
+        $$('.box-img').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      })
+    );
+  } catch (err) {
+    els.boxNote.hidden = false;
+    els.boxNote.textContent = `Cannot read images: ${err.message}`;
+  }
+}
+
+function boxAppend(text, kind = '') {
+  const node = document.createElement('span');
+  if (kind) node.className = kind;
+  node.textContent = text;
+  els.boxConsole.appendChild(node);
+  els.boxConsole.scrollTop = els.boxConsole.scrollHeight;
+}
+
+async function runBox(ev) {
+  ev.preventDefault();
+  if (!state.boxIdle) return;
+  const image = els.boxImage.value;
+  if (!image) {
+    toast('No image selected', 'bad');
+    return;
+  }
+  const cmd = els.boxCmd.value.trim();
+  state.boxIdle = false;
+  els.boxRunBtn.disabled = true;
+  els.boxExit.textContent = 'running…';
+  els.boxExit.classList.remove('bad');
+  els.boxConsole.textContent = '';
+
+  const body = {
+    image,
+    memory_mb: Number(els.boxMem.value),
+    cpus: Number(els.boxCpus.value),
+    timeout_s: Number(els.boxTimeout.value),
+    network: els.boxNet.checked,
+  };
+  if (cmd) body.cmd = cmd;
+
+  try {
+    const res = await fetch('/api/box/run', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let cut;
+      while ((cut = buffer.indexOf('\n\n')) >= 0) {
+        const frame = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 2);
+        const line = frame.split('\n').find((l) => l.startsWith('data: '));
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line.slice(6));
+        } catch (_) {
+          continue;
+        }
+        if (msg.type === 'output') {
+          boxAppend(msg.text);
+        } else if (msg.type === 'error') {
+          boxAppend(`${msg.error}\n`, 'err');
+          els.boxExit.textContent = 'failed';
+          els.boxExit.classList.add('bad');
+        } else if (msg.type === 'exit') {
+          els.boxExit.textContent = `exit ${msg.code} · ${msg.id}`;
+          els.boxExit.classList.toggle('bad', msg.code !== 0);
+        }
+      }
+    }
+  } catch (err) {
+    boxAppend(`${err.message}\n`, 'err');
+    els.boxExit.textContent = 'failed';
+    els.boxExit.classList.add('bad');
+  } finally {
+    state.boxIdle = true;
+    els.boxRunBtn.disabled = false;
+  }
+}
+
 /* ------------------------------------------------------------------- wire */
 
 function wire() {
@@ -637,6 +777,9 @@ function wire() {
   });
   els.newChat.addEventListener('click', createChat);
   els.nav.forEach((n) => n.addEventListener('click', () => setView(n.dataset.view)));
+  if (els.boxForm) els.boxForm.addEventListener('submit', runBox);
+  if (els.boxRefresh) els.boxRefresh.addEventListener('click', refreshBox);
+  if (els.boxClear) els.boxClear.addEventListener('click', () => (els.boxConsole.textContent = ''));
   els.orb.addEventListener('click', () => {
     els.orb.classList.remove('pulse');
     void els.orb.offsetWidth;
@@ -730,6 +873,7 @@ async function boot() {
   const params = new URLSearchParams(location.search);
   const linkedChat = params.get('chat');
   if (params.get('view') === 'models') setView('models');
+  else if (params.get('view') === 'sandbox') setView('sandbox');
   if (linkedChat) openChat(linkedChat);
   els.input.focus();
   // Keep the sidebar, model list and job progress in sync with the server.

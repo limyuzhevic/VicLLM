@@ -1,5 +1,7 @@
 #include "studio.hpp"
 
+#include "box/box.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -10,6 +12,12 @@
 #include <iostream>
 #include <sstream>
 #include <thread>
+
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "ax/ax.hpp"
 #include "convert.hpp"
@@ -805,6 +813,317 @@ void Studio::api_jobs(http::Response& res) {
     send_json(res, 200, out);
 }
 
+
+/* ---------------------------------------------------------------- sandbox */
+
+namespace {
+
+// The fetch tool needs TLS, which the zero-dependency client cannot do, so it
+// drives the system curl when it is installed. argv form, never a shell.
+struct FetchResult {
+    long status = 0;
+    std::string title;
+    std::string text;
+    std::string error;
+};
+
+std::string collapse_whitespace(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    bool space = false;
+    for (const char ch : in) {
+        const bool is_space = ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+        if (is_space) {
+            space = true;
+            continue;
+        }
+        if (space && !out.empty()) out.push_back(' ');
+        space = false;
+        out.push_back(ch);
+    }
+    return out;
+}
+
+std::string strip_html(const std::string& html, std::string* title) {
+    std::string text;
+    text.reserve(html.size() / 2);
+    for (std::size_t i = 0; i < html.size();) {
+        if (html.compare(i, 7, "<script") == 0 || html.compare(i, 6, "<style") == 0) {
+            const std::string close = html.compare(i, 7, "<script") == 0 ? "</script>" : "</style>";
+            const std::size_t end = html.find(close, i);
+            i = end == std::string::npos ? html.size() : end + close.size();
+            continue;
+        }
+        if (html[i] == '<') {
+            if (html.compare(i, 7, "<title>") == 0) {
+                const std::size_t end = html.find("</title>", i);
+                if (end != std::string::npos && title != nullptr) {
+                    *title = collapse_whitespace(html.substr(i + 7, end - i - 7));
+                }
+            }
+            const std::size_t end = html.find('>', i);
+            i = end == std::string::npos ? html.size() : end + 1;
+            text.push_back(' ');
+            continue;
+        }
+        text.push_back(html[i]);
+        ++i;
+    }
+    struct Entity {
+        const char* from;
+        const char* to;
+    };
+    static const Entity kEntities[] = {{"&nbsp;", " "}, {"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"},
+                                       {"&quot;", "\""}, {"&#39;", "'"}};
+    for (const Entity& entity : kEntities) {
+        std::size_t pos = 0;
+        while ((pos = text.find(entity.from, pos)) != std::string::npos) {
+            text.replace(pos, std::strlen(entity.from), entity.to);
+            pos += std::strlen(entity.to);
+        }
+    }
+    return collapse_whitespace(text);
+}
+
+FetchResult fetch_url(const std::string& url) {
+    FetchResult result;
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+        result.error = "only http:// and https:// urls are fetched";
+        return result;
+    }
+    const char* curl = nullptr;
+    for (const char* candidate : {"/usr/local/bin/curl", "/usr/bin/curl", "/bin/curl"}) {
+        if (::access(candidate, X_OK) == 0) {
+            curl = candidate;
+            break;
+        }
+    }
+    if (curl == nullptr) {
+        result.error = "the fetch tool needs curl installed";
+        return result;
+    }
+    int out_pipe[2];
+    int err_pipe[2];
+    if (::pipe(out_pipe) != 0 || ::pipe(err_pipe) != 0) {
+        result.error = "pipe() failed";
+        return result;
+    }
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::dup2(err_pipe[1], STDERR_FILENO);
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        ::close(err_pipe[0]);
+        ::close(err_pipe[1]);
+        const char* argv[] = {curl,        "-sS",  "-L",          "--max-time", "20",
+                              "--max-filesize", "2097152", "-A", "vic-studio/1.0", url.c_str(), nullptr};
+        ::execv(curl, const_cast<char* const*>(argv));
+        ::_exit(127);
+    }
+    ::close(out_pipe[1]);
+    ::close(err_pipe[1]);
+    std::string body;
+    std::string errors;
+    char buffer[8192];
+    for (;;) {
+        const ssize_t n = ::read(out_pipe[0], buffer, sizeof buffer);
+        if (n > 0) {
+            body.append(buffer, static_cast<std::size_t>(n));
+            if (body.size() > 4u << 20) break;
+            continue;
+        }
+        break;
+    }
+    for (;;) {
+        const ssize_t n = ::read(err_pipe[0], buffer, sizeof buffer);
+        if (n > 0) {
+            errors.append(buffer, static_cast<std::size_t>(n));
+            continue;
+        }
+        break;
+    }
+    ::close(out_pipe[0]);
+    ::close(err_pipe[0]);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    result.status = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    if (result.status != 0) {
+        result.error = errors.empty() ? "fetch failed (curl exit " + std::to_string(result.status) + ")"
+                                      : collapse_whitespace(errors);
+        return result;
+    }
+    result.text = strip_html(body, &result.title);
+    if (result.text.size() > 20000) result.text = result.text.substr(0, 20000) + " ...";
+    return result;
+}
+
+}  // namespace
+
+void Studio::api_box(const http::Request& req, http::Response& res) {
+    const box::Store store;
+    if (req.path == "/api/box/images") {
+        json::Value arr = json::Value::array_of();
+        for (const box::ImageInfo& image : store.images()) {
+            json::Value item = json::Value::object_of();
+            item.set("name", json::Value::string_of(image.name));
+            item.set("created", json::Value::string_of(image.created));
+            item.set("digest", json::Value::string_of(image.digest));
+            item.set("bytes", json::Value::number_of(static_cast<double>(image.bytes)));
+            item.set("files", json::Value::number_of(static_cast<double>(image.files)));
+            json::Value cmd = json::Value::array_of();
+            for (const auto& arg : image.cmd) cmd.array.push_back(json::Value::string_of(arg));
+            item.set("cmd", std::move(cmd));
+            arr.array.push_back(std::move(item));
+        }
+        json::Value out = json::Value::object_of();
+        out.set("images", std::move(arr));
+        out.set("home", json::Value::string_of(store.home()));
+        out.set("root", json::Value::boolean_of(::geteuid() == 0));
+        send_json(res, 200, out);
+        return;
+    }
+    if (req.path == "/api/box/containers") {
+        json::Value arr = json::Value::array_of();
+        for (const box::ContainerInfo& c : store.containers()) {
+            json::Value item = json::Value::object_of();
+            item.set("id", json::Value::string_of(c.id));
+            item.set("image", json::Value::string_of(c.image));
+            item.set("status", json::Value::string_of(c.status));
+            item.set("exit_code", json::Value::number_of(c.exit_code));
+            item.set("command", json::Value::string_of(c.command));
+            item.set("started", json::Value::string_of(c.started));
+            arr.array.push_back(std::move(item));
+        }
+        json::Value out = json::Value::object_of();
+        out.set("containers", std::move(arr));
+        send_json(res, 200, out);
+        return;
+    }
+    if (req.path == "/api/box/run") {
+        if (req.method != "POST") {
+            send_error(res, 405, "POST only");
+            return;
+        }
+        api_box_run(req, res);
+        return;
+    }
+    send_error(res, 404, "unknown box endpoint");
+}
+
+void Studio::api_box_run(const http::Request& req, http::Response& res) {
+    if (!res.open_stream(200, "text/event-stream")) return;
+    const auto emit = [&](const char* type, const char* key, const std::string& value) {
+        json::Value ev = json::Value::object_of();
+        ev.set("type", json::Value::string_of(type));
+        if (key != nullptr) ev.set(key, json::Value::string_of(value));
+        res.write_event(json::dump(ev));
+    };
+    const auto fail = [&](const std::string& message) {
+        emit("error", "error", message);
+        res.close();
+    };
+    if (::geteuid() != 0) {
+        fail("the sandbox needs root: start `sudo vic ui` (it is a container runtime)");
+        return;
+    }
+    json::Value body;
+    try {
+        body = must_parse(req.body);
+    } catch (const std::exception& e) {
+        fail(std::string("bad JSON: ") + e.what());
+        return;
+    }
+    box::Spec spec;
+    spec.image = body.find("image") != nullptr ? body.find("image")->str_or("") : "";
+    if (spec.image.empty()) {
+        fail("image is required");
+        return;
+    }
+    if (const json::Value* cmd = body.find("cmd"); cmd != nullptr) {
+        if (cmd->is_array()) {
+            for (const json::Value& part : cmd->array) spec.cmd.push_back(part.str_or(""));
+        } else if (cmd->is_string() && !cmd->str().empty()) {
+            spec.cmd = {"/bin/sh", "-c", cmd->str()};
+        }
+    }
+    if (const json::Value* env = body.find("env"); env != nullptr && env->is_object()) {
+        for (const auto& pair : env->object) spec.env.push_back(pair.first + "=" + pair.second.str_or(""));
+    }
+    if (body.find("memory_mb") != nullptr) {
+        spec.limits.memory_bytes = static_cast<std::int64_t>(body.find("memory_mb")->int_or(512)) * 1024 * 1024;
+    }
+    if (body.find("cpus") != nullptr) spec.limits.cpus = body.find("cpus")->num_or(1.0);
+    if (body.find("pids") != nullptr) spec.limits.pids = static_cast<int>(body.find("pids")->int_or(256));
+    if (body.find("network") != nullptr) spec.network = body.find("network")->bool_or(true);
+    const int timeout_ms = body.find("timeout_s") != nullptr
+                               ? static_cast<int>(body.find("timeout_s")->int_or(60) * 1000)
+                               : 0;
+
+    std::lock_guard<std::mutex> lock(box_mu_);
+    const box::Result result = box::run(
+        spec, [&](const char* data, std::size_t n) { emit("output", "text", std::string(data, n)); }, timeout_ms);
+    if (!result.ok()) {
+        fail(result.error);
+        return;
+    }
+    json::Value done = json::Value::object_of();
+    done.set("type", json::Value::string_of("exit"));
+    done.set("code", json::Value::number_of(result.exit_code));
+    done.set("id", json::Value::string_of(result.id));
+    res.write_event(json::dump(done));
+    res.close();
+}
+
+void Studio::api_tools(const http::Request& req, http::Response& res) {
+    if (req.path == "/api/tools" && req.method == "GET") {
+        json::Value arr = json::Value::array_of();
+        const std::pair<const char*, const char*> tools[] = {
+            {"box_images", "list sandbox images (GET /api/box/images)"},
+            {"box_run", "run a command in a container (POST /api/box/run, SSE output)"},
+            {"box_containers", "list container records (GET /api/box/containers)"},
+            {"web_fetch", "fetch a URL as text (POST /api/tools/fetch {\"url\":...})"},
+        };
+        for (const auto& tool : tools) {
+            json::Value item = json::Value::object_of();
+            item.set("name", json::Value::string_of(tool.first));
+            item.set("description", json::Value::string_of(tool.second));
+            arr.array.push_back(std::move(item));
+        }
+        json::Value out = json::Value::object_of();
+        out.set("tools", std::move(arr));
+        send_json(res, 200, out);
+        return;
+    }
+    if (req.path == "/api/tools/fetch") {
+        if (req.method != "POST") {
+            send_error(res, 405, "POST only");
+            return;
+        }
+        std::string url;
+        try {
+            const json::Value body = must_parse(req.body);
+            url = body.find("url") != nullptr ? body.find("url")->str_or("") : "";
+        } catch (const std::exception& e) {
+            send_error(res, 400, std::string("bad JSON: ") + e.what());
+            return;
+        }
+        const FetchResult fetched = fetch_url(url);
+        if (!fetched.error.empty()) {
+            send_error(res, 400, fetched.error);
+            return;
+        }
+        json::Value out = json::Value::object_of();
+        out.set("url", json::Value::string_of(url));
+        out.set("title", json::Value::string_of(fetched.title));
+        out.set("text", json::Value::string_of(fetched.text));
+        send_json(res, 200, out);
+        return;
+    }
+    send_error(res, 404, "unknown tool endpoint");
+}
+
 void Studio::api_chats(const http::Request& req, http::Response& res) {
     const std::string& path = req.path;
     if (path == "/api/chats") {
@@ -1095,6 +1414,14 @@ void Studio::handle(const http::Request& req, http::Response& res) {
     const std::string& path = req.path;
     if (path.rfind("/api/", 0) != 0) {
         static_asset(req, res);
+        return;
+    }
+    if (path.rfind("/api/box", 0) == 0) {
+        api_box(req, res);
+        return;
+    }
+    if (path.rfind("/api/tools", 0) == 0) {
+        api_tools(req, res);
         return;
     }
     if (path == "/api/state") {

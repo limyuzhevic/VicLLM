@@ -72,6 +72,10 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
       <svg viewBox="0 0 24 24"><path d="M12 3 21 8v8l-9 5-9-5V8z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>
       <span>Models</span>
     </button>
+    <button class="nav-item" data-view="sandbox">
+      <svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="m8 10 2.5 2L8 14M13 14h3"/></svg>
+      <span>Sandbox</span>
+    </button>
   </nav>
 
   <div class="side-section">
@@ -149,6 +153,79 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
       <p>Point Vic at a <code>.vic</code> file, or at a folder of <code>.safetensors</code> shards to convert.</p>
       <button class="ghost" id="addModelBtn2">Add your first model</button>
     </div>
+  </section>
+
+  <section class="view view-sandbox" id="view-sandbox">
+    <header class="page-head">
+      <div>
+        <h2>Sandbox</h2>
+        <p>A container per command: private mount, pid, uts and ipc namespaces, tmpfs writes, cgroup limits.</p>
+      </div>
+      <button class="ghost" id="boxRefresh">Refresh</button>
+    </header>
+
+    <div class="box-note" id="boxNote" hidden></div>
+
+    <div class="box-grid">
+      <div class="box-images">
+        <div class="side-label">Images</div>
+        <div id="boxImageList" class="box-list"></div>
+        <p class="field-note">Build one with <code>sudo vic box build DIR -t TAG</code>.</p>
+      </div>
+
+      <form class="box-run" id="boxForm">
+        <label class="field">
+          <span>Image</span>
+          <select id="boxImage"></select>
+        </label>
+        <label class="field">
+          <span>Command</span>
+          <input id="boxCmd" placeholder="/bin/sh -c 'uname -a'" spellcheck="false" autocomplete="off">
+        </label>
+        <div class="box-row">
+          <label class="field">
+            <span>Memory</span>
+            <select id="boxMem">
+              <option value="128">128 MiB</option>
+              <option value="512" selected>512 MiB</option>
+              <option value="1024">1 GiB</option>
+              <option value="2048">2 GiB</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>CPUs</span>
+            <select id="boxCpus">
+              <option value="0.5">0.5</option>
+              <option value="1" selected>1</option>
+              <option value="2">2</option>
+              <option value="4">4</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Timeout</span>
+            <select id="boxTimeout">
+              <option value="10">10 s</option>
+              <option value="60" selected>60 s</option>
+              <option value="300">5 min</option>
+            </select>
+          </label>
+          <label class="field check">
+            <input type="checkbox" id="boxNet">
+            <span>Host network</span>
+          </label>
+        </div>
+        <div class="box-actions">
+          <button type="submit" class="primary" id="boxRunBtn">
+            <svg viewBox="0 0 24 24" class="plus"><path d="M8 5v14l11-7z"/></svg>
+            Run
+          </button>
+          <button type="button" class="ghost" id="boxClear">Clear</button>
+          <span class="box-exit" id="boxExit"></span>
+        </div>
+      </form>
+    </div>
+
+    <pre class="console" id="boxConsole" aria-live="polite"></pre>
   </section>
 </main>
 
@@ -1354,6 +1431,54 @@ html[data-theme="light"] .field input { background: rgba(255, 255, 255, .6); }
 }
 
 :focus-visible { outline: 2px solid rgba(255, 176, 144, .75); outline-offset: 2px; }
+
+/* --------------------------------------------------------------- sandbox */
+
+.view-sandbox { display: flex; flex-direction: column; gap: 18px; padding: 34px 40px 26px; }
+
+.box-grid { display: grid; grid-template-columns: minmax(200px, 240px) minmax(0, 1fr); gap: 20px; }
+
+.box-list { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+
+.box-img {
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 10px 12px; border-radius: 14px; text-align: left; cursor: pointer;
+  background: rgba(255, 255, 255, .045); border: 1px solid rgba(255, 255, 255, .08);
+  color: inherit; font: inherit;
+}
+.box-img:hover { background: rgba(255, 255, 255, .075); }
+.box-img[aria-pressed='true'] { border-color: rgba(255, 170, 120, .55); background: rgba(255, 170, 120, .12); }
+.box-img b { font-weight: 600; font-size: 13.5px; }
+.box-img span { font-size: 11.5px; color: var(--ink-3, #9aa0b4); }
+
+.box-run { display: flex; flex-direction: column; gap: 12px; }
+.box-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 12px; align-items: end; }
+.box-row .field.check { flex-direction: row; align-items: center; gap: 8px; white-space: nowrap; }
+.box-row .field.check input { width: 16px; height: 16px; accent-color: #ff9f6e; }
+.box-actions { display: flex; align-items: center; gap: 10px; }
+.box-exit { margin-left: auto; font-size: 12px; color: var(--ink-3, #9aa0b4); }
+.box-exit.bad { color: #ff8a8a; }
+
+.console {
+  margin: 0; min-height: 220px; max-height: 46vh; overflow: auto;
+  padding: 16px 18px; border-radius: 18px;
+  background: rgba(10, 12, 20, .55); border: 1px solid rgba(255, 255, 255, .08);
+  backdrop-filter: blur(18px) saturate(140%); -webkit-backdrop-filter: blur(18px) saturate(140%);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.55;
+  color: #dfe3ee; white-space: pre-wrap; word-break: break-word;
+}
+.console .err { color: #ff9b9b; }
+
+.box-note {
+  padding: 12px 14px; border-radius: 14px; font-size: 13px;
+  background: rgba(255, 170, 120, .12); border: 1px solid rgba(255, 170, 120, .35);
+}
+
+@media (max-width: 900px) {
+  .view-sandbox { padding: 22px 18px; }
+  .box-grid { grid-template-columns: 1fr; }
+  .box-row { grid-template-columns: 1fr 1fr; }
+}
 )VIC_CSS";
 const char kui_app_js[] = R"VIC_JS(/* Vic Studio - UI logic. Vanilla JS, no framework, no build step.
    Talks to the local Vic Studio server: /api/state, /api/models, /api/chats and
@@ -1402,6 +1527,20 @@ const els = {
   askCancel: $('#askCancel'),
   askConfirm: $('#askConfirm'),
   toasts: $('#toasts'),
+  boxForm: $('#boxForm'),
+  boxImage: $('#boxImage'),
+  boxCmd: $('#boxCmd'),
+  boxMem: $('#boxMem'),
+  boxCpus: $('#boxCpus'),
+  boxTimeout: $('#boxTimeout'),
+  boxNet: $('#boxNet'),
+  boxRunBtn: $('#boxRunBtn'),
+  boxClear: $('#boxClear'),
+  boxRefresh: $('#boxRefresh'),
+  boxImageList: $('#boxImageList'),
+  boxConsole: $('#boxConsole'),
+  boxExit: $('#boxExit'),
+  boxNote: $('#boxNote'),
 };
 
 const state = {
@@ -1418,6 +1557,8 @@ const state = {
   controller: null,
   view: 'agent',
   lastStateJson: '',
+  boxImages: [],
+  boxIdle: true,
 };
 
 /* ------------------------------------------------------------------- utils */
@@ -1499,6 +1640,7 @@ function markdown(text) {
 function syncUrl() {
   const params = new URLSearchParams(location.search);
   if (state.view === 'models') params.set('view', 'models');
+  else if (state.view === 'sandbox') params.set('view', 'sandbox');
   else params.delete('view');
   if (state.chat && state.chat.id) params.set('chat', state.chat.id);
   else params.delete('chat');
@@ -1513,6 +1655,7 @@ function setView(view) {
   els.nav.forEach((n) => n.classList.toggle('is-active', n.dataset.view === view));
   if (view === 'agent') setTimeout(() => els.input.focus(), 60);
   if (view === 'models') refresh();
+  if (view === 'sandbox') refreshBox();
 }
 
 function setCollapsed(collapsed) {
@@ -1984,6 +2127,128 @@ function autoGrow() {
   t.style.height = `${Math.min(t.scrollHeight, 220)}px`;
 }
 
+
+/* --------------------------------------------------------------- sandbox */
+
+async function refreshBox() {
+  try {
+    const res = await fetch('/api/box/images');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    state.boxImages = data.images || [];
+    if (!data.root) {
+      els.boxNote.hidden = false;
+      els.boxNote.textContent =
+        'The sandbox runs containers, so it needs root: restart with `sudo vic ui` (the rest of the studio works unprivileged).';
+    } else if (!state.boxImages.length) {
+      els.boxNote.hidden = false;
+      els.boxNote.innerHTML =
+        'No images yet. Build one with <code>sudo vic box build DIR -t mybox</code>, or import a rootfs with <code>sudo vic box import NAME /path/to/rootfs</code>.';
+    } else {
+      els.boxNote.hidden = true;
+    }
+    els.boxImage.innerHTML = state.boxImages
+      .map((img) => `<option value="${esc(img.name)}">${esc(img.name)} · ${bytes(img.bytes)}</option>`)
+      .join('');
+    els.boxImageList.innerHTML = state.boxImages
+      .map(
+        (img) =>
+          `<button type="button" class="box-img" data-image="${esc(img.name)}" aria-pressed="${
+            els.boxImage.value === img.name
+          }"><b>${esc(img.name)}</b><span>${bytes(img.bytes)} · ${img.files} files</span></button>`
+      )
+      .join('');
+    $$('.box-img').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        els.boxImage.value = btn.dataset.image;
+        $$('.box-img').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      })
+    );
+  } catch (err) {
+    els.boxNote.hidden = false;
+    els.boxNote.textContent = `Cannot read images: ${err.message}`;
+  }
+}
+
+function boxAppend(text, kind = '') {
+  const node = document.createElement('span');
+  if (kind) node.className = kind;
+  node.textContent = text;
+  els.boxConsole.appendChild(node);
+  els.boxConsole.scrollTop = els.boxConsole.scrollHeight;
+}
+
+async function runBox(ev) {
+  ev.preventDefault();
+  if (!state.boxIdle) return;
+  const image = els.boxImage.value;
+  if (!image) {
+    toast('No image selected', 'bad');
+    return;
+  }
+  const cmd = els.boxCmd.value.trim();
+  state.boxIdle = false;
+  els.boxRunBtn.disabled = true;
+  els.boxExit.textContent = 'running…';
+  els.boxExit.classList.remove('bad');
+  els.boxConsole.textContent = '';
+
+  const body = {
+    image,
+    memory_mb: Number(els.boxMem.value),
+    cpus: Number(els.boxCpus.value),
+    timeout_s: Number(els.boxTimeout.value),
+    network: els.boxNet.checked,
+  };
+  if (cmd) body.cmd = cmd;
+
+  try {
+    const res = await fetch('/api/box/run', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let cut;
+      while ((cut = buffer.indexOf('\n\n')) >= 0) {
+        const frame = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 2);
+        const line = frame.split('\n').find((l) => l.startsWith('data: '));
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line.slice(6));
+        } catch (_) {
+          continue;
+        }
+        if (msg.type === 'output') {
+          boxAppend(msg.text);
+        } else if (msg.type === 'error') {
+          boxAppend(`${msg.error}\n`, 'err');
+          els.boxExit.textContent = 'failed';
+          els.boxExit.classList.add('bad');
+        } else if (msg.type === 'exit') {
+          els.boxExit.textContent = `exit ${msg.code} · ${msg.id}`;
+          els.boxExit.classList.toggle('bad', msg.code !== 0);
+        }
+      }
+    }
+  } catch (err) {
+    boxAppend(`${err.message}\n`, 'err');
+    els.boxExit.textContent = 'failed';
+    els.boxExit.classList.add('bad');
+  } finally {
+    state.boxIdle = true;
+    els.boxRunBtn.disabled = false;
+  }
+}
+
 /* ------------------------------------------------------------------- wire */
 
 function wire() {
@@ -1994,6 +2259,9 @@ function wire() {
   });
   els.newChat.addEventListener('click', createChat);
   els.nav.forEach((n) => n.addEventListener('click', () => setView(n.dataset.view)));
+  if (els.boxForm) els.boxForm.addEventListener('submit', runBox);
+  if (els.boxRefresh) els.boxRefresh.addEventListener('click', refreshBox);
+  if (els.boxClear) els.boxClear.addEventListener('click', () => (els.boxConsole.textContent = ''));
   els.orb.addEventListener('click', () => {
     els.orb.classList.remove('pulse');
     void els.orb.offsetWidth;
@@ -2087,6 +2355,7 @@ async function boot() {
   const params = new URLSearchParams(location.search);
   const linkedChat = params.get('chat');
   if (params.get('view') === 'models') setView('models');
+  else if (params.get('view') === 'sandbox') setView('sandbox');
   if (linkedChat) openChat(linkedChat);
   els.input.focus();
   // Keep the sidebar, model list and job progress in sync with the server.

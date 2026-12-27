@@ -16,7 +16,7 @@ endif
 BUILD ?= build
 LIB_SRC := src/json.cpp src/sha256.cpp src/vic.cpp src/tokenizer.cpp src/model.cpp src/convert.cpp \
            src/ax/ax.cpp src/ax/kernels.cpp src/ax/ax_gpu.cpp src/ax/ax_npu.cpp \
-           src/http.cpp src/studio.cpp src/ui_assets.cpp
+           src/http.cpp src/studio.cpp src/ui_assets.cpp src/box/box.cpp
 LIB_OBJ := $(LIB_SRC:src/%.cpp=$(BUILD)/%.o)
 
 all: $(BUILD)/vic
@@ -40,7 +40,12 @@ $(BUILD)/tests: $(LIB_OBJ) $(BUILD)/tests.o
 
 -include $(LIB_OBJ:.o=.d) $(BUILD)/main.d $(BUILD)/tests.d
 
-test: $(BUILD)/tests
+# The container tests run a static probe inside the sandbox; a toolchain without
+# a static libc skips them instead of failing the build.
+$(BUILD)/box_probe: tests/box_probe.c | $(BUILD)
+	-$(CC) -O2 -static -w $< -o $@ 2>/dev/null
+
+test: $(BUILD)/tests $(BUILD)/box_probe
 	./$(BUILD)/tests
 
 # Re-embeds web/* into src/ui_assets.cpp (committed; make test catches staleness).

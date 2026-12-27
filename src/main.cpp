@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "ax/ax.hpp"
+#include "box/box.hpp"
 #include "convert.hpp"
 #include "studio.hpp"
 #include "json.hpp"
@@ -30,7 +31,7 @@ using namespace vic;
 const std::set<std::string> kBoolFlags = {"tensors", "json",    "deep",  "chat",     "stats",
                                           "quiet",   "stream",  "sign",  "ids",      "verbose",
                                           "help",    "no-crc",  "raw",   "no-fused", "require-signed", "bench",
-                                          "open", "no-autoload"};
+                                          "open", "no-autoload", "keep", "no-seccomp"};
 
 struct Args {
     std::vector<std::string> positional;
@@ -55,9 +56,14 @@ struct Args {
 };
 
 Args parse_args(int argc, char** argv, int start) {
+    static const std::set<std::string> kRepeatable = {"env"};
     Args args;
     for (int i = start; i < argc; ++i) {
         std::string arg = argv[i];
+        if (arg == "--") {  // everything after it belongs to the command
+            for (++i; i < argc; ++i) args.positional.emplace_back(argv[i]);
+            break;
+        }
         if (arg.rfind("--", 0) == 0) {
             const std::string name = arg.substr(2);
             if (kBoolFlags.count(name) != 0) {
@@ -65,7 +71,13 @@ Args parse_args(int argc, char** argv, int start) {
                 continue;
             }
             if (i + 1 >= argc) throw VicError("missing value for --" + name);
-            args.values[name] = argv[++i];
+            std::string& slot = args.values[name];
+            const std::string value = argv[++i];
+            if (kRepeatable.count(name) != 0 && !slot.empty()) {
+                slot += "," + value;
+            } else {
+                slot = value;
+            }
         } else if (!arg.empty() && arg[0] == '-' && arg.size() > 1) {
             if (i + 1 >= argc) throw VicError("missing value for " + arg);
             args.values[arg.substr(1)] = argv[++i];
@@ -96,6 +108,7 @@ void usage() {
         "  ax [FILE]                  Vic-AX capabilities; with FILE, cross-tier accuracy/speed\n"
         "  kv       FILE              KV-cache quantisation study (f32/f16/q8/q4, groups)\n"
         "  ui                         Start Vic Studio, the local UI (see docs/UI.md)\n"
+        "  box SUBCOMMAND             Container engine for agent sandboxes (see docs/BOX.md)\n"
         "\n"
         "global options:\n"
         "  --isa NAME                force kernel tier: scalar|avx2|avx512|vnni|auto\n"
@@ -118,6 +131,27 @@ void usage() {
         "  --ctx N                   context window (default: the model's maximum)\n"
         "  --no-autoload             do not reload the model that ran last time\n"
         "  --open                    open the UI in the default browser\n"
+        "\n"
+        "box subcommands:\n"
+        "  box run IMAGE [CMD...]     run a container from an image\n"
+        "  box build DIR -t TAG       build an image from DIR/CONTAINERFILE\n"
+        "  box import NAME DIR        register a rootfs directory as an image\n"
+        "  box images | rmi NAME      list or remove images\n"
+        "  box ps | rm ID            list or remove container records\n"
+        "box options:\n"
+        "  --memory-mb N              memory limit (default 512)\n"
+        "  --cpus F                   cpu limit, cores (default 1.0)\n"
+        "  --pids N                   process limit (default 256)\n"
+        "  --rw-mb N                  writable layer size in MB (default 256)\n"
+        "  --fs-mb N                  RLIMIT_FSIZE per file, 0 = off (default 0)\n"
+        "  --net host|none            network namespace (default host)\n"
+        "  --workdir DIR              working directory inside the container\n"
+        "  --env K=V[,...]            environment, repeatable\n"
+        "  --hostname NAME            container hostname (default vic-box)\n"
+        "  --timeout S                kill the container after S seconds\n"
+        "  --no-seccomp               do not install the syscall filter\n"
+        "  --keep                     keep the container directory for debugging\n"
+        "  -t TAG, -f FILE            build: image tag and CONTAINERFILE\n"
         "\n"
         "run options:\n"
         "  -n N            tokens to generate (default 64)\n"
@@ -897,6 +931,187 @@ int cmd_demo(const Args& args) {
     return 0;
 }
 
+
+box::Limits box_limits(const Args& args) {
+    box::Limits limits;
+    limits.memory_bytes = args.get_int("memory-mb", 512) * 1024 * 1024;
+    limits.cpus = args.get_double("cpus", 1.0);
+    limits.pids = static_cast<int>(args.get_int("pids", 256));
+    limits.writable_bytes = args.get_int("rw-mb", 256) * 1024 * 1024;
+    limits.file_bytes = args.get_int("fs-mb", 0) * 1024 * 1024;
+    return limits;
+}
+
+std::vector<std::string> box_env(const Args& args) {
+    std::vector<std::string> env;
+    std::string text = args.get("env");
+    while (!text.empty()) {
+        const std::size_t comma = text.find(',');
+        const std::string item = text.substr(0, comma);
+        if (!item.empty()) env.push_back(item);
+        if (comma == std::string::npos) break;
+        text = text.substr(comma + 1);
+    }
+    return env;
+}
+
+void box_usage() {
+    std::cout <<
+        "usage: vic box <run|build|import|images|rmi|ps|rm> ...\n"
+        "\n"
+        "  run IMAGE [CMD...]   run a container (root); exits with its code\n"
+        "  build DIR -t TAG     build an image from DIR/CONTAINERFILE\n"
+        "  import NAME DIR      register an existing rootfs directory as an image\n"
+        "  images               list images\n"
+        "  rmi NAME             remove an image\n"
+        "  ps                   list container records\n"
+        "  rm ID                remove a container record\n"
+        "\n"
+        "See `vic help` for the limits and namespace options, docs/BOX.md for the format.\n";
+}
+
+int cmd_box(const Args& args) {
+    if (args.positional.empty() || args.positional[0] == "help") {
+        box_usage();
+        return args.positional.empty() ? 1 : 0;
+    }
+    const std::string sub = args.positional[0];
+    const box::Store store;
+
+    if (sub == "run") {
+        if (args.positional.size() < 2) throw VicError("box run needs an image");
+        box::Spec spec;
+        spec.image = args.positional[1];
+        spec.cmd.assign(args.positional.begin() + 2, args.positional.end());
+        spec.limits = box_limits(args);
+        spec.env = box_env(args);
+        spec.workdir = args.get("workdir", "");
+        spec.hostname = args.get("hostname", "vic-box");
+        spec.network = args.get("net", "host") != "none";
+        spec.seccomp = !args.has("no-seccomp");
+        spec.keep = args.has("keep");
+        const int timeout_ms = static_cast<int>(args.get_int("timeout", 0) * 1000);
+        const box::Result result = box::run(spec, nullptr, timeout_ms);
+        if (!result.ok()) {
+            std::cerr << "vic box: " << result.error << "\n";
+            return 1;
+        }
+        return result.exit_code;
+    }
+    if (sub == "build") {
+        if (args.positional.size() < 2) throw VicError("box build needs a directory");
+        box::BuildOptions options;
+        options.tag = args.get("t", args.get("tag"));
+        if (options.tag.empty()) throw VicError("box build needs -t TAG");
+        options.context = args.positional[1];
+        options.file = args.get("f", args.get("file"));
+        options.limits = box_limits(args);
+        std::string error;
+        std::size_t index = 0;
+        const box::ImageInfo image = box::build(
+            store, options,
+            [&](const box::BuildStep& step) {
+                ++index;
+                std::cout << "step " << index << ": " << step.instruction << " " << step.detail << "\n" << std::flush;
+            },
+            &error);
+        if (!error.empty()) {
+            std::cerr << "vic box: " << error << "\n";
+            return 1;
+        }
+        std::cout << "built " << image.name << " (" << image.digest.substr(0, 19) << ", "
+                  << human_bytes(image.bytes) << ", " << image.files << " files)\n";
+        return 0;
+    }
+    if (sub == "import") {
+        if (args.positional.size() < 3) throw VicError("box import needs NAME and a rootfs directory");
+        const std::string name = args.positional[1];
+        const std::string rootfs = args.positional[2];
+        box::ImageInfo info;
+        info.name = name;
+        info.cmd = args.get("cmd").empty() ? std::vector<std::string>{"/bin/sh"} : box::split_words(args.get("cmd"));
+        info.workdir = args.get("workdir", "/");
+        info.env = box_env(args);
+        std::string error;
+        if (!store.save(info, rootfs, &error)) {
+            std::cerr << "vic box: " << error << "\n";
+            return 1;
+        }
+        box::ImageInfo stored;
+        store.load(name, &stored, nullptr);
+        std::cout << "imported " << name << " (" << human_bytes(stored.bytes) << ", " << stored.files << " files)\n";
+        return 0;
+    }
+    if (sub == "images") {
+        const auto images = store.images();
+        if (args.has("json")) {
+            json::Value out = json::Value::array_of();
+            for (const auto& image : images) {
+                json::Value item = json::Value::object_of();
+                item.set("name", json::Value::string_of(image.name));
+                item.set("created", json::Value::string_of(image.created));
+                item.set("digest", json::Value::string_of(image.digest));
+                item.set("bytes", json::Value::number_of(static_cast<double>(image.bytes)));
+                item.set("files", json::Value::number_of(static_cast<double>(image.files)));
+                item.set("workdir", json::Value::string_of(image.workdir));
+                json::Value cmd = json::Value::array_of();
+                for (const auto& arg : image.cmd) cmd.array.push_back(json::Value::string_of(arg));
+                item.set("cmd", std::move(cmd));
+                out.array.push_back(std::move(item));
+            }
+            std::cout << json::dump(out) << "\n";
+            return 0;
+        }
+        if (images.empty()) {
+            std::cout << "no images in " << store.home() << "\n";
+            return 0;
+        }
+        std::cout << "NAME                 SIZE       FILES  CREATED               DIGEST\n";
+        for (const auto& image : images) {
+            std::printf("%-20s %-10s %5zu  %-20s %s\n", image.name.c_str(), human_bytes(image.bytes).c_str(),
+                        image.files, image.created.c_str(), image.digest.substr(0, 19).c_str());
+        }
+        return 0;
+    }
+    if (sub == "rmi") {
+        if (args.positional.size() < 2) throw VicError("box rmi needs an image");
+        std::string error;
+        for (std::size_t i = 1; i < args.positional.size(); ++i) {
+            if (!store.remove(args.positional[i], &error)) {
+                std::cerr << "vic box: " << error << "\n";
+                return 1;
+            }
+            std::cout << "removed " << args.positional[i] << "\n";
+        }
+        return 0;
+    }
+    if (sub == "ps") {
+        const auto containers = store.containers();
+        if (containers.empty()) {
+            std::cout << "no containers\n";
+            return 0;
+        }
+        std::cout << "ID          IMAGE                STATUS   EXIT  PID    COMMAND\n";
+        for (const auto& item : containers) {
+            std::printf("%-11s %-20s %-8s %4d  %-6d %s\n", item.id.c_str(), item.image.c_str(), item.status.c_str(),
+                        item.exit_code, item.pid, item.command.c_str());
+        }
+        return 0;
+    }
+    if (sub == "rm") {
+        if (args.positional.size() < 2) throw VicError("box rm needs a container id");
+        std::string error;
+        for (std::size_t i = 1; i < args.positional.size(); ++i) {
+            if (!store.remove_container(args.positional[i], &error)) {
+                std::cerr << "vic box: " << error << "\n";
+                return 1;
+            }
+        }
+        return 0;
+    }
+    throw VicError("unknown box subcommand '" + sub + "'");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -938,6 +1153,7 @@ int main(int argc, char** argv) {
             return cmd_ax(args);
         }
         if (command == "kv") return cmd_kv(args);
+        if (command == "box") return cmd_box(args);
         if (command == "ui") {
             StudioOptions so;
             so.host = args.get("host", so.host);

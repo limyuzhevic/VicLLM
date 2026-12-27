@@ -66,6 +66,10 @@
       <svg viewBox="0 0 24 24"><path d="M12 3 21 8v8l-9 5-9-5V8z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>
       <span>Models</span>
     </button>
+    <button class="nav-item" data-view="sandbox">
+      <svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="m8 10 2.5 2L8 14M13 14h3"/></svg>
+      <span>Sandbox</span>
+    </button>
   </nav>
 
   <div class="side-section">
@@ -143,6 +147,79 @@
       <p>Point Vic at a <code>.vic</code> file, or at a folder of <code>.safetensors</code> shards to convert.</p>
       <button class="ghost" id="addModelBtn2">Add your first model</button>
     </div>
+  </section>
+
+  <section class="view view-sandbox" id="view-sandbox">
+    <header class="page-head">
+      <div>
+        <h2>Sandbox</h2>
+        <p>A container per command: private mount, pid, uts and ipc namespaces, tmpfs writes, cgroup limits.</p>
+      </div>
+      <button class="ghost" id="boxRefresh">Refresh</button>
+    </header>
+
+    <div class="box-note" id="boxNote" hidden></div>
+
+    <div class="box-grid">
+      <div class="box-images">
+        <div class="side-label">Images</div>
+        <div id="boxImageList" class="box-list"></div>
+        <p class="field-note">Build one with <code>sudo vic box build DIR -t TAG</code>.</p>
+      </div>
+
+      <form class="box-run" id="boxForm">
+        <label class="field">
+          <span>Image</span>
+          <select id="boxImage"></select>
+        </label>
+        <label class="field">
+          <span>Command</span>
+          <input id="boxCmd" placeholder="/bin/sh -c 'uname -a'" spellcheck="false" autocomplete="off">
+        </label>
+        <div class="box-row">
+          <label class="field">
+            <span>Memory</span>
+            <select id="boxMem">
+              <option value="128">128 MiB</option>
+              <option value="512" selected>512 MiB</option>
+              <option value="1024">1 GiB</option>
+              <option value="2048">2 GiB</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>CPUs</span>
+            <select id="boxCpus">
+              <option value="0.5">0.5</option>
+              <option value="1" selected>1</option>
+              <option value="2">2</option>
+              <option value="4">4</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Timeout</span>
+            <select id="boxTimeout">
+              <option value="10">10 s</option>
+              <option value="60" selected>60 s</option>
+              <option value="300">5 min</option>
+            </select>
+          </label>
+          <label class="field check">
+            <input type="checkbox" id="boxNet">
+            <span>Host network</span>
+          </label>
+        </div>
+        <div class="box-actions">
+          <button type="submit" class="primary" id="boxRunBtn">
+            <svg viewBox="0 0 24 24" class="plus"><path d="M8 5v14l11-7z"/></svg>
+            Run
+          </button>
+          <button type="button" class="ghost" id="boxClear">Clear</button>
+          <span class="box-exit" id="boxExit"></span>
+        </div>
+      </form>
+    </div>
+
+    <pre class="console" id="boxConsole" aria-live="polite"></pre>
   </section>
 </main>
 

@@ -222,6 +222,7 @@ vic ax [FILE] [--bench]                    Vic-AX features, tiers, microbenchmar
                                             with FILE: per-tier accuracy and speed
 vic kv       FILE [--prompt-len N]         KV-cache precision/group sweep
 vic ui [--port N] [--open]                 Vic Studio, the local UI
+vic box build|import|run|images|ps|rm ...  containers for agents (docs/BOX.md)
 ```
 
 Global options: `--isa scalar|avx2|avx512|vnni|auto`, `--precision int8|fp32|auto`,
@@ -250,6 +251,26 @@ $ ./build/vic ui --open                  # http://127.0.0.1:12000
 Same HTTP API, no framework, cross-platform sockets: see [docs/UI.md](docs/UI.md)
 for the endpoints, the state layout in `~/.vic/studio`, the options and the
 notes on Windows/macOS.
+
+## vic box (the container engine)
+
+`vic box` is a small container runtime in the same binary: namespaces,
+`pivot_root`, a tmpfs writable layer, cgroup v2 limits and a seccomp filter,
+with no daemon and no third-party code. It is what lets an agent run commands,
+build things and reach the network in an isolated tree instead of on your
+home directory.
+
+```bash
+sudo vic box import base /srv/debian-rootfs
+sudo vic box run --memory-mb 256 --timeout 30 base -- /bin/sh -c 'uname -sr; ls /'
+sudo vic box build ./ctx -t mybox        # ./ctx/CONTAINERFILE
+```
+
+![Sandbox](docs/ui/sandbox.png)
+
+The Studio adds a Sandbox page and the API an agent calls
+(`POST /api/box/run` streams output, `POST /api/tools/fetch` reads a URL as
+text). Details, options and limits: [docs/BOX.md](docs/BOX.md).
 
 ## Security model
 
@@ -286,12 +307,14 @@ src/model.*        LLaMA runtime: RMSNorm, RoPE, GQA, KV cache, sampling
 src/convert.*      safetensors -> .vic, random demo model
 src/http.*         minimal socket HTTP/1.1 server and client
 src/studio.*       Vic Studio API: models, chats, conversion jobs, SSE chat
+src/box/           container engine: images, namespaces, cgroups, seccomp
 src/ui_assets.cpp  web/* embedded by tools/embed_assets.py (make assets)
 web/               index.html, app.css, app.js, logo.svg - the UI sources
 src/main.cpp       the `vic` CLI
 tests/tests.cpp    test suite (make test)
 docs/FORMAT.md     byte-level specification
 docs/UI.md         the UI, its API and how assets are embedded
+docs/BOX.md        the container engine, its CLI and the agent API
 ```
 
 ## Roadmap
