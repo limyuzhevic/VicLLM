@@ -1401,6 +1401,8 @@ void test_box() {
 
         result = run_probe({"/box_probe", "hostname"}, limits, true, 0, &out);
         CHECK(out == "test-box\n");
+        result = run_probe({"/box_probe", "cat", "/etc/hostname"}, limits, true, 0, &out);
+        CHECK(out.rfind("test-box", 0) == 0);  // generated, so tools agree with gethostname()
 
         result = run_probe({"/box_probe", "ls", "/"}, limits, true, 0, &out);
         CHECK(out.find("box_probe") != std::string::npos);

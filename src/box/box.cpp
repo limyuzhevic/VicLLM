@@ -677,10 +677,13 @@ void bind_dir(const std::string& source, const std::string& target, int err_fd) 
     mount_checked("tmpfs", plan.merged + "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, "size=67108864,mode=1777",
                   err_fd);
 
-    if (plan.network) {  // a private network only has loopback; the image can add more
+    if (plan.network) {  // a private network only has loopback, so these stay as the image left them
         bind_file("/etc/resolv.conf", plan.merged + "/etc/resolv.conf", err_fd);
         bind_file("/etc/hosts", plan.merged + "/etc/hosts", err_fd);
     }
+    // Tools read the name from the file, not from the syscall.
+    mkdir_p(plan.merged + "/etc");
+    if (!plan.writable_root) write_text(plan.merged + "/etc/hostname", plan.hostname + "\n");
 
     if (!plan.cgroup.empty() && !write_text(plan.cgroup + "/cgroup.procs", "0")) {
         fail(err_fd, "cannot join cgroup " + plan.cgroup);
