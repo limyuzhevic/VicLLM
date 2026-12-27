@@ -1,0 +1,163 @@
+== Vic-AX phase 2 ==
+date (UTC)    : 20261227T053501Z
+kernel        : Linux 6.8.0-1055-gke x86_64 GNU/Linux
+cpu           : AMD EPYC 9B14
+cpus online   : 4
+compiler      : g++ (Debian 14.2.0-19) 14.2.0
+git commit    : 33017f4
+vic binary    : ./build/vic
+VIC Acceleration Engine (vic-AX)
+
+cpu       : AMD EPYC 9B14 (2 cores / 4 threads)
+threads   : 2
+features  : avx2 fma avx512f avx512bw avx512vl avx512vnni avx512bf16
+selected  : avx512-vnni (avx512-vnni)
+precision : int8 W8A8
+build     : 14.2.0, optimized, arch -march=native
+npu       : none (2 validated of 2 discovered)
+gpu       : none - not built (make AX_GPU=1)
+    scalar : available
+    avx2 : available
+    avx512 : available
+  * avx512-vnni : available, validated
+
+npu backends:
+  cpu-reference   vic         scalar C++ (oracle)               validated
+  cpu-vector      vic         selected CPU tier: avx512-vnni    validated
+VIC Acceleration Engine (vic-AX)
+
+cpu       : AMD EPYC 9B14 (2 cores / 4 threads)
+threads   : 2
+features  : avx2 fma avx512f avx512bw avx512vl avx512vnni avx512bf16
+selected  : avx512-vnni (avx512-vnni)
+precision : int8 W8A8
+build     : 14.2.0, optimized, arch -march=native
+npu       : none (2 validated of 2 discovered)
+gpu       : none - not built (make AX_GPU=1)
+    scalar : available
+    avx2 : available
+    avx512 : available
+  * avx512-vnni : available, validated
+
+npu backends:
+  cpu-reference   vic         scalar C++ (oracle)               validated
+  cpu-vector      vic         selected CPU tier: avx512-vnni    validated
+
+microbench 256x256 (best of 20):
+  kernel                      GMAC/s     max err
+  scalar q4/fp32                 1.5    0.000000
+  scalar q4/int8                 2.7    0.000000
+  avx2 q4/fp32                  13.9    0.000813
+  avx2 q4/int8                  11.8    0.000000
+  avx512 q4/fp32                12.2    0.000813
+  avx512-vnni q4/fp32           13.0    0.000813
+  avx512-vnni q4/int8           13.7    0.000000
+  scalar q4 gemm t8              2.6    0.000000
+  scalar f32 gemm-blocked t8         2.7    0.000000
+  avx2 q4 gemm-wide t8          16.9    0.000000
+  avx2 f32 gemm-blocked t8        43.7    0.000004
+  avx512 f32 gemm-blocked t8        37.8    0.000004
+  avx512-vnni q4 gemm t8        19.0    0.000000
+  avx512-vnni q4 gemm-wide t8        22.5    0.000000
+  avx512-vnni q8 gemm-wide t8        23.7    0.000000
+  avx512-vnni f32 gemm-blocked t8        40.4    0.000004
+
+-- prefill/decode matrix (json -> bench/results/phase2-20261227T053501Z.jsonl)
+
+-- cross-tier accuracy and speed (int8 vs scalar/fp32 reference)
+
+model: .models/smollm-135m-q4.vic
+cross-tier check: .models/smollm-135m-q4.vic, prompt 128 tokens, threads 2
+reference: scalar kernels, fp32 precision
+
+tier           precis.         cos     max|d|    rel rms     top1 prefill tok/s  decode tok/s
+scalar         fp32      1.0000000     0.0000    0.00000      yes          25.7          10.4
+scalar         int8      0.9996909     0.5317    0.12720      yes          26.3          20.1
+avx2           fp32      1.0000000     0.0000    0.00001      yes         319.9         106.2
+avx2           int8      0.9992952     0.6074    0.23438      yes         208.6          97.6
+avx512         fp32      1.0000000     0.0000    0.00000      yes         299.9         109.2
+avx512-vnni    fp32      1.0000000     0.0000    0.00000      yes         301.9         106.3
+avx512-vnni    int8      0.9995601     0.6186    0.17654      yes         314.5         124.7
+
+model: .models/smollm-135m-q8.vic
+cross-tier check: .models/smollm-135m-q8.vic, prompt 128 tokens, threads 2
+reference: scalar kernels, fp32 precision
+
+tier           precis.         cos     max|d|    rel rms     top1 prefill tok/s  decode tok/s
+scalar         fp32      1.0000000     0.0000    0.00000      yes          25.7          10.7
+scalar         int8      0.9997433     0.4450    0.09296      yes          65.7          47.6
+avx2           fp32      1.0000000     0.0000    0.00000      yes         306.6          96.9
+avx2           int8      1.0000000     0.0000    0.00000      yes         319.0          97.9
+avx512         fp32      1.0000000     0.0000    0.00001      yes         300.6          97.2
+avx512-vnni    fp32      1.0000000     0.0000    0.00001      yes         276.2          89.4
+avx512-vnni    int8      0.9994562     0.6288    0.13906      yes         331.8         130.2
+
+model: .models/smollm-135m-f16.vic
+cross-tier check: .models/smollm-135m-f16.vic, prompt 128 tokens, threads 2
+reference: scalar kernels, fp32 precision
+
+tier           precis.         cos     max|d|    rel rms     top1 prefill tok/s  decode tok/s
+scalar         fp32      1.0000000     0.0000    0.00000      yes          25.7          19.4
+scalar         int8      1.0000000     0.0000    0.00000      yes          25.6          19.4
+avx2           fp32      1.0000000     0.0000    0.00001      yes         294.1          57.9
+avx2           int8      1.0000000     0.0000    0.00001      yes         254.3          56.9
+avx512         fp32      1.0000000     0.0000    0.00001      yes         312.4          57.5
+avx512-vnni    fp32      1.0000000     0.0000    0.00001      yes         305.2          56.3
+avx512-vnni    int8      1.0000000     0.0000    0.00001      yes         319.4          57.6
+
+-- kv-cache quantisation sweep
+
+model: .models/smollm-135m-q4.vic
+kv-quant study: .models/smollm-135m-q4.vic, prompt 256 tokens, 16 generated, ctx 272
+engine: isa avx512-vnni, precision int8, threads 2, kv group divides head_dim 
+
+mode   group     kv MiB prefill tok/s  decode tok/s        cos     max|d|   top1
+f32        0      11.25         271.6         101.3   1.000000     0.0000    yes
+f16        0       5.62         117.3          43.8   0.999224     0.6370    yes
+q8         8       3.52         151.3          52.5   0.999089     0.6215    yes
+q8        16       3.16         161.1          60.4   0.999138     0.6395    yes
+q8        32       2.99         194.6          73.3   0.999160     0.6947    yes
+q8        64       2.90         234.3          73.6   0.999154     0.6901    yes
+q4         8       2.11         138.8          53.6   0.987076     2.2768    yes
+q4        16       1.76         146.8          56.4   0.990238     2.5992    yes
+q4        32       1.58         152.8          54.0   0.987503     2.5914    yes
+q4        64       1.49         148.6          57.1   0.956743     5.3734    yes
+
+peak rss: 165.8 MiB (whole process, including model mapping)
+
+model: .models/smollm-135m-q8.vic
+kv-quant study: .models/smollm-135m-q8.vic, prompt 256 tokens, 16 generated, ctx 272
+engine: isa avx512-vnni, precision int8, threads 2, kv group divides head_dim 
+
+mode   group     kv MiB prefill tok/s  decode tok/s        cos     max|d|   top1
+f32        0      11.25         303.6         105.6   1.000000     0.0000    yes
+f16        0       5.62         121.1          44.6   0.999554     0.6239    yes
+q8         8       3.52         154.7          58.7   0.999504     0.6409    yes
+q8        16       3.16         162.2          63.0   0.999417     0.6986    yes
+q8        32       2.99         200.9          81.3   0.999312     0.6466    yes
+q8        64       2.90         249.7          96.2   0.999434     0.7133    yes
+q4         8       2.11         146.0          54.9   0.995807     1.8333    yes
+q4        16       1.76         153.2          57.3   0.989773     3.5443    yes
+q4        32       1.58         157.2          59.5   0.981468     3.6366    yes
+q4        64       1.49         156.2          60.1   0.937249     7.3844    yes
+
+peak rss: 216.4 MiB (whole process, including model mapping)
+
+model: .models/smollm-135m-f16.vic
+kv-quant study: .models/smollm-135m-f16.vic, prompt 256 tokens, 16 generated, ctx 272
+engine: isa avx512-vnni, precision int8, threads 2, kv group divides head_dim 
+
+mode   group     kv MiB prefill tok/s  decode tok/s        cos     max|d|   top1
+f32        0      11.25         258.0          52.5   1.000000     0.0000    yes
+f16        0       5.62         111.4          30.9   1.000000     0.0074    yes
+q8         8       3.52         140.7          37.3   0.999980     0.0981    yes
+q8        16       3.16         148.0          38.6   0.999990     0.0888    yes
+q8        32       2.99         188.3          45.0   0.999969     0.1734    yes
+q8        64       2.90         215.3          44.9   0.999897     0.2974    yes
+q4         8       2.11         131.9          35.7   0.987534     2.6203    yes
+q4        16       1.76         134.6          36.9   0.991686     2.5582    yes
+q4        32       1.58         138.8          37.4   0.976555     4.0057    yes
+q4        64       1.49         142.6          37.4   0.905937     7.3281    yes
+
+peak rss: 849.1 MiB (whole process, including model mapping)
+

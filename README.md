@@ -1,1 +1,282 @@
-# Vickie
+# VicLLM
+
+**VicLLM** is a single-file model container (`.vic`) and a runtime that executes it.
+It is written from scratch in C++17 with no dependencies: no PyTorch, no BLAS, no
+GGUF library, no tokenizer package.
+
+The point of `.vic` is that a model file becomes a self-contained, verified,
+executable artifact: weights, config, tokenizer and execution policy in one
+memory-mappable file that only a VicLLM runtime will execute. Quantisation keeps
+the file small without needing the original checkpoint at run time.
+
+```
+$ ./build/vic convert ~/models/SmolLM-135M-Instruct -o smollm.vic          # q8 by default
+$ ./build/vic run smollm.vic --chat --prompt "Explain KV caching in one paragraph" -n 80
+```
+
+## Quick start
+
+```bash
+make                 # builds ./build/vic  (needs g++ with OpenMP)
+./build/vic demo -o demo.vic
+./build/vic info demo.vic
+./build/vic run demo.vic --prompt "hello" -n 16 --stream
+make test            # 401 checks: format, integrity, quantiser, causality, sampling
+```
+
+Convert a real Hugging Face model (any LLaMA-family folder with
+`config.json`, `tokenizer.json` and `*.safetensors`):
+
+```bash
+pip install -U huggingface_hub
+huggingface-cli download HuggingFaceTB/SmolLM-135M-Instruct --local-dir .models/smollm
+
+./build/vic convert .models/smollm -o smollm-135m-q8.vic            # default q8
+./build/vic convert .models/smollm -o smollm-135m-q4.vic --quant q4  # ~3x smaller
+./build/vic run    smollm-135m-q4.vic --prompt "The capital of France is" -n 32 --stats
+./build/vic bench  smollm-135m-q4.vic -n 32
+./build/vic perplex smollm-135m-q4.vic --file tests/data/sample.txt
+```
+
+## What is actually in the format
+
+```
+[ 64-byte preamble ][ JSON header ][ 128-byte tensor directory ][ 64-byte aligned payloads ]
+```
+
+* **Magic `VICLLM01`**, container version, runtime ABI, flags, size table.
+* **SHA-256 of the metadata** pinned in the preamble: any edit to the header is
+  detected before parsing.
+* **CRC32 per tensor**: damaged or swapped payloads are rejected at load.
+* **Optional HMAC-SHA256 signature** over header + directory. A signed model only
+  runs when the matching key is present (`VIC_SIGNING_KEY`, `vic convert --sign`).
+* **Capability lock**: `runtime.capabilities` must contain `exec`, and
+  `runtime.min_abi` must be satisfied, so a file can be inspectable-only or
+  require a newer runtime. The runtime also refuses anything whose name does not
+  end in `.vic` and whose first bytes are not the VICLLM magic.
+* **Everything embedded**: config, tokenizer (full `tokenizer.json`), EOS ids,
+  generation defaults, provenance and size statistics.
+
+The full byte layout, quantiser equations and compatibility rules are in
+[`docs/FORMAT.md`](docs/FORMAT.md).
+
+## Compression and quality
+
+SmolLM-135M-Instruct (134.5M params, bf16 source), converted and measured with
+the commands in this repository:
+
+| scheme | file size | bits/weight | perplexity* | logits vs fp32 |
+|--------|-----------|-------------|-------------|----------------|
+| f16    | 258.1 MiB | 16.00       | 28.99       | max abs diff 4.7e-5, cosine 1.000000 |
+| q8     | 137.9 MiB | 8.05        | 28.96       | cosine 0.999974 vs f16 |
+| q4     | 87.3 MiB  | 5.34        | 35.69       | cosine 0.9939 vs f16, same top-1 |
+
+\* 598-token public-domain passage, 256-token windows (`tests/data/sample.txt`).
+
+So: **~1.9x smaller than fp16 at q8 with no measurable perplexity loss**, and
+**2.96x smaller at q4** with a real loss on a 135M model. Greedy chat on f16
+reproduces the Hugging Face answer exactly (`Hello! How can I help you today?`),
+q8 stays close, q4 can drift into repeating the prompt. That is why `--quant q8`
+is the default and q4 is the "maximum compression" dial; larger models tolerate
+q4 far better than a 135M one.
+
+Correctness was checked against Hugging Face `transformers` on the same weights:
+the f16 runtime reproduces the reference last-token logits to `4.7e-5`
+(cosine `1.000000`), and the C++ tokenizer reproduces `tokenizers` ids exactly on
+150 randomised strings (Unicode, double spaces, contractions, special tokens).
+
+## vic-AX: the acceleration engine
+
+The runtime does not pick a single code path at build time. Every kernel is
+compiled several times and **Vic-AX**, the VIC Acceleration Engine, chooses the
+fastest implementation this machine can actually run:
+
+```
+                       +---------------------------+
+   .vic  ->  runtime   |      VIC Acceleration     |
+                       |          Engine           |
+                       +------------+--------------+
+                                    |
+             +----------------------+----------------------+
+             |                      |                      |
+      C++ kernels            assembly kernels        GPU backend
+    portable fallback       CPU-specific paths     parallel compute
+             |                      |                      |
+             |              AVX2 / AVX-512 / VNNI          |
+             |              vector operations              |
+             +----------------------+----------------------+
+                                    |
+                        validate against scalar,
+                        pick the fastest tier that
+                        reproduces it exactly
+```
+
+Tiers, from slowest to fastest:
+
+| tier | what it does |
+|------|--------------|
+| `scalar` | portable C++ reference; also the correctness oracle |
+| `avx2` | 8-wide FMA f32 GEMV/GEMM, `vpmaddubsw` q4 int8 dot, vectorised RMSNorm |
+| `avx512` | 16-wide FMA f32 GEMV/GEMM, vectorised RMSNorm |
+| `avx512-vnni` | 512-bit `vpdpbusd` int8 dot products, two quantisation groups per instruction |
+
+The engine detects CPU features with `__builtin_cpu_supports`, then **runs each
+candidate tier on synthetic data and compares it with the scalar reference
+before trusting it**. A mis-detected CPU, a broken kernel or a bad driver makes
+the engine fall back instead of returning wrong numbers. The GPU backend goes
+through the same gate.
+
+Decode uses W8A8: activations are quantised to int8 per 32-value group at run
+time, weights stay 4/8-bit in the file, and the integer dot products accumulate
+in int32 with one fp32 scale per group. Prefill uses the batched form of the
+same kernel, so prompts no longer dequantise whole matrices.
+
+```bash
+./build/vic ax                 # detected features, selected tier, GPU status
+./build/vic ax --bench         # per-tier GMAC/s and error vs scalar
+./build/vic run model.vic --isa vnni --precision int8 --threads 2 --prompt ...
+```
+
+Prefill got a second pass: the q4 kernel now unpacks **two** quantisation
+groups (64 values) per `vpdpbusd` and reuses each weight unpack for four prompt
+tokens, and float GEMM blocks four tokens per weight load. Measured on the q8
+model with a 128-token prompt: **prefill 117 -> 225 tok/s (+92%), decode
+unchanged**. The KV cache can also be stored at f16/q8/q4 with a configurable
+group size, and an NPU plugin interface (validated before use) is in place.
+
+```bash
+./build/vic bench model.vic --prompt-len 128 -n 32   # prefill/decode, peak RSS
+./build/vic bench model.vic --json                   # machine-readable results
+./build/vic ax model.vic --prompt-len 128            # per-tier accuracy + speed
+./build/vic kv model.vic --prompt-len 256            # KV precision/group sweep
+./build/vic bench model.vic --kv-quant q8 --kv-group 64
+VIC_AX_WIDE=0 ./build/vic bench model.vic            # A/B against phase-1 kernels
+```
+
+`VIC_AX`, `VIC_AX_PRECISION`, `VIC_AX_THREADS`, `VIC_AX_WIDE` and
+`VIC_NPU_PLUGIN` do the same through the environment. The default worker count is the number of physical cores (SMT
+siblings make these small GEMVs slower), bounded by any cgroup CPU quota.
+
+The GPU backend is an OpenCL implementation loaded through `dlopen`, so the
+default build has no dependency on it. Build with `make AX_GPU=1` on a machine
+with a driver; it self-tests against the CPU before running any model. It is
+functional but new, and the kernels are a straightforward baseline rather than a
+tuned GPU implementation.
+
+## Speed
+
+Decode throughput, 4 vCPU container (2 physical cores), `-O3 -march=native
+-fopenmp`, greedy, 64 generated tokens after an 11-token prompt:
+
+| model | decode before vic-AX | decode now | prefill now |
+|-------|---------------------:|-----------:|------------:|
+| q8 (default) | 21.5 tok/s | **117 tok/s** | 214 tok/s |
+| q4 | 22.1 tok/s | **117 tok/s** | 138 tok/s |
+| f16 | 27.4 tok/s | **57 tok/s** | 24 tok/s |
+
+Per-tier decode on the q8 model: `scalar` 44, `avx2` 101, `avx512-vnni` 120
+tok/s. That is roughly **5.5x decode and 6x prefill** over the first version of
+the runtime, from dispatch + W8A8 + batched prefill + thread sizing, without
+changing the file format.
+
+Phase 2 pushed prefill further: 128-token prompts now run at 225 tok/s (was
+117), 512-token prompts at 157 tok/s (was 83), with decode unchanged. KV cache
+in q8 with one scale per head is 3.9x smaller than fp32 and keeps cosine 0.9994
+for about 9% decode cost. Full methodology, per-length tables, cross-tier
+numerics and the NPU plugin ABI are in [docs/AX_PHASE2.md](docs/AX_PHASE2.md).
+
+Quality cost of W8A8 is small and measured: on the 598-token passage, q8 goes
+from 28.96 to 29.05 perplexity and q4 from 35.69 to 35.85 when int8 activations
+are enabled. `--precision fp32` reproduces the dequantised reference logits to
+`7e-6`; int8 is the default because it is faster and the loss is below the
+quantisation noise of the weights themselves.
+
+Memory behaviour is unchanged: decode still touches only the quantised weights
+(~138 MiB/token for q8, ~87 MiB for q4), and the optional fp32 weight cache is
+now only used for `f16` models or explicit `--no-fused` runs.
+
+## Commands
+
+```
+vic info     FILE [--tensors] [--json]     metadata, quantiser mix, size, tensors
+vic verify   FILE [--deep]                 magic, digest, CRC, signature, full decode
+vic run      FILE --prompt T [--chat]      generate text (see options below)
+vic bench    FILE [-n N]                   prefill/decode throughput
+vic compare  A.vic B.vic                   logit cosine, top-k overlap, greedy match
+vic perplex  FILE --file TEXT              cross-entropy and perplexity
+vic tokenize FILE --text T                 token ids and round-trip text
+vic logits   FILE --prompt T [--out F]     top-k logits, optional raw fp32 dump
+vic convert  DIR -o OUT.vic                Hugging Face safetensors -> .vic
+vic demo     -o OUT.vic                    tiny random model for smoke tests
+vic ax [FILE] [--bench]                    Vic-AX features, tiers, microbenchmark;
+                                            with FILE: per-tier accuracy and speed
+vic kv       FILE [--prompt-len N]         KV-cache precision/group sweep
+```
+
+Global options: `--isa scalar|avx2|avx512|vnni|auto`, `--precision int8|fp32|auto`,
+`--threads N`, `--npu NAME`, `--kv-quant f32|f16|q8|q4`, `--kv-group N`,
+`--cache-mb N`, `--key`, `--require-signed`, `--no-crc`.
+
+`run` options: `-n`, `--temp` (0 = greedy), `--top-k`, `--top-p`, `--rep`,
+`--seed`, `--ctx`, `--cache-mb`, `--chat`, `--stream`, `--stats`.
+`convert` options: `--quant q4|q8|f16` (default q8), `--embed-quant`, `--group`,
+`--name`, `--sign`, `--quiet`. `run --chat` uses the ChatML template stored in the
+file when present; `--system` adds a system message, `--template` overrides.
+
+## Security model
+
+`VicLLM` executes only files it recognises as `.vic`: the suffix, the magic,
+the container version, the required ABI, the `exec` capability, the metadata
+digest, every tensor CRC and (when signed) the HMAC all have to pass. This
+prevents renamed-file confusion, silent metadata edits, truncated downloads and
+model substitution between parties sharing a signing key.
+
+It is **not** DRM. HMAC is symmetric, files are not encrypted, and anyone who can
+read the file can write a loader for it. If you need confidentiality or
+non-repudiation, that is a future format layer (encryption + public-key
+signatures), not something v1 pretends to give you.
+
+## Build
+
+```bash
+make                # -O3 -march=native, tunes for this machine
+make ARCH=          # portable binary (no -march)
+make test
+```
+
+Requirements: a C++17 compiler, OpenMP runtime (`libgomp`), POSIX. No third
+party libraries.
+
+## Project layout
+
+```
+src/json.*         minimal JSON parser/serialiser
+src/sha256.*       SHA-256, HMAC-SHA256, CRC32
+src/vic.*          container writer/reader, quantiser, fused GEMV
+src/tokenizer.*    byte-level + GPT-2/SmolLM-style BPE, embedded tokenizer.json
+src/model.*        LLaMA runtime: RMSNorm, RoPE, GQA, KV cache, sampling
+src/convert.*      safetensors -> .vic, random demo model
+src/main.cpp       the `vic` CLI
+tests/tests.cpp    test suite (make test)
+docs/FORMAT.md     byte-level specification
+```
+
+## Roadmap
+
+1. ~~**INT8 kernels**: AVX-512 VNNI dot products with per-group activation
+   quantisation (W8A8)~~ - done, see `vic ax`.
+2. **GPU validation and tuning**: the OpenCL backend exists and self-tests, but
+   its kernels are a baseline; local-memory reduction and tiled GEMM are next.
+3. ~~**KV-cache quantisation** (f16/q8/q4, configurable group)~~ - done, plus a
+   vectorised dequantiser for the remaining decode cost. Paged cache still open.
+4. ~~**Blocked GEMM for prefill**~~ - done (four tokens per weight load), see
+   `docs/AX_PHASE2.md`; next is wider batches and cache blocking for 1k+ prompts.
+5. **Sharded `.vic`** and streaming conversion for 7B+ checkpoints.
+6. **More architectures**: Qwen2 biases, MoE, sliding-window attention.
+7. **Public-key signatures and optional encryption** for distribution.
+8. **Backends**: Metal/CUDA/Vulkan kernels behind the same Vic-AX interface. The
+   NPU plugin ABI (`vic-npu-*.so`, validated before use) is ready for hardware.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
