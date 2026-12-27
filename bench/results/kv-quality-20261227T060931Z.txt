@@ -1,0 +1,15 @@
+== Vic-AX KV quality ==
+date (UTC) : 20261227T060931Z
+cpu        : AMD EPYC 9B14
+corpus     : 60000 bytes of README + docs, window 512 tokens
+git commit : 176fe66
+
+model                        kv      group   perplexity
+smollm-135m-q8.vic           f32         0       40.267
+smollm-135m-q8.vic           f16         0       40.203
+smollm-135m-q8.vic           q8         16       40.220
+smollm-135m-q8.vic           q8         32       40.236
+smollm-135m-q8.vic           q8         64       40.219
+smollm-135m-q8.vic           q4         16       41.236
+smollm-135m-q8.vic           q4         32       41.799
+smollm-135m-q8.vic           q4         64       43.696

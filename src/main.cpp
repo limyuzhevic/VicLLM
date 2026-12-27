@@ -436,7 +436,8 @@ int cmd_ax(const Args& args) {
     if (!backends.empty()) {
         std::cout << "\nnpu backends:\n";
         for (const auto& b : backends) {
-            std::cout << "  " << std::left << std::setw(16) << b.name << std::setw(12) << b.vendor << std::setw(34)
+            std::cout << "  " << std::left << std::setw(16) << b.name << std::setw(12) << b.vendor
+                      << "abi v" << b.abi << "  " << std::setw(22) << ax::npu_caps_text(b.caps) << std::setw(34)
                       << b.device << (b.validated ? "validated" : "rejected: " + b.reason) << "\n";
         }
     }
@@ -480,10 +481,16 @@ int cmd_kv(const Args& args) {
     }
 
     const int vocab = config_from_header(model->header()).vocab_size;
+    const std::size_t npos = ids.size();
     std::vector<float> ref_logits(static_cast<std::size_t>(vocab > 0 ? vocab : 1), 0.0f);
+    // Teacher-forced reference over every prompt position: a single last-position
+    // cosine is dominated by sampling noise once a mode diverges.
+    std::vector<float> ref_all(npos * std::size_t(vocab));
     {
         LlamaRuntime rt(model.get(), ctx, KvOptions{});
-        rt.forward(ids.data(), static_cast<int>(ids.size()), ref_logits.data());
+        rt.forward(ids.data(), static_cast<int>(ids.size()), ref_all.data(), true);
+        std::memcpy(ref_logits.data(), ref_all.data() + (npos - 1) * std::size_t(vocab),
+                    std::size_t(vocab) * sizeof(float));
     }
 
     std::cout << "kv-quant study: " << model->path() << ", prompt " << ids.size() << " tokens, " << gen
@@ -491,8 +498,8 @@ int cmd_kv(const Args& args) {
     std::cout << "engine: isa " << ax::isa_name(ax::selected_isa()) << ", precision "
               << (ax::precision() == ax::Precision::Int8 ? "int8" : "fp32") << ", threads " << ax::threads()
               << "\n\n";
-    std::printf("%-5s %6s %10s %13s %13s %10s %10s %6s\n", "mode", "group", "kv MiB", "prefill tok/s",
-                "decode tok/s", "cos", "max|d|", "top1");
+    std::printf("%-5s %6s %10s %13s %13s %10s %10s %8s %6s\n", "mode", "group", "kv MiB", "prefill tok/s",
+                "decode tok/s", "cos", "max|d|", "top1/gen", "top1/pos");
 
     auto run_mode = [&](const std::string& mode, int group) {
         KvOptions kv;
@@ -523,14 +530,39 @@ int cmd_kv(const Args& args) {
         const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 1.0;
         const double kv_mib = double(rt.kv_bytes()) / (1024.0 * 1024.0);
 
+        // Position-averaged quality: mean cosine and top-1 agreement over the
+        // whole prompt, which is far steadier than the final token alone.
+        std::vector<float> got_all(npos * std::size_t(vocab));
+        rt.reset();
+        rt.forward(ids.data(), static_cast<int>(ids.size()), got_all.data(), true);
+        double pos_cos = 0.0;
+        std::size_t pos_hits = 0;
+        for (std::size_t p = 0; p < npos; ++p) {
+            double pd = 0.0, pna = 0.0, pnb = 0.0;
+            int best_ref = 0, best_got = 0;
+            for (int i = 0; i < vocab; ++i) {
+                const double a = ref_all[p * std::size_t(vocab) + std::size_t(i)];
+                const double b = got_all[p * std::size_t(vocab) + std::size_t(i)];
+                pd += a * b;
+                pna += a * a;
+                pnb += b * b;
+                if (a > ref_all[p * std::size_t(vocab) + std::size_t(best_ref)]) best_ref = i;
+                if (b > got_all[p * std::size_t(vocab) + std::size_t(best_got)]) best_got = i;
+            }
+            pos_cos += (pna > 0 && pnb > 0) ? pd / std::sqrt(pna * pnb) : 1.0;
+            if (best_ref == best_got) ++pos_hits;
+        }
+        pos_cos /= double(npos);
+
         rt.reset();
         SampleOptions so;
         so.max_new_tokens = gen;
         so.temperature = 0.0f;
         GenerationStats st;
         rt.generate(ids, so, nullptr, &st);
-        std::printf("%-5s %6d %10.2f %13.1f %13.1f %10.6f %10.4f %6s\n", mode.c_str(), group, kv_mib,
-                    ids.size() / prefill_s, st.tokens_per_second, cos, maxd, top_ref == top_got ? "yes" : "NO");
+        std::printf("%-5s %6d %10.2f %13.1f %13.1f %10.6f %10.4f %8s %5.1f%%\n", mode.c_str(), group, kv_mib,
+                    ids.size() / prefill_s, st.tokens_per_second, cos, maxd,
+                    top_ref == top_got ? "yes" : "NO", 100.0 * double(pos_hits) / double(npos));
     };
 
     for (const std::string& mode : modes) {

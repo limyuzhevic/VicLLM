@@ -32,7 +32,7 @@ scheduler (src/ax/ax.cpp)
 | tier | f32 GEMV/GEMM | q4 | q8 | RMSNorm |
 |------|---------------|----|----|---------|
 | scalar | 4-way unrolled C++ | group dequant | group dequant | C++ |
-| avx2 | 8-wide FMA, 4 accumulators | `vpmaddubsw` + `vpmaddwd` int8, and vectorised fp32 dequant | vectorised fp32 dequant | 8-wide |
+| avx2 | 8-wide FMA, 4 accumulators | `vpmaddubsw` + `vpmaddwd` int8, and vectorised fp32 dequant | `vpmaddubsw` int8 (abs/sign trick) + vectorised fp32 dequant | 8-wide |
 | avx512 | 16-wide FMA, 4 accumulators | AVX2 int8 path | vectorised fp32 dequant | 16-wide |
 | avx512-vnni | 16-wide FMA | 512-bit `vpdpbusd`, 2 groups/instr | 512-bit `vpdpbusd`, 2 groups/instr | 16-wide |
 
@@ -51,6 +51,20 @@ Quantised decode kernels come in two flavours:
 Batched variants (`gemm_q4_int8`, `gemm_q8_int8`) reuse each unpacked weight
 group across all prompt tokens, which is why prefill is much faster than the
 per-token dequantise-and-cache path it replaced.
+
+AVX2 has no VNNI, so int8 x int8 products use `vpmaddubsw(abs(w), sign(x, w))`:
+the weight magnitudes are the unsigned operand and the activations carry the
+sign. Group sums stay in vector lanes and are scaled into an f32 accumulator, so
+an output row costs one horizontal sum instead of one per group. That is what
+makes `avx2 int8` faster than `avx2 fp32` on q8 weights rather than slower.
+
+### Attention helpers
+
+`dot_f32`, `axpy_f32` and the single-row dequantisers `dequant_f16`,
+`dequant_q8`, `dequant_q4` are part of the same tier struct. The KV cache calls
+`dequant_*` on read, and `LlamaRuntime::attention` uses `dot_f32` for scores and
+`axpy_f32` for the weighted sum, dequantising each K/V row once per KV head
+instead of once per query head. See [AX_PHASE3.md](AX_PHASE3.md).
 
 ## Threading
 
@@ -92,8 +106,9 @@ SmolLM-135M-Instruct, greedy, 64 tokens:
 | tier | decode | prefill |
 |------|-------:|--------:|
 | scalar | 44 tok/s | - |
-| avx2 | 101 tok/s | - |
-| avx512-vnni | 117-126 tok/s | 214 tok/s |
+| avx2 fp32 | 111 tok/s | 363 tok/s |
+| avx2 int8 | 154 tok/s | 392 tok/s |
+| avx512-vnni int8 | 152 tok/s | 400 tok/s |
 
 Before Vic-AX the runtime did 21.5 tok/s decode and 35 tok/s prefill.
 
@@ -115,10 +130,17 @@ dequantised reference logits to `7e-6`.
 
 * The int8 kernels assume `group == 32`; other group sizes use the scalar path.
 * Only decode (`tokens == 1`) and the batched prefill GEMM are accelerated;
-  attention itself is still scalar apart from RMSNorm.
-* AVX-512 is used for f32 math; VNNI only for int8. There is no AVX-512 int8
-  fallback without VNNI (AVX2 covers q4).
+  attention runs on the tier's `dot_f32`/`axpy_f32` and vectorised KV
+  dequantisation, but the softmax itself is scalar.
+* AVX-512 is used for f32 math; VNNI only for int8. The int8 fallback without
+  VNNI is the AVX2 path, which now covers both q4 and q8.
 * The GPU backend is not validated on hardware in this repository.
+
+## Phase 3
+
+The KV-cache read path (vectorised dequantisation, one dequant per KV head),
+AVX2 int8 kernels for q8 weights, the NPU plugin ABI v2 and the KV perplexity
+sweep are documented in [AX_PHASE3.md](AX_PHASE3.md).
 
 ## Phase 2
 
