@@ -267,14 +267,15 @@ absent rather than estimated.)
 
 ## 9. Follow-ups this phase surfaced
 
-1. **Vectorise the KV dequantiser** (F16C for f16, `vcvtdq2ps`/`vpmovzxbw` for
-   q8/q4). f16 KV should decode at fp32 speed; today it is 2.4x slower.
-2. **Dequantise K/V once per KV head, not per query head.** Attention currently
-   dequantises the same row `num_heads/num_kv_heads` times.
-3. **AVX2 q8 int8 GEMV/GEMM** - the only missing tier/format combination, which
-   is why `avx2 int8` silently equals fp32 on q8 models.
-4. **NPU ABI v2**: add an entry point for prefill batches with an activation
-   quantisation hint, plus an async queue handle, once real hardware exists.
-5. **Quality beyond cosine**: this phase measures logits against a fp32 oracle
-   and top-1 agreement; a perplexity sweep over a small corpus would tighten the
-   KV recommendation.
+All five were addressed in phase 3 - see [AX_PHASE3.md](AX_PHASE3.md).
+
+1. ~~**Vectorise the KV dequantiser**~~ - done: F16C/AVX-512 conversion plus
+   `vcvtdq2ps` for q8/q4; f16 KV decode went from 44 to 129 tok/s.
+2. ~~**Dequantise K/V once per KV head**~~ - done: a 3x reduction in
+   dequantisation work on 9/3 GQA.
+3. ~~**AVX2 q8 int8 GEMV/GEMM**~~ - done: `avx2 int8` now beats `avx2 fp32`
+   (155 vs 110 tok/s decode).
+4. **NPU ABI v2** - done for int8 weights and a capability mask; the async queue
+   handle is still waiting for real hardware.
+5. ~~**Quality beyond cosine**~~ - done: `bench/run_kv_quality.sh` reports
+   perplexity per KV mode/group, and `vic kv` now prints position-averaged top-1.

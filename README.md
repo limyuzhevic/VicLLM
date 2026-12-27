@@ -149,6 +149,7 @@ group size, and an NPU plugin interface (validated before use) is in place.
 ./build/vic bench model.vic --json                   # machine-readable results
 ./build/vic ax model.vic --prompt-len 128            # per-tier accuracy + speed
 ./build/vic kv model.vic --prompt-len 256            # KV precision/group sweep
+bench/run_kv_quality.sh model.vic                    # KV perplexity sweep
 ./build/vic bench model.vic --kv-quant q8 --kv-group 64
 VIC_AX_WIDE=0 ./build/vic bench model.vic            # A/B against phase-1 kernels
 ```
@@ -170,20 +171,29 @@ Decode throughput, 4 vCPU container (2 physical cores), `-O3 -march=native
 
 | model | decode before vic-AX | decode now | prefill now |
 |-------|---------------------:|-----------:|------------:|
-| q8 (default) | 21.5 tok/s | **117 tok/s** | 214 tok/s |
-| q4 | 22.1 tok/s | **117 tok/s** | 138 tok/s |
-| f16 | 27.4 tok/s | **57 tok/s** | 24 tok/s |
+| q8 (default) | 21.5 tok/s | **160 tok/s** | 285 tok/s |
+| q4 | 22.1 tok/s | **152 tok/s** | 267 tok/s |
+| f16 | 27.4 tok/s | **63 tok/s** | 24 tok/s |
 
-Per-tier decode on the q8 model: `scalar` 44, `avx2` 101, `avx512-vnni` 120
-tok/s. That is roughly **5.5x decode and 6x prefill** over the first version of
+Per-tier decode on the q8 model: `scalar` 53, `avx2` 154, `avx512-vnni` 152
+tok/s. That is roughly **7.4x decode and 8x prefill** over the first version of
 the runtime, from dispatch + W8A8 + batched prefill + thread sizing, without
 changing the file format.
 
 Phase 2 pushed prefill further: 128-token prompts now run at 225 tok/s (was
-117), 512-token prompts at 157 tok/s (was 83), with decode unchanged. KV cache
-in q8 with one scale per head is 3.9x smaller than fp32 and keeps cosine 0.9994
-for about 9% decode cost. Full methodology, per-length tables, cross-tier
-numerics and the NPU plugin ABI are in [docs/AX_PHASE2.md](docs/AX_PHASE2.md).
+117), 512-token prompts at 157 tok/s (was 83). Full methodology, per-length
+tables, cross-tier numerics and the NPU plugin ABI are in
+[docs/AX_PHASE2.md](docs/AX_PHASE2.md).
+
+Phase 3 made the KV cache cheap to *read*: vectorised dequantisation plus one
+dequantisation per KV head instead of one per query head. f16 KV went from 44 to
+129 tok/s decode, q8/group 32 from 78 to 121, q4 from 58 to 127, and prefill rose
+with it (f16 119 -> 330 tok/s). A quantised cache is now *faster* than an fp32
+cache as well as smaller, so `--kv-quant q8 --kv-group 32` (3.8x smaller than
+f32) is the recommended default: it costs <=0.1% perplexity, while q4 costs
+2.4-8.5%. AVX2 also gained int8 kernels for q8 weights (decode 110 -> 155 tok/s
+on that tier) and the NPU ABI reached v2 with int8 weights. See
+[docs/AX_PHASE3.md](docs/AX_PHASE3.md).
 
 Quality cost of W8A8 is small and measured: on the 598-token passage, q8 goes
 from 28.96 to 29.05 perplexity and q4 from 35.69 to 35.85 when int8 activations
@@ -267,15 +277,17 @@ docs/FORMAT.md     byte-level specification
    quantisation (W8A8)~~ - done, see `vic ax`.
 2. **GPU validation and tuning**: the OpenCL backend exists and self-tests, but
    its kernels are a baseline; local-memory reduction and tiled GEMM are next.
-3. ~~**KV-cache quantisation** (f16/q8/q4, configurable group)~~ - done, plus a
-   vectorised dequantiser for the remaining decode cost. Paged cache still open.
+3. ~~**KV-cache quantisation** (f16/q8/q4, configurable group)~~ - done, and the
+   read path is now vectorised with one dequantisation per KV head
+   (`docs/AX_PHASE3.md`). Paged cache and a vectorised write path still open.
 4. ~~**Blocked GEMM for prefill**~~ - done (four tokens per weight load), see
    `docs/AX_PHASE2.md`; next is wider batches and cache blocking for 1k+ prompts.
 5. **Sharded `.vic`** and streaming conversion for 7B+ checkpoints.
 6. **More architectures**: Qwen2 biases, MoE, sliding-window attention.
 7. **Public-key signatures and optional encryption** for distribution.
 8. **Backends**: Metal/CUDA/Vulkan kernels behind the same Vic-AX interface. The
-   NPU plugin ABI (`vic-npu-*.so`, validated before use) is ready for hardware.
+   NPU plugin ABI v2 (`vic-npu-*.so`, int8 weights, capability mask, validated
+   before use) is ready for hardware; an async queue is the next ABI step.
 
 ## License
 

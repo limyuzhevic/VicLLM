@@ -60,6 +60,13 @@ struct Kernels {
                               int out_dim, int in_dim, int tokens, int group, int ldy);
     void (*gemm_q8_int8_wide)(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y,
                               int out_dim, int in_dim, int tokens, int group, int ldy);
+    // Attention helpers: single-row KV dequantisation and the dot / scaled-add
+    // primitives the attention loop uses.
+    float (*dot_f32)(const float* a, const float* b, int n);
+    void (*axpy_f32)(float* y, const float* x, float a, int n);
+    void (*dequant_f16)(const std::uint16_t* src, float* dst, int n);
+    void (*dequant_q8)(const std::int8_t* q, const std::uint16_t* scales, float* dst, int head_dim, int group);
+    void (*dequant_q4)(const std::uint8_t* q, const std::uint16_t* scales, float* dst, int head_dim, int group);
 };
 
 // Individual tiers (all always compiled; only the ones the CPU supports are used).
@@ -94,6 +101,16 @@ bool gpu_gemv_q4(const std::uint8_t* q, const std::uint16_t* scales, const float
                  int in_dim, int group);
 bool gpu_gemv_f32(const float* w, const float* x, float* y, int out_dim, int in_dim);
 
+// Capability bits a backend may advertise (ABI v2). A backend that claims a
+// capability must implement the matching entry point, and the entry point is
+// validated before the backend can be selected.
+enum NpuCaps : std::uint32_t {
+    NpuCapInt8Activations = 1u << 0,
+    NpuCapQ8Weights = 1u << 1,
+    NpuCapAsyncQueue = 1u << 2,
+};
+const char* npu_caps_text(std::uint32_t caps);
+
 // ---------------------------------------------------------------- NPU backend
 // Extensible accelerator interface. A backend is a shared object exporting
 // `vic_npu_query()` with the ABI below; the runtime never talks to NPU hardware
@@ -104,6 +121,8 @@ struct NpuBackend {
     std::string vendor;
     std::string device;
     std::string source = "builtin";  // "builtin" or the plugin path
+    int abi = 1;                     // ABI revision the backend was loaded through
+    std::uint32_t caps = 0;          // capability bits the backend advertises
     bool available = false;
     bool validated = false;
     std::string reason;
@@ -114,6 +133,10 @@ struct NpuBackend {
     int (*gemm_q4)(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y,
                    int out_dim, int in_dim, int tokens, int group, int ldy) = nullptr;
     int (*gemm_f32)(const float* w, const float* x, float* y, int out_dim, int in_dim, int tokens, int ldy) = nullptr;
+    // ABI v2: signed 8-bit weights. Null on a v1 backend, which simply means the
+    // runtime keeps using the CPU kernels for q8 tensors.
+    int (*gemm_q8)(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y,
+                   int out_dim, int in_dim, int tokens, int group, int ldy) = nullptr;
 };
 
 const std::vector<NpuBackend>& npu_backends();
@@ -124,6 +147,8 @@ std::string npu_status();
 bool npu_gemm_q4(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y, int out_dim,
                  int in_dim, int tokens, int group, int ldy);
 bool npu_gemm_f32(const float* w, const float* x, float* y, int out_dim, int in_dim, int tokens, int ldy);
+bool npu_gemm_q8(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y, int out_dim,
+                 int in_dim, int tokens, int group, int ldy);
 
 struct BenchRow {
     std::string name;

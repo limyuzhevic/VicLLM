@@ -21,7 +21,7 @@
 #define AX_PAR
 #endif
 
-#define AX_AVX2 __attribute__((target("avx2,fma")))
+#define AX_AVX2 __attribute__((target("avx2,fma,f16c")))
 #define AX_AVX512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq")))
 #define AX_VNNI __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni")))
 
@@ -244,13 +244,49 @@ void rmsnorm_scalar(const float* x, int tokens, int dim, float eps, const float*
     }
 }
 
+float dot_f32_scalar(const float* a, const float* b, int n) {
+    float acc = 0.0f;
+    for (int i = 0; i < n; ++i) acc += a[i] * b[i];
+    return acc;
+}
+
+void axpy_f32_scalar(float* y, const float* x, float a, int n) {
+    for (int i = 0; i < n; ++i) y[i] += a * x[i];
+}
+
+void dequant_f16_scalar(const std::uint16_t* src, float* dst, int n) {
+    for (int i = 0; i < n; ++i) dst[i] = half_to_float(src[i]);
+}
+
+void dequant_q8_scalar(const std::int8_t* q, const std::uint16_t* scales, float* dst, int head_dim, int group) {
+    const int groups = head_dim / group;
+    for (int g = 0; g < groups; ++g) {
+        const float s = half_to_float(scales[g]);
+        for (int j = 0; j < group; ++j) dst[g * group + j] = float(q[g * group + j]) * s;
+    }
+}
+
+void dequant_q4_scalar(const std::uint8_t* q, const std::uint16_t* scales, float* dst, int head_dim, int group) {
+    const int groups = head_dim / group;
+    for (int g = 0; g < groups; ++g) {
+        const float s = half_to_float(scales[g]);
+        for (int j = 0; j < group; j += 2) {
+            const std::uint8_t byte = q[g * (group / 2) + j / 2];
+            dst[g * group + j] = float(int(byte & 0x0F) - 8) * s;
+            dst[g * group + j + 1] = float(int(byte >> 4) - 8) * s;
+        }
+    }
+}
+
 }  // namespace
 
 const Kernels& scalar_kernels() {
     static const Kernels k{"scalar", Isa::Scalar, true,     gemv_f32_scalar, gemv_q4_f32_scalar,
                            gemv_q8_f32_scalar, gemv_q4_int8_scalar, gemv_q8_int8_scalar,
                            gemm_q4_int8_scalar, gemm_q8_int8_scalar, gemm_f32_scalar, rmsnorm_scalar,
-                           gemm_f32_scalar, nullptr, nullptr};
+                           gemm_f32_scalar, nullptr, nullptr,
+                           dot_f32_scalar, axpy_f32_scalar, dequant_f16_scalar,
+                           dequant_q8_scalar, dequant_q4_scalar};
     return k;
 }
 
@@ -556,14 +592,189 @@ AX_AVX2 void gemm_q4_int8_wide_avx2(const std::uint8_t* q, const std::uint16_t* 
     }
 }
 
+AX_AVX2 float dot_f32_avx2(const float* a, const float* b, int n) {
+    __m256 s0 = _mm256_setzero_ps();
+    __m256 s1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), s1);
+    }
+    for (; i + 8 <= n; i += 8) s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), s0);
+    float acc = hsum256_ps(_mm256_add_ps(s0, s1));
+    for (; i < n; ++i) acc += a[i] * b[i];
+    return acc;
+}
+
+AX_AVX2 void axpy_f32_avx2(float* y, const float* x, float a, int n) {
+    const __m256 va = _mm256_set1_ps(a);
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+        _mm256_storeu_ps(y + i + 8,
+                         _mm256_fmadd_ps(va, _mm256_loadu_ps(x + i + 8), _mm256_loadu_ps(y + i + 8)));
+    }
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+    }
+    for (; i < n; ++i) y[i] += a * x[i];
+}
+
+AX_AVX2 void dequant_f16_avx2(const std::uint16_t* src, float* dst, int n) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i))));
+    }
+    for (; i < n; ++i) dst[i] = half_to_float(src[i]);
+}
+
+AX_AVX2 void dequant_q8_avx2(const std::int8_t* q, const std::uint16_t* scales, float* dst, int head_dim,
+                             int group) {
+    const int groups = head_dim / group;
+    for (int g = 0; g < groups; ++g) {
+        const float sf = half_to_float(scales[g]);
+        const __m256 s = _mm256_set1_ps(sf);
+        const std::int8_t* qb = q + g * group;
+        float* d = dst + g * group;
+        int j = 0;
+        for (; j + 8 <= group; j += 8) {
+            const __m128i bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qb + j));
+            const __m256 f = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes)), s);
+            _mm256_storeu_ps(d + j, f);
+        }
+        for (; j < group; ++j) d[j] = float(qb[j]) * sf;
+    }
+}
+
+AX_AVX2 void dequant_q4_avx2(const std::uint8_t* q, const std::uint16_t* scales, float* dst, int head_dim,
+                             int group) {
+    const int groups = head_dim / group;
+    const __m128i nib = _mm_set1_epi8(0x0F);
+    const __m128i bias = _mm_set1_epi8(8);
+    for (int g = 0; g < groups; ++g) {
+        const float sf = half_to_float(scales[g]);
+        const __m256 s = _mm256_set1_ps(sf);
+        const std::uint8_t* qb = q + g * (group / 2);
+        float* d = dst + g * group;
+        int j = 0;
+        for (; j + 16 <= group; j += 16) {
+            const __m128i bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qb + j / 2));
+            const __m128i lo = _mm_and_si128(bytes, nib);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(bytes, 4), nib);
+            const __m128i inter = _mm_sub_epi8(_mm_unpacklo_epi8(lo, hi), bias);
+            const __m256 f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(inter)), s);
+            const __m256 f1 =
+                _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(inter, 8))), s);
+            _mm256_storeu_ps(d + j, f0);
+            _mm256_storeu_ps(d + j + 8, f1);
+        }
+        for (; j < group; j += 2) {
+            const std::uint8_t byte = qb[j / 2];
+            d[j] = float(int(byte & 0x0F) - 8) * sf;
+            d[j + 1] = float(int(byte >> 4) - 8) * sf;
+        }
+    }
+}
+
+// Signed int8 x int8 products: vpmaddubsw wants an unsigned first operand, so
+// take the weight magnitudes and flip the activation signs to match. Weights are
+// clamped to +-127, so |w| never overflows and each int16 pair sum stays in range.
+AX_AVX2 inline __m256i madd_q8_avx2(const __m256i w, const __m256i xv) {
+    return _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(xv, w));
+}
+
+AX_AVX2 void gemv_q8_int8_avx2(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y,
+                               int out_dim, int in_dim, int group) {
+    quantize_activations(x, 1, in_dim, group, g_act);
+    const int groups = in_dim / group;
+    const std::int8_t* xq = g_act.q.data();
+    const float* sx = g_act.scale.data();
+    const __m256i ones = _mm256_set1_epi16(1);
+    AX_PAR
+    for (int o = 0; o < out_dim; ++o) {
+        const std::int8_t* qrow = q + static_cast<std::size_t>(o) * in_dim;
+        const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
+        // Scale each group's int32 lanes into a vector accumulator so the row
+        // needs one horizontal sum instead of one per group.
+        __m256 total = _mm256_setzero_ps();
+        for (int g = 0; g < groups; ++g) {
+            const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qrow + g * group));
+            const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + g * group));
+            const __m256i prod32 = _mm256_madd_epi16(madd_q8_avx2(w, xv), ones);
+            total = _mm256_fmadd_ps(_mm256_cvtepi32_ps(prod32),
+                                    _mm256_set1_ps(half_to_float(srow[g]) * sx[g]), total);
+        }
+        y[o] = hsum256_ps(total);
+    }
+}
+
+// One weight unpack feeds four prompt tokens, same blocking as the q4 kernel.
+AX_AVX2 void gemm_q8_int8_avx2(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y,
+                               int out_dim, int in_dim, int tokens, int group, int ldy) {
+    quantize_activations(x, tokens, in_dim, group, g_act);
+    const int groups = in_dim / group;
+    const std::int8_t* xq = g_act.q.data();
+    const float* sx = g_act.scale.data();
+    const __m256i ones = _mm256_set1_epi16(1);
+    AX_PAR
+    for (int o = 0; o < out_dim; ++o) {
+        const std::int8_t* qrow = q + static_cast<std::size_t>(o) * in_dim;
+        const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
+        int t = 0;
+        for (; t + 3 < tokens; t += 4) {
+            __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+            for (int g = 0; g < groups; ++g) {
+                const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qrow + g * group));
+                const float sw = half_to_float(srow[g]);
+                const __m256i xv0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + static_cast<std::size_t>(t) * in_dim + g * group));
+                const __m256i xv1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + static_cast<std::size_t>(t + 1) * in_dim + g * group));
+                const __m256i xv2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + static_cast<std::size_t>(t + 2) * in_dim + g * group));
+                const __m256i xv3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + static_cast<std::size_t>(t + 3) * in_dim + g * group));
+                const std::size_t b0 = static_cast<std::size_t>(t) * groups + g;
+                a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(madd_q8_avx2(w, xv0), ones)),
+                                     _mm256_set1_ps(sw * sx[b0]), a0);
+                a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(madd_q8_avx2(w, xv1), ones)),
+                                     _mm256_set1_ps(sw * sx[b0 + groups]), a1);
+                a2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(madd_q8_avx2(w, xv2), ones)),
+                                     _mm256_set1_ps(sw * sx[b0 + 2 * groups]), a2);
+                a3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(madd_q8_avx2(w, xv3), ones)),
+                                     _mm256_set1_ps(sw * sx[b0 + 3 * groups]), a3);
+            }
+            y[static_cast<std::size_t>(t) * ldy + o] = hsum256_ps(a0);
+            y[static_cast<std::size_t>(t + 1) * ldy + o] = hsum256_ps(a1);
+            y[static_cast<std::size_t>(t + 2) * ldy + o] = hsum256_ps(a2);
+            y[static_cast<std::size_t>(t + 3) * ldy + o] = hsum256_ps(a3);
+        }
+        for (; t < tokens; ++t) {
+            __m256 acc = _mm256_setzero_ps();
+            const std::int8_t* xt = xq + static_cast<std::size_t>(t) * in_dim;
+            for (int g = 0; g < groups; ++g) {
+                const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qrow + g * group));
+                const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xt + g * group));
+                const __m256i prod32 = _mm256_madd_epi16(madd_q8_avx2(w, xv), ones);
+                const float s = half_to_float(srow[g]) * sx[static_cast<std::size_t>(t) * groups + g];
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(prod32), _mm256_set1_ps(s), acc);
+            }
+            y[static_cast<std::size_t>(t) * ldy + o] = hsum256_ps(acc);
+        }
+    }
+}
+
+AX_AVX2 void gemm_q4_int8_avx2(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y,
+                               int out_dim, int in_dim, int tokens, int group, int ldy) {
+    gemm_q4_int8_wide_avx2(q, scales, x, y, out_dim, in_dim, tokens, group, ldy);
+}
+
 }  // namespace
 
 const Kernels& avx2_kernels() {
     static const Kernels k{"avx2", Isa::Avx2, true,
                            gemv_f32_avx2,       gemv_q4_f32_avx2,  gemv_q8_f32_avx2,
-                           gemv_q4_int8_avx2,   nullptr,            nullptr,
-                           nullptr,             gemm_f32_avx2,      rmsnorm_avx2,
-                           gemm_f32_blocked_avx2, gemm_q4_int8_wide_avx2, nullptr};
+                           gemv_q4_int8_avx2,   gemv_q8_int8_avx2,  gemm_q4_int8_avx2,
+                           gemm_q8_int8_avx2,   gemm_f32_avx2,      rmsnorm_avx2,
+                           gemm_f32_blocked_avx2, gemm_q4_int8_wide_avx2, gemm_q8_int8_avx2,
+                           dot_f32_avx2, axpy_f32_avx2, dequant_f16_avx2,
+                           dequant_q8_avx2, dequant_q4_avx2};
     return k;
 }
 
@@ -1084,6 +1295,59 @@ AX_VNNI void gemm_q8_int8_wide_vnni(const std::int8_t* q, const std::uint16_t* s
     }
 }
 
+AX_AVX512 float dot_f32_avx512(const float* a, const float* b, int n) {
+    __m512 s0 = _mm512_setzero_ps();
+    __m512 s1 = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), s0);
+        s1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16), s1);
+    }
+    for (; i + 16 <= n; i += 16) s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), s0);
+    float acc = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+    for (; i < n; ++i) acc += a[i] * b[i];
+    return acc;
+}
+
+AX_AVX512 void axpy_f32_avx512(float* y, const float* x, float a, int n) {
+    const __m512 va = _mm512_set1_ps(a);
+    int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        _mm512_storeu_ps(y + i, _mm512_fmadd_ps(va, _mm512_loadu_ps(x + i), _mm512_loadu_ps(y + i)));
+        _mm512_storeu_ps(y + i + 16,
+                         _mm512_fmadd_ps(va, _mm512_loadu_ps(x + i + 16), _mm512_loadu_ps(y + i + 16)));
+    }
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(y + i, _mm512_fmadd_ps(va, _mm512_loadu_ps(x + i), _mm512_loadu_ps(y + i)));
+    }
+    for (; i < n; ++i) y[i] += a * x[i];
+}
+
+AX_AVX512 void dequant_f16_avx512(const std::uint16_t* src, float* dst, int n) {
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(dst + i, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i))));
+    }
+    for (; i < n; ++i) dst[i] = half_to_float(src[i]);
+}
+
+AX_AVX512 void dequant_q8_avx512(const std::int8_t* q, const std::uint16_t* scales, float* dst, int head_dim,
+                                 int group) {
+    const int groups = head_dim / group;
+    for (int g = 0; g < groups; ++g) {
+        const float sf = half_to_float(scales[g]);
+        const __m512 s = _mm512_set1_ps(sf);
+        const std::int8_t* qb = q + g * group;
+        float* d = dst + g * group;
+        int j = 0;
+        for (; j + 16 <= group; j += 16) {
+            const __m512i v = _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qb + j)));
+            _mm512_storeu_ps(d + j, _mm512_mul_ps(_mm512_cvtepi32_ps(v), s));
+        }
+        for (; j < group; ++j) d[j] = float(qb[j]) * sf;
+    }
+}
+
 }  // namespace
 
 const Kernels& avx512_kernels() {
@@ -1091,7 +1355,9 @@ const Kernels& avx512_kernels() {
                            gemv_f32_avx512,   gemv_q4_f32_avx2, gemv_q8_f32_avx2,
                            nullptr,           nullptr,           nullptr,
                            nullptr,           gemm_f32_avx512,  rmsnorm_avx512,
-                           gemm_f32_blocked_avx512, nullptr,     nullptr};
+                           gemm_f32_blocked_avx512, nullptr,     nullptr,
+                           dot_f32_avx512, axpy_f32_avx512, dequant_f16_avx512,
+                           dequant_q8_avx512, dequant_q4_avx2};
     return k;
 }
 
@@ -1100,7 +1366,9 @@ const Kernels& vnni_kernels() {
                            gemv_f32_avx512,   gemv_q4_f32_avx2,  gemv_q8_f32_avx2,
                            gemv_q4_int8_vnni, gemv_q8_int8_vnni, gemm_q4_int8_vnni,
                            gemm_q8_int8_vnni, gemm_f32_avx512,   rmsnorm_avx512,
-                           gemm_f32_blocked_avx512, gemm_q4_int8_wide_vnni, gemm_q8_int8_wide_vnni};
+                           gemm_f32_blocked_avx512, gemm_q4_int8_wide_vnni, gemm_q8_int8_wide_vnni,
+                           dot_f32_avx512, axpy_f32_avx512, dequant_f16_avx512,
+                           dequant_q8_avx512, dequant_q4_avx2};
     return k;
 }
 

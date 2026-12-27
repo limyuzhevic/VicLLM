@@ -694,6 +694,9 @@ void test_npu_backend() {
     CHECK(ax::npu_active() == nullptr);
     CHECK(ax::npu_select("cpu-reference"));
     CHECK(ax::npu_active() != nullptr);
+    CHECK(ax::npu_active()->abi == 2);
+    CHECK((ax::npu_active()->caps & ax::NpuCapQ8Weights) != 0);
+    CHECK(std::string(ax::npu_caps_text(ax::NpuCapQ8Weights)) == "q8-weights");
 
     // Backend q4 GEMM against the fp64 reference, at 1 and 5 tokens.
     const int out_dim = 17, in_dim = 64, group = 32, groups = in_dim / group;
@@ -734,6 +737,27 @@ void test_npu_backend() {
         ax::scalar_kernels().gemm_f32(w.data(), x.data(), y_ref.data(), out_dim, in_dim, tokens, out_dim);
         CHECK(ax::npu_gemm_f32(w.data(), x.data(), got.data(), out_dim, in_dim, tokens, out_dim));
         for (std::size_t i = 0; i < got.size(); ++i) CHECK_NEAR(got[i], y_ref[i], 1e-4);
+
+        // ABI v2 int8 weights against the same fp64 reference the gate uses.
+        std::vector<std::int8_t> q8(static_cast<std::size_t>(out_dim) * in_dim);
+        for (auto& v : q8) v = static_cast<std::int8_t>(static_cast<int>(next() % 255) - 127);
+        CHECK(ax::npu_gemm_q8(q8.data(), scales.data(), x.data(), got.data(), out_dim, in_dim, tokens, group,
+                              out_dim));
+        for (int t = 0; t < tokens; ++t) {
+            for (int o = 0; o < out_dim; ++o) {
+                const std::int8_t* qrow = q8.data() + static_cast<std::size_t>(o) * in_dim;
+                const std::uint16_t* srow = scales.data() + static_cast<std::size_t>(o) * groups;
+                double acc = 0.0;
+                for (int g = 0; g < groups; ++g) {
+                    const double sc = double(half_to_float(srow[g]));
+                    for (int j = 0; j < group; ++j) {
+                        acc += sc * double(qrow[g * group + j]) * double(x[std::size_t(t) * in_dim + g * group + j]);
+                    }
+                }
+                // W8A8 quantises activations, so allow the ~1% the gate allows.
+                CHECK_NEAR(got[std::size_t(t) * out_dim + o], static_cast<float>(acc), 2e-2 * (1.0 + std::fabs(acc)));
+            }
+        }
     }
 
     // A model forward through the NPU dispatch must match the CPU path.
@@ -763,6 +787,8 @@ void test_npu_backend() {
     CHECK(ax::npu_active() == nullptr);
     std::vector<float> x(static_cast<std::size_t>(in_dim), 1.0f), y(static_cast<std::size_t>(out_dim), 0.0f);
     CHECK(!ax::npu_gemm_q4(q4.data(), scales.data(), x.data(), y.data(), out_dim, in_dim, 1, group, out_dim));
+    std::vector<std::int8_t> q8v(static_cast<std::size_t>(in_dim), 1);
+    CHECK(!ax::npu_gemm_q8(q8v.data(), scales.data(), x.data(), y.data(), out_dim, in_dim, 1, group, out_dim));
     CHECK(ax::select_isa_by_name("auto"));
 }
 

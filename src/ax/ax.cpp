@@ -228,6 +228,72 @@ bool validate(const Kernels& k, std::string* reason) {
         }
     }
 
+    // Attention helpers: KV row dequantisation and the dot / scaled-add
+    // primitives. Lengths 64/48/20/7 cover the 32-wide, 16-wide and scalar tails.
+    {
+        const int hd = 64, grp = 32, gs = hd / grp;
+        std::vector<std::uint16_t> h16(static_cast<std::size_t>(hd));
+        std::vector<std::int8_t> q8v(static_cast<std::size_t>(hd));
+        std::vector<std::uint8_t> q4v(static_cast<std::size_t>(hd / 2));
+        std::vector<std::uint16_t> sc(static_cast<std::size_t>(gs));
+        for (auto& v : h16) v = float_to_half(rand_float());
+        for (auto& v : q8v) v = static_cast<std::int8_t>(std::lrint(rand_float() * 110.0f));
+        for (auto& v : q4v) v = static_cast<std::uint8_t>(rand_float() * 128.0f + 128.0f);
+        for (auto& v : sc) v = float_to_half(0.002f + 0.003f * std::fabs(rand_float()));
+        std::vector<float> ref(static_cast<std::size_t>(hd)), got(ref.size());
+
+        if (k.dequant_f16 != nullptr) {
+            scalar_kernels().dequant_f16(h16.data(), ref.data(), hd);
+            k.dequant_f16(h16.data(), got.data(), hd);
+            if (!max_abs_ok(got, ref, 1e-6)) {
+                *reason = "kv f16 dequant mismatch";
+                return false;
+            }
+        }
+        if (k.dequant_q8 != nullptr) {
+            scalar_kernels().dequant_q8(q8v.data(), sc.data(), ref.data(), hd, grp);
+            k.dequant_q8(q8v.data(), sc.data(), got.data(), hd, grp);
+            if (!max_abs_ok(got, ref, 1e-6)) {
+                *reason = "kv q8 dequant mismatch";
+                return false;
+            }
+        }
+        if (k.dequant_q4 != nullptr) {
+            scalar_kernels().dequant_q4(q4v.data(), sc.data(), ref.data(), hd, grp);
+            k.dequant_q4(q4v.data(), sc.data(), got.data(), hd, grp);
+            if (!max_abs_ok(got, ref, 1e-6)) {
+                *reason = "kv q4 dequant mismatch";
+                return false;
+            }
+        }
+
+        std::vector<float> pa(static_cast<std::size_t>(hd)), pb(pa.size()), y0(pa.size()), yr(pa.size()),
+            yg(pa.size());
+        for (auto& v : pa) v = rand_float();
+        for (auto& v : pb) v = rand_float();
+        for (auto& v : y0) v = rand_float();
+        for (int len : {64, 48, 20, 7}) {
+            if (k.dot_f32 != nullptr) {
+                const float r = scalar_kernels().dot_f32(pa.data(), pb.data(), len);
+                const float g = k.dot_f32(pa.data(), pb.data(), len);
+                if (std::fabs(double(r - g)) > 1e-4 * std::max(1.0, double(std::fabs(r)))) {
+                    *reason = "attention dot mismatch";
+                    return false;
+                }
+            }
+            if (k.axpy_f32 != nullptr) {
+                yr = y0;
+                yg = y0;
+                scalar_kernels().axpy_f32(yr.data(), pb.data(), 0.37f, len);
+                k.axpy_f32(yg.data(), pb.data(), 0.37f, len);
+                if (!max_abs_ok(yg, yr, 1e-6)) {
+                    *reason = "attention axpy mismatch";
+                    return false;
+                }
+            }
+        }
+    }
+
     if (k.rmsnorm != nullptr) {
         std::vector<float> weight(static_cast<std::size_t>(in_dim), 1.0f);
         std::vector<float> out_ref(static_cast<std::size_t>(in_dim)), out_got(out_ref.size());

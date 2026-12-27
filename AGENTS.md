@@ -14,7 +14,7 @@ the tokenizer are deliberately hand-written.
 ```bash
 make            # build/vic, -O3 -march=native -fopenmp
 make ARCH=      # portable binary
-make test       # build/tests, must stay green (401 checks)
+make test       # build/tests, must stay green (8426 checks)
 make clean
 ```
 
@@ -37,11 +37,13 @@ determinism, context overflow.
 | `src/ax/ax.*` | Vic-AX scheduler: CPU detection, tier validation, precision, threads, microbench |
 | `src/ax/kernels.cpp` | scalar / AVX2 / AVX-512 / VNNI kernels (GCC target attributes) |
 | `src/ax/ax_gpu.cpp` | OpenCL GPU backend behind `AX_GPU=1`, dlopen + self-test |
-| `src/ax/ax_npu.cpp` | NPU plugin ABI (`vic_npu_query`), loader, fp64 validation gate, built-in `cpu-reference`/`cpu-vector` backends |
+| `src/ax/ax_npu.cpp` | NPU plugin ABI v1/v2 (`vic_npu_query`, `vic_npu_query_v2`), loader, fp64 validation gate, built-in `cpu-reference`/`cpu-vector` backends |
 | `src/main.cpp` | `vic` CLI |
 | `docs/FORMAT.md` | frozen v1 byte layout |
 | `docs/AX_PHASE2.md` | prefill/blocked-GEMM/KV-quant/NPU measurements and methodology |
+| `docs/AX_PHASE3.md` | KV read path, AVX2 int8, NPU ABI v2, KV perplexity sweep |
 | `bench/run_phase2.sh` | prefill matrix, cross-tier and KV sweeps -> `bench/results/` |
+| `bench/run_kv_quality.sh` | KV mode/group perplexity sweep on a fixed corpus |
 | `bench/run_arch_matrix.sh` | builds+tests portable / x86-64-v2 / v3 / native binaries |
 
 ## Invariants that are easy to break
@@ -79,6 +81,18 @@ determinism, context overflow.
   across lanes (`s*sum` and `16*s*sum` respectively) before the final reduction.
 * **CLI parsing**: `Args::has()` only sees boolean flags; value options such as
   `--isa`, `--precision`, `--threads` must be read with `get(...).empty()`.
+* **KV cache reads go through the tier**: `KvStore::read_row` calls
+  `dequant_f16/q8/q4` and `LlamaRuntime::attention` uses `dot_f32`/`axpy_f32`,
+  dequantising each K/V row once per KV head. Keep the "one dequant per KV head"
+  property: dequantising per query head is a 3x regression on 9/3 GQA models.
+* **`vic kv` accuracy columns**: the single-prompt `cos` column is noisy once a
+  mode diverges; judge KV quality with `top1/pos` or `bench/run_kv_quality.sh`
+  (perplexity), not with the last-position cosine.
+* **AVX2 int8 keeps group sums in vector lanes** and scales them into an f32
+  accumulator; a per-group `hsum` makes the kernel slower than fp32.
+* **NPU ABI**: a backend declaring `NpuCapQ8Weights` must implement `gemm_q8`,
+  and the entry point is validated against an fp64 reference (2% tolerance
+  because W8A8 quantises activations; q4 stays at 0.2%). v1 plugins still load.
 * **Default threads = physical cores** (bounded by the cgroup quota), not
   `nproc`: SMT siblings make these small GEMVs slower. `VIC_AX_THREADS` wins.
 * **Tokenizer scope**: byte-level BPE with `ByteLevel` (optionally after
@@ -103,8 +117,10 @@ determinism, context overflow.
 Reference numbers on this container (2 physical cores / 4 threads): q4 87.3 MiB
 / q8 137.9 MiB / f16 258.1 MiB for SmolLM-135M; perplexity 35.69 / 28.96 / 28.99
 with fp32 precision, +0.09 (q8) / +0.16 (q4) with the default int8 W8A8 path.
-Decode is 117-126 tok/s (q4/q8) and prefill 138-225 tok/s after Vic-AX phase 2,
-versus 21.5 / 35 before. f16 logits match `transformers` to 4.7e-5; fp32 fused logits
+Decode is 117-156 tok/s (q4/q8) and prefill 285-394 tok/s after Vic-AX phase 3,
+versus 21.5 / 35 before. KV cache: q8/group 32 is 4x smaller than f32, decodes
+faster than f32, and costs <=0.1% perplexity; q4/group 16 costs 2.4% and
+q4/group 64 costs 8.5%. f16 logits match `transformers` to 4.7e-5; fp32 fused logits
 match the dequantised cache path to 7e-6. q4 on a 135M model visibly degrades
 greedy chat; q8 is the CLI default for that reason. Update the README table if
 these change materially.

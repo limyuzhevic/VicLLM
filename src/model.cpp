@@ -235,28 +235,16 @@ void KvStore::read_row(int layer, int head, int pos, float* dst, bool is_k) cons
         std::memcpy(dst, (is_k ? k_f32_ : v_f32_).data() + row * head_dim_, std::size_t(head_dim_) * sizeof(float));
         return;
     }
+    const ax::Kernels& axk = ax::kernels();
     if (bits_ == 16) {
-        const std::uint16_t* src = (is_k ? k_f16_ : v_f16_).data() + row * head_dim_;
-        for (int i = 0; i < head_dim_; ++i) dst[i] = half_to_float(src[i]);
+        axk.dequant_f16((is_k ? k_f16_ : v_f16_).data() + row * head_dim_, dst, head_dim_);
         return;
     }
     const std::uint16_t* scales = (is_k ? k_scale_ : v_scale_).data() + row * groups_;
     if (bits_ == 8) {
-        const std::int8_t* qb = (is_k ? k_q8_ : v_q8_).data() + row * head_dim_;
-        for (int g = 0; g < groups_; ++g) {
-            const float s = half_to_float(scales[g]);
-            for (int j = 0; j < group_; ++j) dst[g * group_ + j] = float(qb[g * group_ + j]) * s;
-        }
+        axk.dequant_q8((is_k ? k_q8_ : v_q8_).data() + row * head_dim_, scales, dst, head_dim_, group_);
     } else {
-        const std::uint8_t* qb = (is_k ? k_q4_ : v_q4_).data() + row * (head_dim_ / 2);
-        for (int g = 0; g < groups_; ++g) {
-            const float s = half_to_float(scales[g]);
-            for (int j = 0; j < group_; j += 2) {
-                const std::uint8_t byte = qb[g * (group_ / 2) + j / 2];
-                dst[g * group_ + j] = float(int(byte & 0x0F) - 8) * s;
-                dst[g * group_ + j + 1] = float(int(byte >> 4) - 8) * s;
-            }
-        }
+        axk.dequant_q4((is_k ? k_q4_ : v_q4_).data() + row * (head_dim_ / 2), scales, dst, head_dim_, group_);
     }
 }
 
@@ -388,54 +376,62 @@ void LlamaRuntime::attention(int layer, const float* q, int n, float* out) const
     const int group = nh / nkv;
     const int total = pos_ + n;
     const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(hd));
-
     const bool kvq = kv_.quantized();
+    const ax::Kernels& axk = ax::kernels();
+
     VIC_PARALLEL
     {
-    std::vector<float> scores(static_cast<std::size_t>(total));
-    // Dequantisation scratch for quantised KV rows: [k row | v row].
-    std::vector<float> kvbuf(kvq ? std::size_t(2 * hd) : 0);
+    std::vector<float> kbuf(kvq ? std::size_t(hd) : 0);
+    std::vector<float> vbuf(kvq ? std::size_t(hd) : 0);
+    // One score row per query head that shares the current KV head.
+    std::vector<float> sc(std::size_t(group) * std::size_t(total));
     VIC_OMP_FOR
     for (int t = 0; t < n; ++t) {
-        float* orow = out + std::size_t(t) * nh * hd;
-        for (int h = 0; h < nh; ++h) {
-            const float* qv = q + (std::size_t(t) * nh + h) * hd;
-            const int kvh = h / group;
-            const float* kbase = kvq ? nullptr
-                                     : kv_.k_row(layer, kvh, 0);
-            const float* vbase = kvq ? nullptr
-                                     : kv_.v_row(layer, kvh, 0);
-            const int limit = pos_ + t + 1;
-
-            float max_score = -std::numeric_limits<float>::infinity();
+        const int limit = pos_ + t + 1;
+        for (int kvh = 0; kvh < nkv; ++kvh) {
+            float* s = sc.data();
+            // A KV row is dequantised once per position and reused by every
+            // query head in the group instead of once per head.
             for (int j = 0; j < limit; ++j) {
-                const float* kj = kbase ? kbase + std::size_t(j) * hd : nullptr;
+                const float* kj;
                 if (kvq) {
-                    kv_.read_k(layer, kvh, j, kvbuf.data());
-                    kj = kvbuf.data();
+                    kv_.read_k(layer, kvh, j, kbuf.data());
+                    kj = kbuf.data();
+                } else {
+                    kj = kv_.k_row(layer, kvh, 0) + std::size_t(j) * hd;
                 }
-                float acc = 0.0f;
-                for (int d = 0; d < hd; ++d) acc += qv[d] * kj[d];
-                scores[std::size_t(j)] = acc * inv_sqrt;
-                max_score = std::max(max_score, scores[std::size_t(j)]);
+                for (int g = 0; g < group; ++g) {
+                    const float* qv = q + (std::size_t(t) * nh + kvh * group + g) * hd;
+                    s[std::size_t(g) * limit + j] = axk.dot_f32(qv, kj, hd) * inv_sqrt;
+                }
             }
-            float sum = 0.0f;
-            for (int j = 0; j < limit; ++j) {
-                const float e = std::exp(scores[std::size_t(j)] - max_score);
-                scores[std::size_t(j)] = e;
-                sum += e;
+            for (int g = 0; g < group; ++g) {
+                float* sg = s + std::size_t(g) * limit;
+                float max_score = -std::numeric_limits<float>::infinity();
+                for (int j = 0; j < limit; ++j) max_score = std::max(max_score, sg[j]);
+                float sum = 0.0f;
+                for (int j = 0; j < limit; ++j) {
+                    const float e = std::exp(sg[j] - max_score);
+                    sg[j] = e;
+                    sum += e;
+                }
+                const float inv_sum = 1.0f / sum;
+                for (int j = 0; j < limit; ++j) sg[j] *= inv_sum;
+                float* o = out + (std::size_t(t) * nh + kvh * group + g) * hd;
+                std::fill(o, o + hd, 0.0f);
             }
-            const float inv_sum = 1.0f / sum;
-            float* o = orow + std::size_t(h) * hd;
-            for (int d = 0; d < hd; ++d) o[d] = 0.0f;
             for (int j = 0; j < limit; ++j) {
-                const float p = scores[std::size_t(j)] * inv_sum;
-                const float* vj = vbase ? vbase + std::size_t(j) * hd : nullptr;
+                const float* vj;
                 if (kvq) {
-                    kv_.read_v(layer, kvh, j, kvbuf.data() + hd);
-                    vj = kvbuf.data() + hd;
+                    kv_.read_v(layer, kvh, j, vbuf.data());
+                    vj = vbuf.data();
+                } else {
+                    vj = kv_.v_row(layer, kvh, 0) + std::size_t(j) * hd;
                 }
-                for (int d = 0; d < hd; ++d) o[d] += p * vj[d];
+                for (int g = 0; g < group; ++g) {
+                    float* o = out + (std::size_t(t) * nh + kvh * group + g) * hd;
+                    axk.axpy_f32(o, vj, s[std::size_t(g) * limit + j], hd);
+                }
             }
         }
     }

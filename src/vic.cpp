@@ -778,6 +778,11 @@ void VicModel::linear(const std::string& name, const float* x, int tokens, float
                 ax::npu_gemm_q4(q, scales, x, y, out_dim, in_dim, tokens, entry->group, out_dim)) {
                 return;
             }
+            if (entry->dtype == DType::Q8 && ax::npu_active() != nullptr &&
+                ax::npu_gemm_q8(reinterpret_cast<const std::int8_t*>(q), scales, x, y, out_dim, in_dim, tokens,
+                                entry->group, out_dim)) {
+                return;
+            }
             if (tokens >= 2 && ax::wide_enabled()) {
                 if (entry->dtype == DType::Q4 && k.gemm_q4_int8_wide != nullptr) {
                     k.gemm_q4_int8_wide(q, scales, x, y, out_dim, in_dim, tokens, entry->group, out_dim);
