@@ -21,7 +21,7 @@ make                 # builds ./build/vic  (needs g++ with OpenMP)
 ./build/vic demo -o demo.vic
 ./build/vic info demo.vic
 ./build/vic run demo.vic --prompt "hello" -n 16 --stream
-make test            # 401 checks: format, integrity, quantiser, causality, sampling
+make test            # 8500+ checks: format, integrity, quantiser, causality, sampling, studio
 ```
 
 Convert a real Hugging Face model (any LLaMA-family folder with
@@ -221,6 +221,7 @@ vic demo     -o OUT.vic                    tiny random model for smoke tests
 vic ax [FILE] [--bench]                    Vic-AX features, tiers, microbenchmark;
                                             with FILE: per-tier accuracy and speed
 vic kv       FILE [--prompt-len N]         KV-cache precision/group sweep
+vic ui [--port N] [--open]                 Vic Studio, the local UI
 ```
 
 Global options: `--isa scalar|avx2|avx512|vnni|auto`, `--precision int8|fp32|auto`,
@@ -232,6 +233,23 @@ Global options: `--isa scalar|avx2|avx512|vnni|auto`, `--precision int8|fp32|aut
 `convert` options: `--quant q4|q8|f16` (default q8), `--embed-quant`, `--group`,
 `--name`, `--sign`, `--quiet`. `run --chat` uses the ChatML template stored in the
 file when present; `--system` adds a system message, `--template` overrides.
+
+## Vic Studio (the UI)
+
+`vic ui` serves a local UI out of the binary itself: the HTML, CSS and JS are
+embedded at build time, so there is no Node, no CDN and no network traffic. It
+gives you a sidebar of chats, streaming answers from the loaded model, and a
+models page that converts and runs `.vic` files.
+
+```
+$ ./build/vic ui --open                  # http://127.0.0.1:12000
+```
+
+![Vic Studio](docs/ui/agent.png)
+
+Same HTTP API, no framework, cross-platform sockets: see [docs/UI.md](docs/UI.md)
+for the endpoints, the state layout in `~/.vic/studio`, the options and the
+notes on Windows/macOS.
 
 ## Security model
 
@@ -266,9 +284,14 @@ src/vic.*          container writer/reader, quantiser, fused GEMV
 src/tokenizer.*    byte-level + GPT-2/SmolLM-style BPE, embedded tokenizer.json
 src/model.*        LLaMA runtime: RMSNorm, RoPE, GQA, KV cache, sampling
 src/convert.*      safetensors -> .vic, random demo model
+src/http.*         minimal socket HTTP/1.1 server and client
+src/studio.*       Vic Studio API: models, chats, conversion jobs, SSE chat
+src/ui_assets.cpp  web/* embedded by tools/embed_assets.py (make assets)
+web/               index.html, app.css, app.js, logo.svg - the UI sources
 src/main.cpp       the `vic` CLI
 tests/tests.cpp    test suite (make test)
 docs/FORMAT.md     byte-level specification
+docs/UI.md         the UI, its API and how assets are embedded
 ```
 
 ## Roadmap
@@ -285,7 +308,9 @@ docs/FORMAT.md     byte-level specification
 5. **Sharded `.vic`** and streaming conversion for 7B+ checkpoints.
 6. **More architectures**: Qwen2 biases, MoE, sliding-window attention.
 7. **Public-key signatures and optional encryption** for distribution.
-8. **Backends**: Metal/CUDA/Vulkan kernels behind the same Vic-AX interface. The
+8. **A Windows build**: the UI already speaks Winsock, but `mmap`, `dlopen` and
+   `/proc` need shims before `vic ui` runs on Windows. macOS and Linux are fine.
+9. **Backends**: Metal/CUDA/Vulkan kernels behind the same Vic-AX interface. The
    NPU plugin ABI v2 (`vic-npu-*.so`, int8 weights, capability mask, validated
    before use) is ready for hardware; an async queue is the next ABI step.
 

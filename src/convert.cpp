@@ -252,6 +252,12 @@ ConvertStats convert_hf_model(const std::string& model_dir, const std::string& o
     if (shards.empty()) throw VicError("no *.safetensors files in '" + model_dir + "'");
     if (options.verbose) std::cerr << "vic: reading " << shards.size() << " shard(s)\n";
 
+    std::size_t total_tensors = 0;
+    if (options.on_progress) {
+        for (const auto& shard : shards) total_tensors += SafeTensors(shard).tensors().size();
+    }
+    std::size_t done_tensors = 0;
+
     std::map<std::string, std::size_t> scheme_counts;
     std::size_t skipped = 0;
     for (const auto& shard : shards) {
@@ -282,6 +288,8 @@ ConvertStats convert_hf_model(const std::string& model_dir, const std::string& o
             const std::uint8_t ndim = static_cast<std::uint8_t>(t.shape.size());
             writer.add(quantize_tensor(t.name, data.data(), shape, ndim, scheme, options.group));
             ++scheme_counts[scheme];
+            ++done_tensors;
+            if (options.on_progress) options.on_progress(done_tensors, total_tensors, t.name);
         }
     }
 

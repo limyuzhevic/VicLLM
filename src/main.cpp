@@ -17,6 +17,7 @@
 
 #include "ax/ax.hpp"
 #include "convert.hpp"
+#include "studio.hpp"
 #include "json.hpp"
 #include "model.hpp"
 #include "tokenizer.hpp"
@@ -28,7 +29,8 @@ using namespace vic;
 
 const std::set<std::string> kBoolFlags = {"tensors", "json",    "deep",  "chat",     "stats",
                                           "quiet",   "stream",  "sign",  "ids",      "verbose",
-                                          "help",    "no-crc",  "raw",   "no-fused", "require-signed", "bench"};
+                                          "help",    "no-crc",  "raw",   "no-fused", "require-signed", "bench",
+                                          "open", "no-autoload"};
 
 struct Args {
     std::vector<std::string> positional;
@@ -93,6 +95,7 @@ void usage() {
         "  logits   FILE --prompt T   Top-k next-token logits (debug/validation)\n"
         "  ax [FILE]                  Vic-AX capabilities; with FILE, cross-tier accuracy/speed\n"
         "  kv       FILE              KV-cache quantisation study (f32/f16/q8/q4, groups)\n"
+        "  ui                         Start Vic Studio, the local UI (see docs/UI.md)\n"
         "\n"
         "global options:\n"
         "  --isa NAME                force kernel tier: scalar|avx2|avx512|vnni|auto\n"
@@ -105,6 +108,16 @@ void usage() {
         "  --require-signed          refuse unsigned .vic files\n"
         "  --no-crc                  skip per-tensor CRC (faster load)\n"
         "  --cache-mb N              weight cache budget, 0 = auto\n"
+        "\n"
+        "ui options:\n"
+        "  --port N                  port to listen on (default 12000)\n"
+        "  --host ADDR               bind address (default 127.0.0.1; 0.0.0.0 to share on a LAN)\n"
+        "  --home DIR                where models.json and chats live (default ~/.vic/studio)\n"
+        "  --models DIR              folder for converted .vic files (default models)\n"
+        "  --quant q8|q4             converter weight scheme\n"
+        "  --ctx N                   context window (default: the model's maximum)\n"
+        "  --no-autoload             do not reload the model that ran last time\n"
+        "  --open                    open the UI in the default browser\n"
         "\n"
         "run options:\n"
         "  -n N            tokens to generate (default 64)\n"
@@ -407,11 +420,12 @@ int cmd_run(const Args& args) {
     const bool stream = args.has("stream");
     std::string output;
     auto on_token = [&](std::int32_t id, const std::string&) {
-        if (tokenizer.is_special(id)) return;
+        if (tokenizer.is_special(id)) return true;
         output += tokenizer.decode_token(id);
         if (stream) {
             std::cout << tokenizer.decode_token(id) << std::flush;
         }
+        return true;
     };
 
     GenerationStats stats;
@@ -924,6 +938,20 @@ int main(int argc, char** argv) {
             return cmd_ax(args);
         }
         if (command == "kv") return cmd_kv(args);
+        if (command == "ui") {
+            StudioOptions so;
+            so.host = args.get("host", so.host);
+            so.port = static_cast<int>(args.get_int("port", so.port));
+            so.home = args.get("home", so.home);
+            so.models_dir = args.get("models", so.models_dir);
+            so.kv_quant = args.get("kv-quant", so.kv_quant);
+            so.kv_group = static_cast<int>(args.get_int("kv-group", so.kv_group));
+            so.quant = args.get("quant", so.quant);
+            so.ctx = static_cast<int>(args.get_int("ctx", so.ctx));
+            so.open_browser = args.has("open");
+            so.autoload = !args.has("no-autoload");
+            return run_studio(so);
+        }
         if (command == "convert") return cmd_convert(args);
         if (command == "demo") return cmd_demo(args);
         if (command == "compare") return cmd_compare(args);

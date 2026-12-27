@@ -577,7 +577,7 @@ std::int32_t sample_from_logits(float* logits, int vocab, const SampleOptions& o
 
 std::vector<std::int32_t> LlamaRuntime::generate(
     const std::vector<std::int32_t>& prompt, const SampleOptions& options,
-    const std::function<void(std::int32_t, const std::string&)>& on_token, GenerationStats* stats) {
+    const std::function<bool(std::int32_t, const std::string&)>& on_token, GenerationStats* stats) {
     if (prompt.empty()) throw VicError("prompt must contain at least one token");
     if (static_cast<int>(prompt.size()) >= ctx_) throw VicError("prompt does not fit in the context window");
 
@@ -596,7 +596,7 @@ std::vector<std::int32_t> LlamaRuntime::generate(
         const std::int32_t next = sample_from_logits(logits.data(), cfg_.vocab_size, options, history, rng);
         generated.push_back(next);
         history.push_back(next);
-        if (on_token != nullptr) on_token(next, std::string());
+        if (on_token != nullptr && !on_token(next, std::string())) break;
         if (std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), next) != cfg_.eos_ids.end()) break;
         if (pos_ + 1 > ctx_) break;
         forward(&next, 1, logits.data());

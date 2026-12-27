@@ -1,4 +1,5 @@
 // VicLLM test suite: real code paths, no mocks.
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -6,14 +7,25 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "convert.hpp"
+#include "http.hpp"
 #include "json.hpp"
 #include "model.hpp"
+#include "studio.hpp"
 #include "tokenizer.hpp"
+#include "ui_assets.hpp"
 #include "ax/ax.hpp"
 #include "vic.hpp"
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 using namespace vic;
 
@@ -792,6 +804,358 @@ void test_npu_backend() {
     CHECK(ax::select_isa_by_name("auto"));
 }
 
+
+// ------------------------------------------------------------- Vic Studio
+
+#ifndef _WIN32
+struct HttpReply {
+    int status = 0;
+    std::string headers;
+    std::string body;
+};
+
+// Blocking request against the local server; de-chunks streaming replies so one
+// helper covers both JSON and server-sent events.
+HttpReply http_call(int port, const std::string& method, const std::string& path, const std::string& body = {},
+                    const std::string& host = "localhost") {
+    HttpReply reply;
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return reply;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<unsigned short>(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
+        ::close(fd);
+        return reply;
+    }
+    std::string request = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n";
+    if (!body.empty()) {
+        request += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+    }
+    request += "\r\n" + body;
+    ::send(fd, request.data(), request.size(), 0);
+
+    std::string raw;
+    char buffer[8192];
+    for (;;) {
+        const ssize_t n = ::recv(fd, buffer, sizeof buffer, 0);
+        if (n <= 0) break;
+        raw.append(buffer, static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+
+    const std::size_t space = raw.find(' ');
+    if (space != std::string::npos) reply.status = std::atoi(raw.c_str() + space + 1);
+    const std::size_t head_end = raw.find("\r\n\r\n");
+    if (head_end == std::string::npos) return reply;
+    reply.headers = raw.substr(0, head_end);
+    const std::string payload = raw.substr(head_end + 4);
+    if (reply.headers.find("Transfer-Encoding: chunked") == std::string::npos) {
+        reply.body = payload;
+        return reply;
+    }
+    std::size_t pos = 0;
+    while (pos < payload.size()) {
+        const std::size_t eol = payload.find("\r\n", pos);
+        if (eol == std::string::npos) break;
+        const std::size_t len = static_cast<std::size_t>(std::strtoul(payload.c_str() + pos, nullptr, 16));
+        pos = eol + 2;
+        if (len == 0 || pos + len > payload.size()) break;
+        reply.body.append(payload, pos, len);
+        pos += len + 2;
+    }
+    return reply;
+}
+
+// Returns the payload of the last SSE frame of a given type, as JSON.
+json::Value last_event(const std::string& stream, const std::string& type) {
+    json::Value out = json::Value::object_of();
+    std::size_t pos = 0;
+    while (pos < stream.size()) {
+        const std::size_t end = stream.find("\n\n", pos);
+        const std::string frame = stream.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        pos = end == std::string::npos ? stream.size() : end + 2;
+        if (frame.rfind("data: ", 0) != 0) continue;
+        try {
+            json::Value ev = json::parse(frame.substr(6));
+            if (ev.find("type") != nullptr && ev.find("type")->str_or("") == type) out = std::move(ev);
+        } catch (const std::exception&) {
+            // not a frame we care about
+        }
+    }
+    return out;
+}
+#endif
+
+void test_studio() {
+    std::cout << "vic studio\n";
+    const std::string home = temp_path("vic_studio_home");
+    std::filesystem::remove_all(home);
+
+    // ---- chat store: CRUD, persistence, id validation
+    ChatStore store(home + "/chats");
+    const std::string cid = store.create("first chat");
+    CHECK(ChatStore::valid_id(cid));
+    ChatRecord record;
+    CHECK(store.load(cid, &record));
+    CHECK(record.title == "first chat");
+    CHECK(record.messages.empty());
+    record.messages.push_back({"user", "hello"});
+    record.messages.push_back({"assistant", "hi there"});
+    CHECK(store.save(record));
+    ChatRecord back;
+    CHECK(store.load(cid, &back));
+    CHECK(back.messages.size() == 2);
+    CHECK(back.messages[1].role == "assistant");
+    CHECK(back.messages[1].content == "hi there");
+    CHECK(store.list().size() == 1);
+    CHECK(store.list()[0].messages.size() == 2);
+    CHECK(!ChatStore::valid_id("../escape"));
+    CHECK(!ChatStore::valid_id(""));
+    CHECK(!ChatStore::valid_id("a/b"));
+    CHECK(!store.load("../models", &back));
+    CHECK(store.remove(cid));
+    CHECK(!store.load(cid, &back));
+    CHECK(store.list().empty());
+
+    // ---- registry: validation, add/dedupe/remove, persistence, refresh
+    const std::string demo = temp_path("vic_studio_demo.vic");
+    write_random_demo(demo, 64, 2, 4, 2, 160, 256, 21);
+    const std::string not_a_model = temp_path("vic_studio_notes.txt");
+    write_file(not_a_model, "not a model");
+
+    ModelRegistry registry(home + "/models.json");
+    std::string error;
+    CHECK(!registry.add(temp_path("vic_studio_missing.vic"), &error));
+    CHECK(!error.empty());
+    CHECK(!registry.add(not_a_model, &error));
+    CHECK(registry.add(demo, &error));
+    CHECK(registry.entries().size() == 1);
+    CHECK(registry.entries()[0].kind == "vic");
+    CHECK(!registry.entries()[0].dtype.empty());
+    CHECK(registry.entries()[0].dtype != "?");
+    CHECK(registry.entries()[0].params > 0);
+    CHECK(registry.entries()[0].bytes > 0);
+    CHECK(registry.entries()[0].detail.find("layers") != std::string::npos);
+    const std::string model_id = registry.entries()[0].id;
+    CHECK(!registry.add(demo, &error));  // duplicate path
+    CHECK(registry.find("nope") == nullptr);
+
+    ModelRegistry reopened(home + "/models.json");
+    CHECK(reopened.entries().size() == 1);
+    CHECK(reopened.entries()[0].id == model_id);
+    reopened.refresh();
+    CHECK(reopened.entries()[0].kind == "vic");
+    CHECK(reopened.remove(model_id));
+    CHECK(reopened.entries().empty());
+    CHECK(reopened.add(demo, &error));
+
+    // ---- prompt formatting: plain transcript, then ChatML when supported
+    bool chatml = true;
+    const std::string plain =
+        format_chat_prompt(Tokenizer::bytes(), {{"user", "hi"}, {"assistant", "yo"}, {"user", "again"}}, &chatml);
+    CHECK(!chatml);
+    CHECK(plain == "User: hi\n\nAssistant: yo\n\nUser: again\n\nAssistant:");
+
+    json::Value vocab = json::Value::object_of();
+    vocab.set("<|im_start|>", json::Value::number_of(0));
+    vocab.set("<|im_end|>", json::Value::number_of(1));
+    vocab.set("a", json::Value::number_of(2));
+    json::Value bpe = json::Value::object_of();
+    bpe.set("type", json::Value::string_of("BPE"));
+    bpe.set("vocab", vocab);
+    bpe.set("merges", json::Value::array_of());
+    json::Value added = json::Value::array_of();
+    for (const auto& pair : {std::pair<const char*, int>{"<|im_start|>", 0}, {"<|im_end|>", 1}}) {
+        json::Value token = json::Value::object_of();
+        token.set("id", json::Value::number_of(pair.second));
+        token.set("content", json::Value::string_of(pair.first));
+        token.set("special", json::Value::boolean_of(true));
+        added.array.push_back(std::move(token));
+    }
+    json::Value tokenizer_json = json::Value::object_of();
+    tokenizer_json.set("model", bpe);
+    tokenizer_json.set("added_tokens", added);
+    const Tokenizer chat_tok = Tokenizer::from_json(tokenizer_json);
+    const std::string chatml_prompt =
+        format_chat_prompt(chat_tok, {{"system", "be brief"}, {"user", "hi"}}, &chatml);
+    CHECK(chatml);
+    CHECK(chatml_prompt ==
+          "<|im_start|>system\nbe brief<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
+
+#ifndef _WIN32
+    // ---- the real server: static assets, model registry, load, streaming chat
+    const std::string server_home = (std::filesystem::path(home) / "server").string();
+    StudioOptions options;
+    options.port = 0;
+    options.home = server_home;
+    options.models_dir = (std::filesystem::path(server_home) / "models").string();
+    options.kv_quant = "q8";
+    options.autoload = false;
+    Studio studio(options);
+    std::string start_error;
+    CHECK(studio.start(&start_error));
+    CHECK(start_error.empty());
+    const int port = studio.port();
+    CHECK(port > 0);
+    CHECK(studio.state_json().find("home")->str_or("") == server_home);
+    std::thread server([&studio] { studio.serve(); });
+
+    const HttpReply index = http_call(port, "GET", "/");
+    CHECK(index.status == 200);
+    CHECK(index.body.find("<!doctype html>") != std::string::npos);
+    CHECK(index.body.find("Liquid Glass") == std::string::npos);  // style lives in the CSS
+    const HttpReply css = http_call(port, "GET", "/app.css");
+    CHECK(css.status == 200);
+    CHECK(css.body.find("backdrop-filter") != std::string::npos);
+    const HttpReply js = http_call(port, "GET", "/app.js");
+    CHECK(js.status == 200);
+    CHECK(js.body.find("/api/chat") != std::string::npos);
+    const HttpReply logo = http_call(port, "GET", "/logo.svg");
+    CHECK(logo.status == 200);
+    CHECK(logo.body.find("<svg") != std::string::npos);
+    CHECK(http_call(port, "GET", "/../etc/passwd").status == 404);
+    // rebinding guard: a loopback-bound server refuses a foreign Host header
+    CHECK(http_call(port, "GET", "/api/state", "", "evil.example.com").status == 403);
+    CHECK(http_call(port, "GET", "/api/state", "", "127.0.0.1:" + std::to_string(port)).status == 200);
+    CHECK(http_call(port, "POST", "/").status == 405);
+
+    json::Value state = json::parse(http_call(port, "GET", "/api/state").body);
+    CHECK(state.find("models")->array.empty());
+    CHECK(!state.find("ready")->bool_or(true));
+    CHECK(state.find("engine") != nullptr);
+    CHECK(http_call(port, "GET", "/api/chat").status == 405);
+
+    json::Value add_body = json::Value::object_of();
+    add_body.set("path", json::Value::string_of(demo));
+    CHECK(http_call(port, "POST", "/api/models", json::dump(add_body)).status == 200);
+    CHECK(http_call(port, "POST", "/api/models", json::dump(add_body)).status == 400);
+    json::Value bad_body = json::Value::object_of();
+    bad_body.set("path", json::Value::string_of("/definitely/not/here.vic"));
+    CHECK(http_call(port, "POST", "/api/models", json::dump(bad_body)).status == 400);
+    state = json::parse(http_call(port, "GET", "/api/state").body);
+    CHECK(state.find("models")->array.size() == 1);
+    const std::string served_id = state.find("models")->array[0].find("id")->str_or("");
+    CHECK(served_id == model_id);
+
+    CHECK(http_call(port, "POST", "/api/models/" + served_id + "/activate", "{}").status == 202);
+    bool ready = false;
+    for (int attempt = 0; attempt < 600 && !ready; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        state = json::parse(http_call(port, "GET", "/api/state").body);
+        ready = state.find("ready")->bool_or(false);
+    }
+    CHECK(ready);
+    CHECK(!state.find("active_name")->str_or("").empty());
+    CHECK(http_call(port, "POST", "/api/models/nosuch/activate", "{}").status == 404);
+
+    json::Value messages = json::Value::array_of();
+    json::Value user_message = json::Value::object_of();
+    user_message.set("role", json::Value::string_of("user"));
+    user_message.set("content", json::Value::string_of("what is a vic file"));
+    messages.array.push_back(user_message);
+    json::Value chat_body = json::Value::object_of();
+    chat_body.set("messages", messages);
+    chat_body.set("max_tokens", json::Value::number_of(8));
+
+    const HttpReply stream = http_call(port, "POST", "/api/chat", json::dump(chat_body));
+    CHECK(stream.status == 200);
+    CHECK(stream.headers.find("text/event-stream") != std::string::npos);
+    CHECK(stream.body.find("\"type\":\"start\"") != std::string::npos);
+    CHECK(stream.body.find("\"type\":\"token\"") != std::string::npos);
+    const json::Value done = last_event(stream.body, "done");
+    CHECK(!done.is_null());
+    CHECK(done.find("chat_id") != nullptr);
+    const std::string new_chat = done.find("chat_id")->str_or("");
+    CHECK(ChatStore::valid_id(new_chat));
+    CHECK(done.find("stats") != nullptr);
+    CHECK(done.find("stats")->find("generated_tokens")->int_or(0) >= 1 );
+
+    ChatStore server_store((std::filesystem::path(server_home) / "chats").string());
+    ChatRecord saved;
+    CHECK(server_store.load(new_chat, &saved));
+    CHECK(saved.messages.size() == 2);
+    if (saved.messages.size() == 2) {
+        CHECK(saved.messages[0].role == "user");
+        CHECK(saved.messages[1].role == "assistant");
+    }
+    CHECK(saved.title == "what is a vic file");
+    CHECK(http_call(port, "GET", "/api/chats").body.find(new_chat) != std::string::npos);
+
+    // continuing the saved chat appends instead of creating another one
+    json::Value history = json::Value::array_of();
+    history.array.push_back(user_message);
+    json::Value assistant_message = json::Value::object_of();
+    assistant_message.set("role", json::Value::string_of("assistant"));
+    assistant_message.set("content", json::Value::string_of("a container"));
+    history.array.push_back(assistant_message);
+    json::Value second = json::Value::object_of();
+    second.set("chat_id", json::Value::string_of(new_chat));
+    second.set("messages", history);
+    second.set("max_tokens", json::Value::number_of(4));
+    CHECK(http_call(port, "POST", "/api/chat", json::dump(second)).status == 200);
+    CHECK(server_store.load(new_chat, &saved));
+    // the stored chat mirrors the client's history plus this reply
+    CHECK(saved.messages.size() == 3);
+    if (saved.messages.size() == 3) {
+        CHECK(saved.messages[1].content == "a container");
+        CHECK(saved.messages[2].role == "assistant");
+    }
+
+    json::Value rename = json::Value::object_of();
+    rename.set("title", json::Value::string_of("renamed chat"));
+    const HttpReply renamed = http_call(port, "PATCH", "/api/chats/" + new_chat, json::dump(rename));
+    CHECK(renamed.status == 200);
+    CHECK(json::parse(renamed.body).find("title")->str_or("") == "renamed chat");
+    CHECK(http_call(port, "PATCH", "/api/chats/../escape", json::dump(rename)).status == 404);
+    CHECK(http_call(port, "DELETE", "/api/chats/" + new_chat).status == 200);
+    CHECK(!server_store.load(new_chat, &saved));
+    CHECK(http_call(port, "DELETE", "/api/chats/" + new_chat).status == 404);
+
+    // an oversized prompt surfaces as an error frame, not a dropped connection
+    json::Value huge = json::Value::object_of();
+    json::Value huge_messages = json::Value::array_of();
+    json::Value huge_user = json::Value::object_of();
+    huge_user.set("role", json::Value::string_of("user"));
+    std::string long_text;
+    while (long_text.size() < 40000) long_text += "vic container test ";
+    huge_user.set("content", json::Value::string_of(long_text));
+    huge_messages.array.push_back(huge_user);
+    huge.set("messages", huge_messages);
+    const HttpReply too_long = http_call(port, "POST", "/api/chat", json::dump(huge));
+    CHECK(too_long.status == 200);
+    const json::Value oversize = last_event(too_long.body, "error");
+    CHECK(oversize.find("error") != nullptr);
+    CHECK(oversize.find("error")->str_or("").find("context") != std::string::npos);
+
+    // stop mid-stream: the flag is set by the endpoint and cleared per request
+    CHECK(http_call(port, "POST", "/api/chat/stop", "{}").status == 200);
+
+    CHECK(http_call(port, "POST", "/api/models/" + served_id + "/remove", "{}").status == 200);
+    state = json::parse(http_call(port, "GET", "/api/state").body);
+    CHECK(state.find("models")->array.empty());
+    CHECK(!state.find("ready")->bool_or(true));
+    CHECK(http_call(port, "GET", "/api/nothing").status == 404);
+
+    studio.stop();
+    server.join();
+#endif
+
+    // ---- the embedded UI must match web/ (catches a forgotten `make assets`)
+    const std::pair<const char*, const char*> pairs[] = {
+        {"web/index.html", ui_index_html()},
+        {"web/app.css", ui_app_css()},
+        {"web/app.js", ui_app_js()},
+        {"web/logo.svg", ui_logo_svg()},
+    };
+    for (const auto& pair : pairs) {
+        if (!std::filesystem::exists(pair.first)) continue;
+        CHECK(read_file(pair.first) == std::string(pair.second));
+    }
+    std::filesystem::remove_all(home);
+}
+
 int main() {
     try {
         test_fp16_roundtrip();
@@ -807,6 +1171,7 @@ int main() {
         test_vic_ax_prefill();
         test_kv_quant();
         test_npu_backend();
+        test_studio();
     } catch (const std::exception& e) {
         std::cerr << "unexpected exception: " << e.what() << "\n";
         return 1;

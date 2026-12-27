@@ -106,9 +106,11 @@ class LlamaRuntime {
     // all_positions is true, otherwise just the logits of the last token.
     void forward(const std::int32_t* ids, int n, float* logits, bool all_positions = false);
 
+    // on_token is called per generated token; returning false stops generation
+    // early (used by the UI's stop button and by streaming clients).
     std::vector<std::int32_t> generate(
         const std::vector<std::int32_t>& prompt, const SampleOptions& options,
-        const std::function<void(std::int32_t, const std::string&)>& on_token = nullptr,
+        const std::function<bool(std::int32_t, const std::string&)>& on_token = nullptr,
         GenerationStats* stats = nullptr);
 
     void reset();

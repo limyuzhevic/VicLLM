@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>Vic Studio</title>
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<div class="aurora" aria-hidden="true">
+  <span class="blob b1"></span>
+  <span class="blob b2"></span>
+  <span class="blob b3"></span>
+  <span class="blob b4"></span>
+  <span class="veil"></span>
+</div>
+
+<svg class="defs" aria-hidden="true" focusable="false">
+  <defs>
+    <linearGradient id="markFill" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffd9a8"/>
+      <stop offset=".48" stop-color="#ff8f63"/>
+      <stop offset="1" stop-color="#8a7bff"/>
+    </linearGradient>
+    <linearGradient id="markSheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".95"/>
+      <stop offset=".55" stop-color="#fff" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".55"/>
+    </linearGradient>
+    <symbol id="vicmark" viewBox="0 0 48 48">
+      <path d="M13.5 13.5 L24 35 L34.5 13.5" fill="none" stroke="url(#markFill)"
+            stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M13.5 13.5 L24 35" fill="none" stroke="url(#markSheen)"
+            stroke-width="1.6" stroke-linecap="round" opacity=".85"/>
+      <circle cx="13.5" cy="13.5" r="2.1" fill="#fff" opacity=".9"/>
+      <circle cx="34.5" cy="13.5" r="1.4" fill="#fff" opacity=".55"/>
+    </symbol>
+  </defs>
+</svg>
+
+<aside class="sidebar" id="sidebar" aria-label="Navigation">
+  <div class="side-top">
+    <a class="brand" href="#" id="brand" aria-label="Vic Studio home">
+      <span class="brand-mark"><svg viewBox="0 0 48 48"><use href="#vicmark"/></svg></span>
+      <span class="brand-text">Vic <em>Studio</em></span>
+    </a>
+    <button class="icon-btn" id="collapseBtn" title="Collapse sidebar  (Ctrl/Cmd + B)" aria-label="Collapse sidebar">
+      <svg viewBox="0 0 24 24" class="chev"><path d="M14 6 8 12l6 6"/></svg>
+    </button>
+  </div>
+
+  <button class="newchat" id="newChatBtn">
+    <svg viewBox="0 0 24 24" class="plus"><path d="M12 5v14M5 12h14"/></svg>
+    <span>New chat</span>
+  </button>
+
+  <nav class="nav">
+    <button class="nav-item is-active" data-view="agent">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><circle cx="12" cy="12" r="8" opacity=".45"/></svg>
+      <span>Agent</span>
+    </button>
+    <button class="nav-item" data-view="models">
+      <svg viewBox="0 0 24 24"><path d="M12 3 21 8v8l-9 5-9-5V8z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>
+      <span>Models</span>
+    </button>
+  </nav>
+
+  <div class="side-section">
+    <div class="side-label">Chats</div>
+    <div class="chat-list" id="chatList"></div>
+  </div>
+
+  <div class="side-foot">
+    <button class="model-chip" id="modelChip" title="Active model">
+      <span class="dot-live"></span>
+      <span class="chip-body">
+        <span class="chip-name" id="chipName">No model</span>
+        <span class="chip-sub" id="chipSub">open Models to load one</span>
+      </span>
+    </button>
+    <div class="engine" id="engineLine"></div>
+  </div>
+</aside>
+
+<main class="main" id="main">
+  <section class="view view-agent is-active" id="view-agent">
+    <div class="agent" id="agent">
+      <div class="hero" id="hero">
+        <button class="orb" id="orb" type="button" aria-label="Vic orb">
+          <span class="orb-ring r1"></span>
+          <span class="orb-ring r2"></span>
+          <span class="orb-ring r3"></span>
+          <span class="orbit"><i></i><i></i><i></i></span>
+          <span class="orbit rev"><i></i><i></i></span>
+          <span class="orb-core"><svg viewBox="0 0 48 48"><use href="#vicmark"/></svg></span>
+          <span class="orb-gloss"></span>
+        </button>
+        <h1 class="hero-title">Where should we start?</h1>
+        <p class="hero-sub">Everything runs on this machine. Nothing leaves it.</p>
+      </div>
+
+      <div class="transcript" id="transcript"></div>
+
+      <form class="composer" id="composer">
+        <textarea id="input" rows="1" placeholder="Ask anything&hellip;" spellcheck="false"></textarea>
+        <div class="composer-bar">
+          <button type="button" class="select" id="modelPicker" title="Active model">
+            <span class="dot-live"></span>
+            <span id="pickerName">no model</span>
+            <svg viewBox="0 0 24 24" class="chev-down"><path d="m8 10 4 4 4-4"/></svg>
+          </button>
+          <div class="grow"></div>
+          <button type="button" class="stop" id="stopBtn" hidden>
+            <span></span>Stop
+          </button>
+          <button type="submit" class="send" id="sendBtn" aria-label="Send">
+            <svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+          </button>
+        </div>
+      </form>
+      <div class="hint" id="hint">Enter to send &middot; Shift+Enter for a new line</div>
+    </div>
+  </section>
+
+  <section class="view view-models" id="view-models">
+    <header class="page-head">
+      <div>
+        <h2>Models</h2>
+        <p>Add a <code>.vic</code> file to run it, or a Hugging Face folder to convert it here.</p>
+      </div>
+      <button class="primary" id="addModelBtn">
+        <svg viewBox="0 0 24 24" class="plus"><path d="M12 5v14M5 12h14"/></svg>
+        Add model
+      </button>
+    </header>
+    <div class="model-grid" id="modelGrid"></div>
+    <div class="empty" id="modelsEmpty" hidden>
+      <div class="empty-mark"><svg viewBox="0 0 48 48"><use href="#vicmark"/></svg></div>
+      <h3>No models yet</h3>
+      <p>Point Vic at a <code>.vic</code> file, or at a folder of <code>.safetensors</code> shards to convert.</p>
+      <button class="ghost" id="addModelBtn2">Add your first model</button>
+    </div>
+  </section>
+</main>
+
+<dialog class="sheet" id="addDialog">
+  <form method="dialog" class="sheet-inner" id="addForm">
+    <h3>Add a model</h3>
+    <p class="sheet-sub">A path on this machine. Either a <code>.vic</code> container or a Hugging Face checkpoint folder.</p>
+    <label class="field">
+      <span>Path</span>
+      <input id="pathInput" name="path" placeholder="models/smollm-135m-q8.vic" spellcheck="false" required>
+    </label>
+    <p class="field-note">Tip: <code id="modelsDirHint">models/</code> is where converted files are written.</p>
+    <p class="sheet-error" id="addError" hidden></p>
+    <div class="sheet-actions">
+      <button type="button" class="ghost" id="addCancel">Cancel</button>
+      <button type="submit" class="primary" id="addConfirm">Add model</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="sheet" id="askDialog">
+  <form method="dialog" class="sheet-inner">
+    <h3 id="askTitle">Are you sure?</h3>
+    <p class="sheet-sub" id="askBody"></p>
+    <div class="sheet-actions">
+      <button type="button" class="ghost" id="askCancel">Cancel</button>
+      <button type="button" class="danger" id="askConfirm">Delete</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toasts" id="toasts"></div>
+
+<script src="/app.js" defer></script>
+</body>
+</html>

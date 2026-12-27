@@ -15,7 +15,8 @@ endif
 
 BUILD ?= build
 LIB_SRC := src/json.cpp src/sha256.cpp src/vic.cpp src/tokenizer.cpp src/model.cpp src/convert.cpp \
-           src/ax/ax.cpp src/ax/kernels.cpp src/ax/ax_gpu.cpp src/ax/ax_npu.cpp
+           src/ax/ax.cpp src/ax/kernels.cpp src/ax/ax_gpu.cpp src/ax/ax_npu.cpp \
+           src/http.cpp src/studio.cpp src/ui_assets.cpp
 LIB_OBJ := $(LIB_SRC:src/%.cpp=$(BUILD)/%.o)
 
 all: $(BUILD)/vic
@@ -42,7 +43,11 @@ $(BUILD)/tests: $(LIB_OBJ) $(BUILD)/tests.o
 test: $(BUILD)/tests
 	./$(BUILD)/tests
 
+# Re-embeds web/* into src/ui_assets.cpp (committed; make test catches staleness).
+assets:
+	python3 tools/embed_assets.py
+
 clean:
 	rm -rf $(BUILD) *.vic
 
-.PHONY: all test clean
+.PHONY: all test clean assets

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,8 @@ struct ConvertOptions {
     std::string name;
     std::string sign_key;
     bool verbose = true;
+    // Called once per tensor as it is quantised; used by the UI's progress bar.
+    std::function<void(std::size_t done, std::size_t total, const std::string& tensor)> on_progress;
 };
 
 struct ConvertStats {
