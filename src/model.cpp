@@ -1,3 +1,4 @@
+#include "ax/ax.hpp"
 #include "model.hpp"
 
 #include <algorithm>
@@ -194,15 +195,7 @@ void LlamaRuntime::ensure_kv_capacity(int needed) {
 }
 
 void LlamaRuntime::rms_norm(const float* x, int n, const float* weight, float* out) const {
-    const int H = cfg_.hidden_size;
-    for (int t = 0; t < n; ++t) {
-        const float* row = x + std::size_t(t) * H;
-        float* dst = out + std::size_t(t) * H;
-        double ss = 0.0;
-        for (int i = 0; i < H; ++i) ss += double(row[i]) * double(row[i]);
-        const float scale = 1.0f / std::sqrt(static_cast<float>(ss / H) + cfg_.rms_eps);
-        for (int i = 0; i < H; ++i) dst[i] = row[i] * scale * weight[i];
-    }
+    ax::kernels().rmsnorm(x, n, cfg_.hidden_size, cfg_.rms_eps, weight, out);
 }
 
 void LlamaRuntime::rope(float* data, int n, int heads, int head_dim, int start_pos) const {

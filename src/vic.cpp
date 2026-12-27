@@ -1,3 +1,4 @@
+#include "ax/ax.hpp"
 #include "vic.hpp"
 
 #include <fcntl.h>
@@ -171,26 +172,13 @@ std::uint16_t float_to_half(float value) {
 // ---------------------------------------------------------------- matmul
 void matmul(const float* w, const float* x, float* y, int out_dim, int in_dim, int tokens, int ldy) {
     if (ldy < 0) ldy = out_dim;
+    const ax::Kernels& k = ax::kernels();
     if (tokens == 1) {
-        VIC_PARALLEL_FOR
-        for (int o = 0; o < out_dim; ++o) {
-            const float* wr = w + static_cast<std::size_t>(o) * in_dim;
-            float acc = 0.0f;
-            for (int k = 0; k < in_dim; ++k) acc += wr[k] * x[k];
-            y[o] = acc;
-        }
+        if (ax::gpu_gemv_f32(w, x, y, out_dim, in_dim)) return;
+        k.gemv_f32(w, x, y, out_dim, in_dim);
         return;
     }
-    VIC_PARALLEL_FOR
-    for (int o = 0; o < out_dim; ++o) {
-        const float* wr = w + static_cast<std::size_t>(o) * in_dim;
-        for (int t = 0; t < tokens; ++t) {
-            const float* xt = x + static_cast<std::size_t>(t) * in_dim;
-            float acc = 0.0f;
-            for (int k = 0; k < in_dim; ++k) acc += wr[k] * xt[k];
-            y[static_cast<std::size_t>(t) * ldy + o] = acc;
-        }
-    }
+    k.gemm_f32(w, x, y, out_dim, in_dim, tokens, ldy);
 }
 
 // ---------------------------------------------------------------- quantise
@@ -278,72 +266,6 @@ EncodedTensor quantize_tensor(const std::string& name, const float* src,
     }
     return out;
 }
-
-namespace {
-
-// Fused dequantise+dot for single-token (decode) matrix-vector products. The
-// weight stays in its 4/8-bit form, so a token reads ~4x fewer bytes than the
-// cached fp32 path and large models do not need hundreds of MiB of cache.
-// Per-group scales let us accumulate integer*float products first and apply the
-// scale once per group; q4 additionally folds the +8 bias into sum(x).
-void gemv_quantized(const TensorEntry& e, const std::uint8_t* payload, const float* x, float* y) {
-    const int out_dim = static_cast<int>(e.rows());
-    const int in_dim = static_cast<int>(e.cols());
-    const int group = e.group;
-    const int groups = in_dim / group;
-    const auto* scales = reinterpret_cast<const std::uint16_t*>(payload + e.data_nbytes());
-
-    std::vector<float> sumx(static_cast<std::size_t>(groups), 0.0f);
-    for (int g = 0; g < groups; ++g) {
-        float s = 0.0f;
-        const float* xb = x + g * group;
-        for (int j = 0; j < group; ++j) s += xb[j];
-        sumx[std::size_t(g)] = s;
-    }
-
-    if (e.dtype == DType::Q4) {
-        const int row_bytes = in_dim / 2;
-        VIC_PARALLEL_FOR
-        for (int o = 0; o < out_dim; ++o) {
-            const std::uint8_t* qrow = payload + std::size_t(o) * row_bytes;
-            const std::uint16_t* srow = scales + std::size_t(o) * groups;
-            float acc = 0.0f;
-            for (int g = 0; g < groups; ++g) {
-                const float s = half_to_float(srow[g]);
-                const std::uint8_t* qb = qrow + g * (group / 2);
-                const float* xb = x + g * group;
-                float sub = 0.0f;
-                for (int j = 0; j < group / 2; ++j) {
-                    const std::uint8_t byte = qb[j];
-                    sub += float(byte & 0x0F) * xb[2 * j];
-                    sub += float(byte >> 4) * xb[2 * j + 1];
-                }
-                acc += s * (sub - 8.0f * sumx[std::size_t(g)]);
-            }
-            y[o] = acc;
-        }
-        return;
-    }
-
-    const int row_bytes = in_dim;
-    VIC_PARALLEL_FOR
-    for (int o = 0; o < out_dim; ++o) {
-        const auto* qrow = reinterpret_cast<const std::int8_t*>(payload) + std::size_t(o) * row_bytes;
-        const std::uint16_t* srow = scales + std::size_t(o) * groups;
-        float acc = 0.0f;
-        for (int g = 0; g < groups; ++g) {
-            const float s = half_to_float(srow[g]);
-            const std::int8_t* qb = qrow + g * group;
-            const float* xb = x + g * group;
-            float sub = 0.0f;
-            for (int j = 0; j < group; ++j) sub += float(qb[j]) * xb[j];
-            acc += s * sub;
-        }
-        y[o] = acc;
-    }
-}
-
-}  // namespace
 
 // ---------------------------------------------------------------- dequantise
 std::vector<float> dequantize_tensor(const TensorEntry& entry, const std::uint8_t* payload) {
@@ -876,10 +798,35 @@ void VicModel::linear(const std::string& name, const float* x, int tokens, float
     const int in_dim = static_cast<int>(entry->cols());
     if (tokens <= 0) return;
 
-    if (tokens == 1 && fused_gemv_ && (entry->dtype == DType::Q4 || entry->dtype == DType::Q8) &&
-        entry->group > 0 && in_dim % entry->group == 0) {
-        gemv_quantized(*entry, payload(*entry), x, y);
-        return;
+    const bool quantized = entry->dtype == DType::Q4 || entry->dtype == DType::Q8;
+    if (fused_gemv_ && quantized && entry->group > 0 && in_dim % entry->group == 0) {
+        const std::uint8_t* q = payload(*entry);
+        const auto* scales = reinterpret_cast<const std::uint16_t*>(q + entry->data_nbytes());
+        const ax::Kernels& k = ax::kernels();
+        const bool int8 = ax::precision() == ax::Precision::Int8 && entry->group == 32;
+        if (tokens == 1) {
+            if (entry->dtype == DType::Q4) {
+                if (ax::gpu_gemv_q4(q, scales, x, y, out_dim, in_dim, entry->group)) return;
+                if (int8 && k.gemv_q4_int8 != nullptr) k.gemv_q4_int8(q, scales, x, y, out_dim, in_dim, entry->group);
+                else if (k.gemv_q4_f32 != nullptr) k.gemv_q4_f32(q, scales, x, y, out_dim, in_dim, entry->group);
+                else ax::scalar_kernels().gemv_q4_f32(q, scales, x, y, out_dim, in_dim, entry->group);
+            } else {
+                if (int8 && k.gemv_q8_int8 != nullptr) k.gemv_q8_int8(reinterpret_cast<const std::int8_t*>(q), scales, x, y, out_dim, in_dim, entry->group);
+                else if (k.gemv_q8_f32 != nullptr) k.gemv_q8_f32(reinterpret_cast<const std::int8_t*>(q), scales, x, y, out_dim, in_dim, entry->group);
+                else ax::scalar_kernels().gemv_q8_f32(reinterpret_cast<const std::int8_t*>(q), scales, x, y, out_dim, in_dim, entry->group);
+            }
+            return;
+        }
+        if (int8) {
+            if (entry->dtype == DType::Q4 && k.gemm_q4_int8 != nullptr) {
+                k.gemm_q4_int8(q, scales, x, y, out_dim, in_dim, tokens, entry->group, out_dim);
+                return;
+            }
+            if (entry->dtype == DType::Q8 && k.gemm_q8_int8 != nullptr) {
+                k.gemm_q8_int8(reinterpret_cast<const std::int8_t*>(q), scales, x, y, out_dim, in_dim, tokens, entry->group, out_dim);
+                return;
+            }
+        }
     }
     if (const std::vector<float>* cached = cache_get(name)) {
         matmul(cached->data(), x, y, out_dim, in_dim, tokens);

@@ -34,6 +34,9 @@ determinism, context overflow.
 | `src/tokenizer.*` | byte tokenizer + GPT-2 byte-level BPE from embedded `tokenizer.json` |
 | `src/model.*` | LLaMA forward: RMSNorm, RoPE, GQA, KV cache, sampling |
 | `src/convert.*` | safetensors reader/parser, HF -> `.vic`, random demo model |
+| `src/ax/ax.*` | Vic-AX scheduler: CPU detection, tier validation, precision, threads, microbench |
+| `src/ax/kernels.cpp` | scalar / AVX2 / AVX-512 / VNNI kernels (GCC target attributes) |
+| `src/ax/ax_gpu.cpp` | OpenCL GPU backend behind `AX_GPU=1`, dlopen + self-test |
 | `src/main.cpp` | `vic` CLI |
 | `docs/FORMAT.md` | frozen v1 byte layout |
 
@@ -57,6 +60,23 @@ determinism, context overflow.
   keep that identity if you touch the kernel.
 * **Weight cache is bounded and evicts**; with a budget smaller than the model it
   will thrash. The default budget is derived from `param_count * 4` (auto mode).
+* **Vic-AX validates before it trusts**: `select_isa`/`init_once` run each tier
+  on synthetic q4/q8/f32/RMSNorm data and compare with the scalar kernel. Never
+  select a tier without validation; a kernel bug must degrade to scalar, not to
+  wrong numbers.
+* **int8 kernels assume `group == 32`** and `in_dim % 32 == 0`. `VicModel::linear`
+  checks this and falls back to the scalar kernel for other group sizes. The
+  512-bit VNNI path also assumes two groups per iteration (the tail uses 256-bit).
+* **Activation scratch is `thread_local`**: quantise on the calling thread, then
+  pass `q/scale/sum` pointers into the OpenMP region. Reading `g_act` inside the
+  loop gives every worker an empty buffer (this was a real crash).
+* **Per-lane bias**: the 512-bit dpbusd result has 8 int32 lanes per 32-value
+  group, so the q4 `-8*sum(qx)` bias and the q8 `-128*sum(qx)` bias are divided
+  across lanes (`s*sum` and `16*s*sum` respectively) before the final reduction.
+* **CLI parsing**: `Args::has()` only sees boolean flags; value options such as
+  `--isa`, `--precision`, `--threads` must be read with `get(...).empty()`.
+* **Default threads = physical cores** (bounded by the cgroup quota), not
+  `nproc`: SMT siblings make these small GEMVs slower. `VIC_AX_THREADS` wins.
 * **Tokenizer scope**: byte-level BPE with `ByteLevel` (optionally after
   `Digits`) pre-tokenisation. Metaspace/SentencePiece pre-tokenisers are not
   implemented; unknown tokenizer models must throw, not guess. Parity was
@@ -66,6 +86,8 @@ determinism, context overflow.
 ## Quality and performance measurement
 
 ```bash
+./build/vic ax --bench
+./build/vic bench /tmp/q8.vic -n 32 --runs 3 --isa vnni --precision int8
 ./build/vic convert .models/smollm -o /tmp/q4.vic --quant q4
 ./build/vic convert .models/smollm -o /tmp/f16.vic --quant f16 --embed-quant f16
 ./build/vic perplex /tmp/q4.vic --file tests/data/sample.txt
@@ -74,12 +96,14 @@ determinism, context overflow.
 ./build/vic logits  /tmp/f16.vic --prompt "The capital of France is" --out /tmp/l.f32
 ```
 
-Reference numbers on a 4 vCPU container: q4 87.3 MiB / q8 137.9 MiB / f16 258.1
-MiB for SmolLM-135M; perplexity 35.69 / 28.96 / 28.99 on `tests/data/sample.txt`;
-decode 21-27 tok/s. f16 logits match `transformers` to 4.7e-5 and f16 greedy chat
-matches the reference string exactly. q4 on a 135M model visibly degrades greedy
-chat; q8 is the CLI default for that reason. Update the README table if these
-change materially.
+Reference numbers on this container (2 physical cores / 4 threads): q4 87.3 MiB
+/ q8 137.9 MiB / f16 258.1 MiB for SmolLM-135M; perplexity 35.69 / 28.96 / 28.99
+with fp32 precision, +0.09 (q8) / +0.16 (q4) with the default int8 W8A8 path.
+Decode is 117-126 tok/s (q4/q8) and prefill 138-214 tok/s after Vic-AX, versus
+21.5 / 35 before. f16 logits match `transformers` to 4.7e-5; fp32 fused logits
+match the dequantised cache path to 7e-6. q4 on a 135M model visibly degrades
+greedy chat; q8 is the CLI default for that reason. Update the README table if
+these change materially.
 
 ## Style
 

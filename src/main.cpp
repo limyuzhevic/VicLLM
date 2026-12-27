@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "ax/ax.hpp"
 #include "convert.hpp"
 #include "json.hpp"
 #include "model.hpp"
@@ -27,7 +28,7 @@ using namespace vic;
 
 const std::set<std::string> kBoolFlags = {"tensors", "json",    "deep",  "chat",     "stats",
                                           "quiet",   "stream",  "sign",  "ids",      "verbose",
-                                          "help",    "no-crc",  "raw",   "no-fused", "require-signed"};
+                                          "help",    "no-crc",  "raw",   "no-fused", "require-signed", "bench"};
 
 struct Args {
     std::vector<std::string> positional;
@@ -90,8 +91,12 @@ void usage() {
         "  compare  A.vic B.vic       Compare logits / greedy output of two models\n"
         "  perplex  FILE --file TEXT  Score text: loss and perplexity\n"
         "  logits   FILE --prompt T   Top-k next-token logits (debug/validation)\n"
+        "  ax                         Show Vic-AX capabilities; --bench for a microbenchmark\n"
         "\n"
         "global options:\n"
+        "  --isa NAME                force kernel tier: scalar|avx2|avx512|vnni|auto\n"
+        "  --precision NAME          int8|fp32|auto (int8 = W8A8 decode)\n"
+        "  --threads N               worker threads (default: all cores)\n"
         "  --key K / --key-env VAR   signing key (default $VIC_SIGNING_KEY)\n"
         "  --require-signed          refuse unsigned .vic files\n"
         "  --no-crc                  skip per-tensor CRC (faster load)\n"
@@ -369,6 +374,25 @@ int cmd_run(const Args& args) {
     return 0;
 }
 
+int cmd_ax(const Args& args) {
+    std::cout << "VIC Acceleration Engine (vic-AX)\n\n" << ax::summary();
+    if (args.has("bench")) {
+        const int out_dim = static_cast<int>(args.get_int("out", 1024));
+        const int in_dim = static_cast<int>(args.get_int("in", 1024));
+        const int reps = static_cast<int>(args.get_int("runs", 20));
+        const auto rows = ax::microbench(out_dim, in_dim, 32, reps);
+        std::cout << "\nmicrobench " << out_dim << "x" << in_dim << " (best of " << reps << "):\n";
+        std::cout << "  " << std::left << std::setw(22) << "kernel" << std::right << std::setw(12) << "GMAC/s"
+                  << std::setw(12) << "max err" << "\n";
+        for (const auto& row : rows) {
+            std::cout << "  " << std::left << std::setw(22) << row.name << std::right << std::setw(12)
+                      << std::fixed << std::setprecision(1) << row.gmacs << std::setw(12) << std::setprecision(6)
+                      << row.max_error << (row.ok ? "" : "  MISMATCH") << "\n";
+        }
+    }
+    return 0;
+}
+
 int cmd_bench(const Args& args) {
     if (args.positional.empty()) throw VicError("bench needs a .vic file");
     auto model = VicModel::open(args.positional[0], open_options(args));
@@ -606,6 +630,17 @@ int main(int argc, char** argv) {
     const std::string command = argv[1];
     try {
         const Args args = parse_args(argc, argv, 2);
+        if (!args.get("isa").empty()) {
+            if (!ax::select_isa_by_name(args.get("isa"))) {
+                throw VicError("unsupported --isa '" + args.get("isa") + "' (try scalar, avx2, avx512, vnni, auto)");
+            }
+        }
+        if (!args.get("precision").empty()) {
+            if (!ax::set_precision_by_name(args.get("precision"))) {
+                throw VicError("unsupported --precision '" + args.get("precision") + "' (try int8, fp32, auto)");
+            }
+        }
+        if (!args.get("threads").empty()) ax::set_threads(static_cast<int>(args.get_int("threads", 0)));
         if (command == "help" || command == "--help" || command == "-h" || args.has("help")) {
             usage();
             return 0;
@@ -615,6 +650,7 @@ int main(int argc, char** argv) {
         if (command == "tokenize") return cmd_tokenize(args);
         if (command == "run") return cmd_run(args);
         if (command == "bench") return cmd_bench(args);
+        if (command == "ax") return cmd_ax(args);
         if (command == "convert") return cmd_convert(args);
         if (command == "demo") return cmd_demo(args);
         if (command == "compare") return cmd_compare(args);

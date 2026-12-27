@@ -12,6 +12,7 @@
 #include "json.hpp"
 #include "model.hpp"
 #include "tokenizer.hpp"
+#include "ax/ax.hpp"
 #include "vic.hpp"
 
 using namespace vic;
@@ -372,8 +373,16 @@ void test_forward_and_sampling() {
         y_ref[o] = static_cast<float>(acc);
     }
     std::vector<float> y_fused(out_dim, 0.0f);
+    ax::set_precision_by_name("fp32");
     model->linear("model.layers.0.self_attn.q_proj.weight", x.data(), 1, y_fused.data());
     for (int o = 0; o < out_dim; ++o) CHECK_NEAR(y_fused[o], y_ref[o], 2e-5);
+
+    // W8A8 decode: int8 activations add quantisation noise, but must stay close.
+    ax::set_precision_by_name("int8");
+    std::vector<float> y_int8(out_dim, 0.0f);
+    model->linear("model.layers.0.self_attn.q_proj.weight", x.data(), 1, y_int8.data());
+    for (int o = 0; o < out_dim; ++o) CHECK_NEAR(y_int8[o], y_ref[o], 5e-3);
+    ax::set_precision_by_name("auto");
 
     // Greedy generation is deterministic, different seeds differ.
     SampleOptions greedy;
@@ -424,6 +433,99 @@ void test_context_limit() {
 
 }  // namespace
 
+void test_vic_ax() {
+    std::cout << "vic-ax kernels\n";
+    CHECK(!ax::cpu().model.empty());
+    CHECK(ax::threads() >= 1);
+    CHECK(!ax::select_isa_by_name("not-an-isa"));
+
+    // Known-good data for every quantised kernel flavour.
+    const int out_dim = 23, in_dim = 96, group = 32, groups = in_dim / group;
+    std::vector<std::uint8_t> q4(static_cast<std::size_t>(out_dim) * in_dim / 2);
+    std::vector<std::uint16_t> q4s(static_cast<std::size_t>(out_dim) * groups);
+    std::vector<std::int8_t> q8(static_cast<std::size_t>(out_dim) * in_dim);
+    std::vector<std::uint16_t> q8s(static_cast<std::size_t>(out_dim) * groups);
+    std::vector<float> w(static_cast<std::size_t>(out_dim) * in_dim);
+    std::uint32_t seed = 12345;
+    auto next = [&]() {
+        seed = seed * 1664525u + 1013904223u;
+        return seed;
+    };
+    for (auto& v : q4) v = static_cast<std::uint8_t>(next() >> 24);
+    for (auto& v : q8) v = static_cast<std::int8_t>(next() >> 24);
+    for (auto& v : q4s) v = float_to_half(0.003f + 0.0001f * float(next() % 97));
+    for (auto& v : q8s) v = float_to_half(0.003f + 0.0001f * float(next() % 97));
+    for (auto& v : w) v = float(static_cast<int>(next() % 2001) - 1000) / 1000.0f;
+    std::vector<float> x(in_dim);
+    for (int i = 0; i < in_dim; ++i) x[i] = std::sin(0.21f * float(i)) + 0.1f;
+
+    std::vector<float> ref(out_dim), got(out_dim);
+
+    // f32 GEMV.
+    ax::scalar_kernels().gemv_f32(w.data(), x.data(), ref.data(), out_dim, in_dim);
+    for (const ax::Kernels* k : ax::all_kernels()) {
+        if (k->isa != ax::Isa::Scalar && !ax::select_isa(k->isa)) continue;
+        k->gemv_f32(w.data(), x.data(), got.data(), out_dim, in_dim);
+        for (int o = 0; o < out_dim; ++o) CHECK_NEAR(got[o], ref[o], 1e-4);
+    }
+
+    // q4/q8 fp32 and int8 GEMV against the scalar reference of the same flavour.
+    for (const ax::Kernels* k : ax::all_kernels()) {
+        if (k->isa != ax::Isa::Scalar && !ax::select_isa(k->isa)) continue;
+        ax::scalar_kernels().gemv_q4_f32(q4.data(), q4s.data(), x.data(), ref.data(), out_dim, in_dim, group);
+        k->gemv_q4_f32(q4.data(), q4s.data(), x.data(), got.data(), out_dim, in_dim, group);
+        for (int o = 0; o < out_dim; ++o) CHECK_NEAR(got[o], ref[o], 1e-4);
+        ax::scalar_kernels().gemv_q8_f32(q8.data(), q8s.data(), x.data(), ref.data(), out_dim, in_dim, group);
+        k->gemv_q8_f32(q8.data(), q8s.data(), x.data(), got.data(), out_dim, in_dim, group);
+        for (int o = 0; o < out_dim; ++o) CHECK_NEAR(got[o], ref[o], 1e-4);
+        if (k->gemv_q4_int8 != nullptr) {
+            ax::scalar_kernels().gemv_q4_int8(q4.data(), q4s.data(), x.data(), ref.data(), out_dim, in_dim, group);
+            k->gemv_q4_int8(q4.data(), q4s.data(), x.data(), got.data(), out_dim, in_dim, group);
+            for (int o = 0; o < out_dim; ++o) CHECK_NEAR(got[o], ref[o], 1e-3);
+        }
+        if (k->gemv_q8_int8 != nullptr) {
+            ax::scalar_kernels().gemv_q8_int8(q8.data(), q8s.data(), x.data(), ref.data(), out_dim, in_dim, group);
+            k->gemv_q8_int8(q8.data(), q8s.data(), x.data(), got.data(), out_dim, in_dim, group);
+            for (int o = 0; o < out_dim; ++o) CHECK_NEAR(got[o], ref[o], 1e-3);
+        }
+    }
+
+    // Batched int8 GEMM must agree with the single-token int8 kernel.
+    {
+        const ax::Kernels& k = ax::kernels();
+        if (k.gemm_q4_int8 != nullptr) {
+            const int tokens = 3;
+            std::vector<float> xb(static_cast<std::size_t>(tokens) * in_dim);
+            for (int t = 0; t < tokens; ++t) {
+                for (int i = 0; i < in_dim; ++i) xb[std::size_t(t) * in_dim + i] = x[i] + 0.05f * float(t);
+            }
+            std::vector<float> yb(static_cast<std::size_t>(tokens) * out_dim), y1(out_dim);
+            k.gemm_q4_int8(q4.data(), q4s.data(), xb.data(), yb.data(), out_dim, in_dim, tokens, group, out_dim);
+            for (int t = 0; t < tokens; ++t) {
+                k.gemv_q4_int8(q4.data(), q4s.data(), xb.data() + std::size_t(t) * in_dim, y1.data(), out_dim,
+                               in_dim, group);
+                for (int o = 0; o < out_dim; ++o) CHECK_NEAR(yb[std::size_t(t) * out_dim + o], y1[o], 1e-5);
+            }
+        }
+    }
+
+    // RMSNorm across every tier.
+    {
+        std::vector<float> weight(in_dim, 1.0f), out_ref(in_dim), out_got(in_dim);
+        for (int i = 0; i < in_dim; ++i) weight[i] = 1.0f + 0.01f * float(i % 5);
+        ax::scalar_kernels().rmsnorm(x.data(), 1, in_dim, 1e-5f, weight.data(), out_ref.data());
+        for (const ax::Kernels* k : ax::all_kernels()) {
+            if (k->isa != ax::Isa::Scalar && !ax::select_isa(k->isa)) continue;
+            k->rmsnorm(x.data(), 1, in_dim, 1e-5f, weight.data(), out_got.data());
+            for (int i = 0; i < in_dim; ++i) CHECK_NEAR(out_got[i], out_ref[i], 1e-5);
+        }
+    }
+
+    // Restore the fastest validated tier for the rest of the suite.
+    CHECK(ax::select_isa_by_name("auto"));
+    CHECK(ax::selected_isa() != ax::Isa::Scalar || !ax::cpu().avx2);
+}
+
 int main() {
     try {
         test_fp16_roundtrip();
@@ -435,6 +537,7 @@ int main() {
         test_tokenizers();
         test_forward_and_sampling();
         test_context_limit();
+        test_vic_ax();
     } catch (const std::exception& e) {
         std::cerr << "unexpected exception: " << e.what() << "\n";
         return 1;

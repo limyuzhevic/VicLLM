@@ -85,37 +85,93 @@ the f16 runtime reproduces the reference last-token logits to `4.7e-5`
 (cosine `1.000000`), and the C++ tokenizer reproduces `tokenizers` ids exactly on
 150 randomised strings (Unicode, double spaces, contractions, special tokens).
 
-## Speed, honestly
+## vic-AX: the acceleration engine
 
-Decode throughput, 4 vCPU container, `-O3 -march=native -fopenmp`, greedy, 32
-generated tokens after an 11-token prompt:
+The runtime does not pick a single code path at build time. Every kernel is
+compiled several times and **Vic-AX**, the VIC Acceleration Engine, chooses the
+fastest implementation this machine can actually run:
 
-| model | decode |
-|-------|--------|
-| q4, weight cache (default) | 22.1 tok/s |
-| q4, `--cache-mb 64` (87 MiB resident) | 21.4 tok/s |
-| q8 | 21.5 tok/s |
-| f16 | 27.4 tok/s |
+```
+                       +---------------------------+
+   .vic  ->  runtime   |      VIC Acceleration     |
+                       |          Engine           |
+                       +------------+--------------+
+                                    |
+             +----------------------+----------------------+
+             |                      |                      |
+      C++ kernels            assembly kernels        GPU backend
+    portable fallback       CPU-specific paths     parallel compute
+             |                      |                      |
+             |              AVX2 / AVX-512 / VNNI          |
+             |              vector operations              |
+             +----------------------+----------------------+
+                                    |
+                        validate against scalar,
+                        pick the fastest tier that
+                        reproduces it exactly
+```
 
-Prefill runs at 15-35 tok/s depending on scheme. Conversion of the 269 MB
-safetensors checkpoint takes about 1.1 s.
+Tiers, from slowest to fastest:
 
-This is a reference implementation, not a tuned inference engine: llama.cpp with
-hand-written AVX-512 kernels is still faster on the same CPU. What VicLLM v1
-delivers is the container and a runtime that is correct, dependency-free,
-memory-mapped, quantised, self-contained and tamper-evident. The decode path is
-already structured for speed: fused dequantise+dot kernels that never materialise
-fp32 weights, a bounded weight cache with eviction, and OpenMP-parallel matvecs.
-The next big win is INT8 tensor-core style dot products (AVX-512 VNNI,
-`vpdpbusd`) with per-group activation scaling, followed by KV-cache quantisation
-and a blocked GEMM for prefill - see the roadmap.
+| tier | what it does |
+|------|--------------|
+| `scalar` | portable C++ reference; also the correctness oracle |
+| `avx2` | 8-wide FMA f32 GEMV/GEMM, `vpmaddubsw` q4 int8 dot, vectorised RMSNorm |
+| `avx512` | 16-wide FMA f32 GEMV/GEMM, vectorised RMSNorm |
+| `avx512-vnni` | 512-bit `vpdpbusd` int8 dot products, two quantisation groups per instruction |
 
-Memory behaviour:
+The engine detects CPU features with `__builtin_cpu_supports`, then **runs each
+candidate tier on synthetic data and compares it with the scalar reference
+before trusting it**. A mis-detected CPU, a broken kernel or a bad driver makes
+the engine fall back instead of returning wrong numbers. The GPU backend goes
+through the same gate.
 
-* `q4` file with `--cache-mb 64`: ~90 MiB of weights touched per token, no large
-  allocation.
-* Default cache budget is chosen from the model size (up to 8 GiB); when the
-  dequantised model fits it is cached as fp32, which is the fastest mode.
+Decode uses W8A8: activations are quantised to int8 per 32-value group at run
+time, weights stay 4/8-bit in the file, and the integer dot products accumulate
+in int32 with one fp32 scale per group. Prefill uses the batched form of the
+same kernel, so prompts no longer dequantise whole matrices.
+
+```bash
+./build/vic ax                 # detected features, selected tier, GPU status
+./build/vic ax --bench         # per-tier GMAC/s and error vs scalar
+./build/vic run model.vic --isa vnni --precision int8 --threads 2 --prompt ...
+```
+
+`VIC_AX`, `VIC_AX_PRECISION` and `VIC_AX_THREADS` do the same through the
+environment. The default worker count is the number of physical cores (SMT
+siblings make these small GEMVs slower), bounded by any cgroup CPU quota.
+
+The GPU backend is an OpenCL implementation loaded through `dlopen`, so the
+default build has no dependency on it. Build with `make AX_GPU=1` on a machine
+with a driver; it self-tests against the CPU before running any model. It is
+functional but new, and the kernels are a straightforward baseline rather than a
+tuned GPU implementation.
+
+## Speed
+
+Decode throughput, 4 vCPU container (2 physical cores), `-O3 -march=native
+-fopenmp`, greedy, 64 generated tokens after an 11-token prompt:
+
+| model | decode before vic-AX | decode now | prefill now |
+|-------|---------------------:|-----------:|------------:|
+| q8 (default) | 21.5 tok/s | **117 tok/s** | 214 tok/s |
+| q4 | 22.1 tok/s | **117 tok/s** | 138 tok/s |
+| f16 | 27.4 tok/s | **57 tok/s** | 24 tok/s |
+
+Per-tier decode on the q8 model: `scalar` 44, `avx2` 101, `avx512-vnni` 120
+tok/s. That is roughly **5.5x decode and 6x prefill** over the first version of
+the runtime, from dispatch + W8A8 + batched prefill + thread sizing, without
+changing the file format.
+
+Quality cost of W8A8 is small and measured: on the 598-token passage, q8 goes
+from 28.96 to 29.05 perplexity and q4 from 35.69 to 35.85 when int8 activations
+are enabled. `--precision fp32` reproduces the dequantised reference logits to
+`7e-6`; int8 is the default because it is faster and the loss is below the
+quantisation noise of the weights themselves.
+
+Memory behaviour is unchanged: decode still touches only the quantised weights
+(~138 MiB/token for q8, ~87 MiB for q4), and the optional fp32 weight cache is
+now only used for `f16` models or explicit `--no-fused` runs.
 
 ## Commands
 
@@ -130,7 +186,11 @@ vic tokenize FILE --text T                 token ids and round-trip text
 vic logits   FILE --prompt T [--out F]     top-k logits, optional raw fp32 dump
 vic convert  DIR -o OUT.vic                Hugging Face safetensors -> .vic
 vic demo     -o OUT.vic                    tiny random model for smoke tests
+vic ax [--bench]                           Vic-AX features, tiers, microbenchmark
 ```
+
+Global options: `--isa scalar|avx2|avx512|vnni|auto`, `--precision int8|fp32|auto`,
+`--threads N`, `--cache-mb N`, `--key`, `--require-signed`, `--no-crc`.
 
 `run` options: `-n`, `--temp` (0 = greedy), `--top-k`, `--top-p`, `--rep`,
 `--seed`, `--ctx`, `--cache-mb`, `--chat`, `--stream`, `--stats`.
@@ -178,14 +238,16 @@ docs/FORMAT.md     byte-level specification
 
 ## Roadmap
 
-1. **INT8 kernels**: AVX-512 VNNI dot products with per-group activation
-   quantisation (W8A8), 2-4x decode throughput on the same hardware.
-2. **KV-cache quantisation** (q8) and paged cache: longer context, less RAM.
-3. **Blocked GEMM + batched prefill** so prompts process at near peak FLOPs.
-4. **Sharded `.vic`** and streaming conversion for 7B+ checkpoints.
-5. **More architectures**: Qwen2 biases, MoE, sliding-window attention.
-6. **Public-key signatures and optional encryption** for distribution.
-7. **Backends**: Metal/CUDA/Vulkan kernels behind the same runtime API.
+1. ~~**INT8 kernels**: AVX-512 VNNI dot products with per-group activation
+   quantisation (W8A8)~~ - done, see `vic ax`.
+2. **GPU validation and tuning**: the OpenCL backend exists and self-tests, but
+   its kernels are a baseline; local-memory reduction and tiled GEMM are next.
+3. **KV-cache quantisation** (q8) and paged cache: longer context, less RAM.
+4. **Blocked GEMM for prefill** at larger batch sizes, so prompts reach peak FLOPs.
+5. **Sharded `.vic`** and streaming conversion for 7B+ checkpoints.
+6. **More architectures**: Qwen2 biases, MoE, sliding-window attention.
+7. **Public-key signatures and optional encryption** for distribution.
+8. **Backends**: Metal/CUDA/Vulkan kernels behind the same Vic-AX interface.
 
 ## License
 
