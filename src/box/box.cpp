@@ -205,7 +205,7 @@ bool Store::save(const ImageInfo& info, const std::string& rootfs_from, std::str
     const std::string target = image_dir(stored.name);
     fs::remove_all(target, ec);
     fs::create_directories(home_ + "/images", ec);
-    fs::rename(staging, target, ec);
+    if (!plat::replace_file(staging, target)) ec = std::make_error_code(std::errc::io_error);
     if (ec) {
         if (error != nullptr) *error = "cannot install image " + stored.name + ": " + ec.message();
         fs::remove_all(staging, ec);

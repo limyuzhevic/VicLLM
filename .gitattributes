@@ -1,0 +1,6 @@
+# The UI sources are embedded byte-for-byte by tools/embed_assets.py, and a
+# test compares the embedded copy with the files on disk: a CRLF checkout would
+# break both. Keep text files LF on every platform.
+* text=auto eol=lf
+*.png binary
+*.vic binary

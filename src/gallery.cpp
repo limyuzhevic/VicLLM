@@ -69,7 +69,7 @@ CurlResult run_curl(const std::string& url, const std::string& dest, long long m
         return result;
     }
     std::error_code ec;
-    fs::rename(tmp, dest, ec);
+    if (!plat::replace_file(tmp, dest)) ec = std::make_error_code(std::errc::io_error);
     if (ec) {
         fs::remove(tmp, ec);
         result.error = "cannot write " + dest;

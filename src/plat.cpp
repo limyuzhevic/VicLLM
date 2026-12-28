@@ -71,6 +71,10 @@ bool truncate_stream(std::FILE* file, std::uint64_t size) {
 
 bool utc_time(std::time_t t, std::tm* out) { return out != nullptr && gmtime_s(out, &t) == 0; }
 
+bool replace_file(const std::string& from, const std::string& to) {
+    return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+}
+
 void* open_library(const char* name) {
     if (name == nullptr) return nullptr;
     HMODULE lib = LoadLibraryA(name);
@@ -186,6 +190,8 @@ bool truncate_stream(std::FILE* file, std::uint64_t size) {
 }
 
 bool utc_time(std::time_t t, std::tm* out) { return out != nullptr && gmtime_r(&t, out) != nullptr; }
+
+bool replace_file(const std::string& from, const std::string& to) { return std::rename(from.c_str(), to.c_str()) == 0; }
 
 void* open_library(const char* name) {
     if (name == nullptr) return nullptr;

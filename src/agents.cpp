@@ -1,5 +1,7 @@
 #include "agents.hpp"
 
+#include "plat.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -32,7 +34,7 @@ void write_text_atomic(const std::string& path, const std::string& data) {
         if (!out) return;
         out.write(data.data(), static_cast<std::streamsize>(data.size()));
     }
-    std::rename(tmp.c_str(), path.c_str());
+    plat::replace_file(tmp, path);
 }
 
 std::string hex_id(const char* prefix, std::size_t digits) {
@@ -531,10 +533,12 @@ std::string confine_path(const std::string& root, const std::string& path) {
     std::filesystem::path resolved = std::filesystem::weakly_canonical(probe, ec);
     if (ec) return std::string();
     for (auto it = missing.rbegin(); it != missing.rend(); ++it) resolved /= *it;
-    const std::string base_text = base.string();
-    const std::string text = resolved.string();
-    if (text != base_text && text.rfind(base_text + "/", 0) != 0) return std::string();
-    return text;
+    // Compare components, not strings: "/" is not the separator everywhere.
+    auto part = resolved.begin();
+    for (auto expect = base.begin(); expect != base.end(); ++expect, ++part) {
+        if (part == resolved.end() || *part != *expect) return std::string();
+    }
+    return resolved.string();
 }
 
 }  // namespace vic

@@ -1,5 +1,7 @@
 #include "apikeys.hpp"
 
+#include "plat.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
@@ -25,7 +27,7 @@ void write_text_atomic(const std::string& path, const std::string& data) {
         if (!out) return;
         out.write(data.data(), static_cast<std::streamsize>(data.size()));
     }
-    std::rename(tmp.c_str(), path.c_str());
+    plat::replace_file(tmp, path);
 }
 
 std::string short_id() {

@@ -32,6 +32,10 @@ bool fd_size(int fd, std::uint64_t* size);
 bool truncate_stream(std::FILE* file, std::uint64_t size);  // ftruncate / _chsize_s
 bool utc_time(std::time_t t, std::tm* out);                  // gmtime_r / gmtime_s
 
+// rename(2), but it also replaces an existing destination (POSIX rename does,
+// Win32 MoveFile does not).
+bool replace_file(const std::string& from, const std::string& to);
+
 // ---------------------------------------------------------------- libraries
 
 // dlopen / LoadLibrary. `name` is tried as given, then with the platform's

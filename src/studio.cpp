@@ -93,13 +93,7 @@ void write_json_file(const std::string& path, const json::Value& value) {
         if (!out) throw VicError("cannot write '" + path + "'");
         out << json::dump(value, 2) << "\n";
     }
-    std::error_code ec;
-    fs::rename(tmp, path, ec);
-    if (ec) {
-        fs::remove(path, ec);
-        fs::rename(tmp, path, ec);
-        if (ec) throw VicError("cannot replace '" + path + "'");
-    }
+    if (!plat::replace_file(tmp, path)) throw VicError("cannot replace '" + path + "'");
 }
 
 void send_json(http::Response& res, int status, const json::Value& body) {
