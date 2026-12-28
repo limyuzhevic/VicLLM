@@ -9,6 +9,11 @@ executable artifact: weights, config, tokenizer and execution policy in one
 memory-mappable file that only a VicLLM runtime will execute. Quantisation keeps
 the file small without needing the original checkpoint at run time.
 
+![Vic Studio](docs/ui/crew.png)
+
+*Vic Studio: a crew of agents with their own workspace and container, a command
+waiting for your approval, and the loaded model in the corner.*
+
 ```
 $ ./build/vic convert ~/models/SmolLM-135M-Instruct -o smollm.vic          # q8 by default
 $ ./build/vic run smollm.vic --chat --prompt "Explain KV caching in one paragraph" -n 80
@@ -21,7 +26,7 @@ make                 # builds ./build/vic  (needs g++ with OpenMP)
 ./build/vic demo -o demo.vic
 ./build/vic info demo.vic
 ./build/vic run demo.vic --prompt "hello" -n 16 --stream
-make test            # 8500+ checks: format, integrity, quantiser, causality, sampling, studio
+make test            # 9200+ checks: format, integrity, quantiser, causality, sampling, studio, agents
 ```
 
 Convert a real Hugging Face model (any LLaMA-family folder with
@@ -256,8 +261,6 @@ The **Crew** tab is the other half of the studio: agents with a persona, a
 private workspace and — once you allow it — their own `vic box` container. A
 command they ask for shows up as a card with **Allow** / **Deny**; nothing runs
 without your click, and every decision lands in an audit log.
-
-![Crew](docs/ui/crew.png)
 
 The **Models** tab lists a gallery of real Hub checkpoints this build can run:
 press `Import` on SmolLM2, Qwen2.5 or TinyLlama and the studio downloads it from
