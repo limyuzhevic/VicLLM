@@ -343,6 +343,39 @@ bool cpu_supports(Isa isa) {
     return false;
 }
 
+// The two functions below do the work of select_isa()/select_isa_by_name()
+// without ensure_init(), so init_once() can honour VIC_AX: calling the public
+// names from inside the std::call_once initialiser re-enters the same once_flag
+// and deadlocks.
+bool select_isa_impl(Isa isa) {
+    if (!cpu_supports(isa)) return false;
+    const Kernels* k = tier(isa);
+    std::string reason;
+    if (!validate(*k, &reason)) {
+        g_validation_reason[static_cast<int>(isa)] = reason;
+        return false;
+    }
+    g_selected = k;
+    g_isa = isa;
+    g_validated[static_cast<int>(isa)] = true;
+    return true;
+}
+
+bool select_isa_by_name_impl(const std::string& name) {
+    if (name == "auto") {
+        for (Isa isa : {Isa::Avx512Vnni, Isa::Avx512, Isa::Avx2, Isa::Neon}) {
+            if (cpu_supports(isa) && select_isa_impl(isa)) return true;
+        }
+        return select_isa_impl(Isa::Scalar);
+    }
+    if (name == "scalar") return select_isa_impl(Isa::Scalar);
+    if (name == "avx2") return select_isa_impl(Isa::Avx2);
+    if (name == "avx512") return select_isa_impl(Isa::Avx512);
+    if (name == "vnni" || name == "avx512-vnni" || name == "int8") return select_isa_impl(Isa::Avx512Vnni);
+    if (name == "neon" || name == "asimd") return select_isa_impl(Isa::Neon);
+    return false;
+}
+
 void init_once() {
     g_cpu = detect_cpu();
     g_cpu.physical_cores = std::max(1, std::min(physical_cores(), g_cpu.logical_cores));
@@ -363,7 +396,7 @@ void init_once() {
         else g_precision = Precision::Auto;
     }
     if (const char* s = std::getenv("VIC_AX"); s != nullptr && *s != '\0') {
-        select_isa_by_name(s);
+        select_isa_by_name_impl(s);
         return;
     }
     for (Isa isa : {Isa::Avx512Vnni, Isa::Avx512, Isa::Avx2, Isa::Neon, Isa::Scalar}) {
@@ -429,33 +462,12 @@ Isa selected_isa() {
 
 bool select_isa(Isa isa) {
     ensure_init();
-    if (!cpu_supports(isa)) return false;
-    const Kernels* k = tier(isa);
-    std::string reason;
-    if (!validate(*k, &reason)) {
-        g_validation_reason[static_cast<int>(isa)] = reason;
-        return false;
-    }
-    g_selected = k;
-    g_isa = isa;
-    g_validated[static_cast<int>(isa)] = true;
-    return true;
+    return select_isa_impl(isa);
 }
 
 bool select_isa_by_name(const std::string& name) {
     ensure_init();
-    if (name == "auto") {
-        for (Isa isa : {Isa::Avx512Vnni, Isa::Avx512, Isa::Avx2, Isa::Neon}) {
-            if (cpu_supports(isa) && select_isa(isa)) return true;
-        }
-        return select_isa(Isa::Scalar);
-    }
-    if (name == "scalar") return select_isa(Isa::Scalar);
-    if (name == "avx2") return select_isa(Isa::Avx2);
-    if (name == "avx512") return select_isa(Isa::Avx512);
-    if (name == "vnni" || name == "avx512-vnni" || name == "int8") return select_isa(Isa::Avx512Vnni);
-    if (name == "neon" || name == "asimd") return select_isa(Isa::Neon);
-    return false;
+    return select_isa_by_name_impl(name);
 }
 
 Precision precision() {

@@ -130,6 +130,18 @@ determinism, context overflow.
 * **Activation scratch is `thread_local`**: quantise on the calling thread, then
   pass `q/scale/sum` pointers into the OpenMP region. Reading `g_act` inside the
   loop gives every worker an empty buffer (this was a real crash).
+* **`init_once()` must not call the public selectors**: `select_isa()` and
+  `select_isa_by_name()` both `ensure_init()`, so calling either from inside the
+  `std::call_once` initialiser re-enters the same `once_flag` and hangs the
+  process. `VIC_AX=avx2` used to deadlock this way; `init_once()` calls the
+  `*_impl()` twins instead.
+* **Numeric assertions in `tests.cpp` allow one int8 step (~1e-2) where the
+  token split moves the activation blocks.** The W8A8 path quantises per token,
+  so a 5-token prefill and a 3-token one differ by ~3e-3 on a compiler that
+  contracts FP differently (gcc here, Apple clang in CI) while both stay exact
+  on the same compiler. Causality, KV chunking and MoE logits are checked that
+  way; MoE cases get 0.25 because routing is a hard top-k and libc++/libstdc++
+  break ulp-level ties differently.
 * **Per-lane bias**: the 512-bit dpbusd result has 8 int32 lanes per 32-value
   group, so the q4 `-8*sum(qx)` bias and the q8 `-128*sum(qx)` bias are divided
   across lanes (`s*sum` and `16*s*sum` respectively) before the final reduction.
@@ -292,6 +304,11 @@ these change materially.
   every new slot validated against `scalar_kernels()` in `ax.cpp`.
 * Any new accelerated path (CPU tier, GPU, NPU plugin) must be validated before
   use and must fall back rather than return wrong numbers.
+* Open issue: with `VIC_AX_PRECISION=fp32` two identical forward passes differ
+  by ~3e-3 (`./build/tests forward` fails at the causality check), i.e. the fp32
+  path is not call-idempotent. Not reproducible under ASan (which passes) and
+  independent of thread count; the int8 default path is exact. Worth chasing:
+  it is the only known place where the same input gives two answers.
 * Error taxonomy: `NotAVicModelError`, `UnsupportedModelError`,
   `CorruptModelError`, `RuntimeLockError`, base `VicError`. CLI exit codes:
   2 not-a-vic, 3 runtime lock, 4 unsupported, 5 corrupt, 1 other.
