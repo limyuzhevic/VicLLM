@@ -380,6 +380,115 @@ void test_tokenizers() {
     CHECK(bpe.decode(special) == "ab<eos>ab");
     CHECK(bpe.is_special(7));
     CHECK(!bpe.is_special(2));
+
+    // A tokenizer component the runtime cannot reproduce is refused by name:
+    // guessing would produce plausible-looking but wrong tokens.
+    const auto refuses = [](const char* tokenizer_json, const char* needle) {
+        ++g_checks;
+        try {
+            Tokenizer::from_json(json::parse(tokenizer_json));
+            ++g_failures;
+            std::cerr << "  FAIL: accepted a tokenizer it cannot reproduce\n";
+        } catch (const UnsupportedModelError& e) {
+            if (std::string(e.what()).find(needle) == std::string::npos) {
+                ++g_failures;
+                std::cerr << "  FAIL: error does not name '" << needle << "': " << e.what() << "\n";
+            }
+        } catch (const std::exception& e) {
+            ++g_failures;
+            std::cerr << "  FAIL: wrong error type: " << e.what() << "\n";
+        }
+    };
+    refuses(R"({"model": {"type": "BPE", "vocab": {"a": 0}, "merges": []},
+                "pre_tokenizer": {"type": "Metaspace", "replacement": "\u2581"}})",
+            "Metaspace");
+    refuses(R"({"model": {"type": "BPE", "vocab": {"a": 0}, "merges": []},
+                "normalizer": {"type": "NFKC"}})",
+            "NFKC");
+    refuses(R"({"model": {"type": "BPE", "vocab": {"a": 0}, "merges": []},
+                "decoder": {"type": "Metaspace", "replacement": "\u2581"}})",
+            "Metaspace");
+    refuses(R"({"model": {"type": "Unigram", "vocab": []}})", "Unigram");
+    refuses(R"({"model": {"type": "BPE", "vocab": {"a": 0}, "merges": [], "byte_fallback": true}})",
+            "byte_fallback");
+    // The no-op forms Hugging Face writes must still load.
+    CHECK(Tokenizer::from_json(json::parse(R"({
+        "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []},
+        "normalizer": {"type": "Sequence", "normalizers": []},
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [{"type": "ByteLevel"}]},
+        "decoder": {"type": "ByteLevel"}})"))
+              .vocab_size() == 1);
+}
+
+
+void test_rope_scaling() {
+    std::cout << "rope scaling (linear, llama3, yarn, dynamic NTK)\n";
+    ModelConfig cfg;
+    cfg.hidden_size = 16 * 4;
+    cfg.num_heads = 4;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 16;
+    cfg.max_ctx = 4096;
+    cfg.rope_theta = 10000.0f;
+
+    // Plain RoPE: 1/theta^(2i/d), cos(0) = 1.
+    const RopeTable plain = build_rope_table(cfg, 8);
+    CHECK(plain.freq.size() == 8);
+    CHECK_NEAR(plain.freq[0], 1.0, 1e-12);
+    CHECK_NEAR(plain.freq[7], std::pow(10000.0, -14.0 / 16.0), 1e-9);
+    CHECK_NEAR(plain.cos[0], 1.0, 1e-7);
+    CHECK(plain.description.empty());
+
+    // Linear divides every frequency by the factor.
+    cfg.features.rope_type = "linear";
+    cfg.features.rope_factor = 4.0f;
+    const RopeTable linear = build_rope_table(cfg, 8);
+    CHECK_NEAR(linear.freq[3], std::pow(10000.0, -6.0 / 16.0) / 4.0, 1e-12);
+
+    // YaRN, against the reference numbers from Hugging Face's
+    // _compute_yarn_parameters (dim 16, theta 1e4, factor 4, original 4096):
+    // rotations faster than beta_fast keep their frequency, slower than
+    // beta_slow are divided by the factor, and cos/sin carry the mscale.
+    cfg.features.rope_type = "yarn";
+    cfg.features.rope_orig_ctx = 4096;
+    cfg.features.rope_beta_fast = 32.0f;
+    cfg.features.rope_beta_slow = 1.0f;
+    cfg.features.rope_mscale = 0.0f;
+    const RopeTable yarn = build_rope_table(cfg, 8);
+    const double want[8] = {1.0,
+                            0.31622776601683794,
+                            0.1,
+                            0.02569350598886808,
+                            0.00625,
+                            0.0013834964763236657,
+                            0.00025,
+                            7.905694150420948e-05};
+    for (int i = 0; i < 8; ++i) CHECK_NEAR(yarn.freq[std::size_t(i)], want[i], 1e-9 * std::max(1.0, want[i]));
+    CHECK_NEAR(yarn.cos[0], 0.1 * std::log(4.0) + 1.0, 1e-6);  // mscale at position 0
+    CHECK(yarn.description.find("yarn") == 0);
+
+    // Dynamic NTK only widens the base past the original window.
+    cfg.features.rope_type = "dynamic";
+    cfg.features.rope_orig_ctx = 2048;
+    const RopeTable inside = build_rope_table(cfg, 2048);
+    CHECK_NEAR(inside.freq[3], std::pow(10000.0, -6.0 / 16.0), 1e-12);
+    const RopeTable beyond = build_rope_table(cfg, 4096);
+    CHECK(beyond.freq[3] < std::pow(10000.0, -6.0 / 16.0));
+    CHECK(beyond.description.find("dynamic NTK") == 0);
+
+    // A scaling type we do not reproduce is refused, not approximated.
+    std::string error;
+    ArchFeatures features;
+    const json::Value config = json::parse(R"({"model_type": "llama",
+        "rope_scaling": {"type": "longrope", "factor": 4.0}})");
+    CHECK(!arch_from_config(config, &features, &error));
+    CHECK(error.find("longrope") != std::string::npos);
+    const json::Value yarn_config = json::parse(R"({"model_type": "llama",
+        "rope_scaling": {"type": "yarn", "factor": 4.0, "beta_fast": 32, "beta_slow": 1,
+                         "original_max_position_embeddings": 4096}})");
+    CHECK(arch_from_config(yarn_config, &features, &error));
+    CHECK(features.rope_type == "yarn");
+    CHECK_NEAR(features.rope_factor, 4.0, 1e-9);
 }
 
 void test_forward_and_sampling() {
@@ -483,6 +592,10 @@ void test_vic_ax() {
     CHECK(!ax::cpu().model.empty());
     CHECK(ax::threads() >= 1);
     CHECK(!ax::select_isa_by_name("not-an-isa"));
+#if defined(__aarch64__)
+    // ASIMD is part of the AArch64 baseline, so the NEON tier must always work.
+    CHECK(ax::select_isa(ax::Isa::Neon));
+#endif
 
     // Known-good data for every quantised kernel flavour.
     const int out_dim = 23, in_dim = 96, group = 32, groups = in_dim / group;
@@ -2898,6 +3011,7 @@ int main(int argc, char** argv) {
         {"integrity", test_integrity},
         {"signature", test_signature},
         {"tokenizer", test_tokenizers},
+        {"rope", test_rope_scaling},
         {"forward", test_forward_and_sampling},
         {"context", test_context_limit},
         {"vic-ax", test_vic_ax},

@@ -283,6 +283,92 @@ std::uint64_t KvStore::bytes() const {
     return n;
 }
 
+
+namespace {
+constexpr double kPi = 3.14159265358979323846;
+
+// YaRN (Peng et al. 2023) as Hugging Face implements it: rotations slower than
+// beta_slow rotations per wavelength are divided by the factor, rotations faster
+// than beta_fast keep their frequency, and a linear ramp blends the two. The
+// attention factor (mscale) rescales cos/sin to keep the logits in range.
+double yarn_correction_dim(double rotations, int dim, double base, double orig_ctx) {
+    if (rotations <= 0.0 || base <= 1.0) return 0.0;
+    return (double(dim) * std::log(orig_ctx / (rotations * 2.0 * kPi))) / (2.0 * std::log(base));
+}
+}  // namespace
+
+RopeTable build_rope_table(const ModelConfig& cfg, int ctx) {
+    const ArchFeatures& features = cfg.features;
+    const int hd = cfg.head_dim > 0 ? cfg.head_dim : (cfg.num_heads > 0 ? cfg.hidden_size / cfg.num_heads : 0);
+    const int half = hd / 2;
+    RopeTable table;
+    if (ctx <= 0 || half <= 0) return table;
+
+    double base = double(cfg.rope_theta);
+    const double factor = features.rope_factor > 1.0f ? double(features.rope_factor) : 1.0;
+    const double orig_ctx = double(features.rope_orig_ctx > 0 ? features.rope_orig_ctx : cfg.max_ctx);
+    const std::string& type = features.rope_type;
+
+    double mscale = 1.0;
+    double yarn_low = 0.0;
+    double yarn_high = -1.0;
+    if (type == "yarn" && factor > 1.0) {
+        const double beta_fast = features.rope_beta_fast > 0.0f ? double(features.rope_beta_fast) : 32.0;
+        const double beta_slow = features.rope_beta_slow > 0.0f ? double(features.rope_beta_slow) : 1.0;
+        yarn_low = std::max(0.0, std::floor(yarn_correction_dim(beta_fast, hd, base, orig_ctx)));
+        yarn_high = std::min(double(half - 1), std::ceil(yarn_correction_dim(beta_slow, hd, base, orig_ctx)));
+        mscale = features.rope_mscale > 0.0f ? double(features.rope_mscale) : 0.1 * std::log(factor) + 1.0;
+        table.description = "yarn x" + std::to_string(factor) + ", mscale " + std::to_string(mscale);
+    } else if (type == "dynamic" && factor > 1.0 && double(ctx) > orig_ctx) {
+        // Dynamic NTK: widen the base as the sequence grows past the window it
+        // was trained on, so the table matches the length we will actually run.
+        base = base * std::pow(factor * double(ctx) / orig_ctx - (factor - 1.0), double(hd) / double(hd - 2));
+        table.description = "dynamic NTK, base " + std::to_string(base);
+    } else if (type == "linear" && factor > 1.0) {
+        table.description = "linear x" + std::to_string(factor);
+    } else if (type == "llama3" && factor > 1.0) {
+        table.description = "llama3 x" + std::to_string(factor);
+    }
+
+    table.freq.assign(std::size_t(half), 0.0);
+    for (int i = 0; i < half; ++i) {
+        double f = std::pow(base, -2.0 * i / double(hd));
+        if (type == "linear" && factor > 1.0) {
+            f /= factor;
+        } else if (type == "llama3" && factor > 1.0) {
+            const double low = features.rope_low > 0.0f ? double(features.rope_low) : 1.0;
+            const double high = features.rope_high > 1.0f ? double(features.rope_high) : 4.0;
+            const double wavelen = 2.0 * kPi / f;
+            const double low_wavelen = orig_ctx / low;
+            const double high_wavelen = orig_ctx / high;
+            if (wavelen > low_wavelen) {
+                f /= factor;
+            } else if (wavelen >= high_wavelen) {
+                const double smooth = (orig_ctx / wavelen - low) / (high - low);
+                f = (1.0 - smooth) * f / factor + smooth * f;
+            }
+        } else if (type == "yarn" && factor > 1.0) {
+            double mask = 1.0;
+            if (yarn_high > yarn_low) {
+                mask = std::min(1.0, std::max(0.0, (double(i) - yarn_low) / (yarn_high - yarn_low)));
+            }
+            f = f / factor * mask + f * (1.0 - mask);
+        }
+        table.freq[std::size_t(i)] = f;
+    }
+
+    table.cos.assign(std::size_t(ctx) * half, 0.0f);
+    table.sin.assign(std::size_t(ctx) * half, 0.0f);
+    for (int p = 0; p < ctx; ++p) {
+        for (int i = 0; i < half; ++i) {
+            const double angle = double(p) * table.freq[std::size_t(i)];
+            table.cos[std::size_t(p) * half + i] = static_cast<float>(std::cos(angle) * mscale);
+            table.sin[std::size_t(p) * half + i] = static_cast<float>(std::sin(angle) * mscale);
+        }
+    }
+    return table;
+}
+
 LlamaRuntime::LlamaRuntime(VicModel* model, int ctx, const KvOptions& kv) : model_(model) {
     if (model == nullptr) throw VicError("LlamaRuntime needs an open .vic model");
     cfg_ = config_from_header(model->header());
@@ -297,40 +383,11 @@ LlamaRuntime::LlamaRuntime(VicModel* model, int ctx, const KvOptions& kv) : mode
     attn_scale_ = cfg_.features.attn_scale > 0.0f ? cfg_.features.attn_scale
                                                   : 1.0f / std::sqrt(static_cast<float>(hd));
 
-    // RoPE frequencies, including the scaled variants (llama3 splits low and
-    // high frequencies around the original window, linear divides them all).
     const ArchFeatures& features = cfg_.features;
-    const int half = hd / 2;
-    rope_cos_.resize(std::size_t(ctx_) * half);
-    rope_sin_.resize(std::size_t(ctx_) * half);
-    std::vector<double> freq(static_cast<std::size_t>(half), 0.0);
-    for (int i = 0; i < half; ++i) {
-        double f = std::pow(double(cfg_.rope_theta), -2.0 * i / double(hd));
-        if (features.rope_type == "linear" && features.rope_factor > 1.0f) {
-            f /= double(features.rope_factor);
-        } else if (features.rope_type == "llama3" && features.rope_factor > 1.0f) {
-            const double orig = double(features.rope_orig_ctx > 0 ? features.rope_orig_ctx : cfg_.max_ctx);
-            const double low = features.rope_low > 0.0f ? features.rope_low : 1.0;
-            const double high = features.rope_high > 1.0f ? features.rope_high : 4.0;
-            const double wavelen = 2.0 * 3.14159265358979323846 / f;
-            const double low_wavelen = orig / low;
-            const double high_wavelen = orig / high;
-            if (wavelen > low_wavelen) {
-                f /= double(features.rope_factor);
-            } else if (wavelen >= high_wavelen) {
-                const double smooth = (orig / wavelen - low) / (high - low);
-                f = (1.0 - smooth) * f / double(features.rope_factor) + smooth * f;
-            }
-        }
-        freq[std::size_t(i)] = f;
-    }
-    for (int p = 0; p < ctx_; ++p) {
-        for (int i = 0; i < half; ++i) {
-            const double angle = double(p) * freq[std::size_t(i)];
-            rope_cos_[std::size_t(p) * half + i] = static_cast<float>(std::cos(angle));
-            rope_sin_[std::size_t(p) * half + i] = static_cast<float>(std::sin(angle));
-        }
-    }
+    const RopeTable rope_table = build_rope_table(cfg_, ctx_);
+    rope_cos_ = rope_table.cos;
+    rope_sin_ = rope_table.sin;
+    rope_description_ = rope_table.description;
 
     std::vector<std::string> required = {"model.embed_tokens.weight"};
     for (int l = 0; l < cfg_.num_layers; ++l) {

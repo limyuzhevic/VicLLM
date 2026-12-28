@@ -61,6 +61,18 @@ huggingface-cli download HuggingFaceTB/SmolLM-135M-Instruct --local-dir .models/
   end in `.vic` and whose first bytes are not the VICLLM magic.
 * **Everything embedded**: config, tokenizer (full `tokenizer.json`), EOS ids,
   generation defaults, provenance and size statistics.
+* **Tokenizer coverage is explicit**: `convert` implements ByteLevel BPE and
+  accepts only the components it actually reproduces (`ByteLevel`, `Digits` and
+  `Sequence` pre-tokenizers; `ByteLevel`, `Fuse` and `Sequence` decoders; no
+  normalizer; no `byte_fallback`). Anything else — WordPiece/Metaspace/unigram
+  models, `TemplateProcessing`, other normalisers — is **refused at convert time**
+  with `UnsupportedModelError` naming the component, instead of producing
+  plausible-looking but wrong token ids.
+* **RoPE scaling actually applied**: `linear`, `llama3`, `yarn` and `dynamic`
+  (NTK-aware) `rope_scaling` blocks are implemented in the rope table builder, and
+  `vic info` prints the variant in force. An unknown or malformed `rope_scaling`
+  block is an error, not silently ignored. `yarn` uses the standard correction
+  ramp plus the `mscale` attention factor.
 
 The full byte layout, quantiser equations and compatibility rules are in
 [`docs/FORMAT.md`](docs/FORMAT.md).
@@ -124,6 +136,7 @@ Tiers, from slowest to fastest:
 | `avx2` | 8-wide FMA f32 GEMV/GEMM, `vpmaddubsw` q4 int8 dot, vectorised RMSNorm |
 | `avx512` | 16-wide FMA f32 GEMV/GEMM, vectorised RMSNorm |
 | `avx512-vnni` | 512-bit `vpdpbusd` int8 dot products, two quantisation groups per instruction |
+| `neon` | AArch64 baseline: 4-wide FMA f32 GEMV/GEMM, `vmull`/`vmlal` int8 dots, vectorised RMSNorm and KV dequant |
 
 The engine detects CPU features with `__builtin_cpu_supports`, then **runs each
 candidate tier on synthetic data and compares it with the scalar reference
@@ -172,7 +185,14 @@ loaded through `dlopen` so the default build keeps its no-dependency promise.
 
 Both providers are gated the same way: on first use they run every kernel
 against the scalar CPU reference, and a mismatch, a failed kernel build or a
-missing device simply leaves the CPU kernels in charge. Decode sends q4 **and**
+missing device simply leaves the CPU kernels in charge.
+
+There is **no CUDA, ROCm, Vulkan, SYCL or DirectML backend**. `--device cuda`,
+`--device rocm`, `--device vulkan`, `--device opencl` and `--device metal` are
+matched against the providers that are actually compiled into the binary; asking
+for one that is not there is an error (`no usable device 'cuda'`), never a
+silent fallback. On Linux and Windows, without `make AX_GPU=1`, the honest answer
+from `vic ax` is `gpu: none`. Decode sends q4 **and**
 q8 GEMVs to the GPU; prefill offloads batches of 8 tokens or more, where the
 transfer is amortised. `vic ax` reports which provider is live:
 
@@ -221,7 +241,9 @@ quantisation noise of the weights themselves.
 
 Memory behaviour is unchanged: decode still touches only the quantised weights
 (~138 MiB/token for q8, ~87 MiB for q4), and the optional fp32 weight cache is
-now only used for `f16` models or explicit `--no-fused` runs.
+now only used for `f16` models or explicit `--no-fused` runs. That cache is
+capped at 256 MiB by default (`--cache-mb N` to raise it): it exists to keep a
+few hot tensors dequantised, not to copy the model into RAM and undo the mmap.
 
 ## Commands
 
@@ -243,7 +265,7 @@ vic ui [--port N] [--open]                 Vic Studio, the local UI
 vic box build|import|run|images|ps|rm ...  containers for agents (docs/BOX.md)
 ```
 
-Global options: `--isa scalar|avx2|avx512|vnni|auto`, `--precision int8|fp32|auto`,
+Global options: `--isa scalar|avx2|avx512|vnni|neon|auto`, `--precision int8|fp32|auto`,
 `--threads N`, `--npu NAME`, `--kv-quant f32|f16|q8|q4`, `--kv-group N`,
 `--cache-mb N`, `--key`, `--require-signed`, `--no-crc`.
 
@@ -351,10 +373,11 @@ Requirements: a C++17 compiler, an OpenMP runtime (`libgomp`, or `libomp` on
 macOS) and the system C library. No third party libraries.
 
 Platforms: Linux (x86-64, arm64), macOS (arm64, x86-64) and Windows (x86-64,
-MinGW-w64). The SIMD tiers are x86-only, so arm64 runs the scalar tier plus,
-on macOS, Metal. `vic box` (namespaces, cgroups, seccomp) works on Linux only;
-elsewhere it reports that it needs Linux instead of half-running. On Windows
-the OpenCL backend is not built.
+MinGW-w64). The AVX2/AVX-512/VNNI tiers are x86-only; arm64 gets the `neon` tier
+instead (ASIMD is baseline there, so a portable arm64 binary uses it) plus Metal
+on macOS. `vic box` (namespaces, cgroups, seccomp) works on Linux only; elsewhere
+it reports that it needs Linux instead of half-running. On Windows the OpenCL
+backend is not built.
 
 ```bash
 make OPENMP=0                          # no libomp on this machine
@@ -405,7 +428,8 @@ docs/API.md        the OpenAI-compatible API and its keys
 8. ~~**A Windows build**~~ - done: `src/plat.*` carries the `mmap`/`dlopen`
    (`MapViewOfFile`/`LoadLibrary`) shims and `vic box` reports that it needs
    Linux. Released binaries are built by `.github/workflows/release.yml`.
-9. **Backends**: Metal/CUDA/Vulkan kernels behind the same Vic-AX interface. The
+9. **Backends**: CUDA/Vulkan/ROCm providers behind the same Vic-AX interface
+   (Metal and OpenCL are in place). The
    NPU plugin ABI v2 (`vic-npu-*.so`, int8 weights, capability mask, validated
    before use) is ready for hardware; an async queue is the next ABI step.
 

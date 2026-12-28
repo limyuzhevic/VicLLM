@@ -11,7 +11,7 @@ scheduler (src/ax/ax.cpp)
   detect CPU -> candidate tiers -> validate each against scalar -> select
       |
       +-- kernels (src/ax/kernels.cpp)
-      |     scalar  |  avx2  |  avx512  |  avx512-vnni
+      |     scalar  |  avx2  |  avx512  |  avx512-vnni  |  neon (AArch64)
       |
       +-- GPU (src/ax/ax_gpu.cpp)
             Metal on macOS (ax_metal.mm), OpenCL with AX_GPU=1,
@@ -19,14 +19,17 @@ scheduler (src/ax/ax.cpp)
 ```
 
 * All tiers are compiled into one binary with GCC function `target`
-  attributes, so the baseline binary runs on any x86-64 CPU.
+  attributes, so the baseline binary runs on any x86-64 CPU. The NEON tier needs
+  no attribute: ASIMD is part of the AArch64 baseline, so a portable arm64 build
+  uses it.
 * Selection happens once, lazily, guarded by `std::call_once`.
 * Every candidate is executed on synthetic q4/q8/f32/RMSNorm inputs and its
   output is compared with the scalar reference. A tier that does not reproduce
   the reference within tolerance is rejected and listed with the reason in
   `vic ax`.
-* `VIC_AX=scalar|avx2|avx512|vnni` (or `--isa`) pins a tier; the same validation
-  applies.
+* `VIC_AX=scalar|avx2|avx512|vnni|neon` (or `--isa`) pins a tier; the same
+  validation applies. `--isa` names that do not exist on the current CPU are
+  rejected and the previous tier stays selected.
 
 ## Kernel tiers
 
@@ -36,6 +39,7 @@ scheduler (src/ax/ax.cpp)
 | avx2 | 8-wide FMA, 4 accumulators | `vpmaddubsw` + `vpmaddwd` int8, and vectorised fp32 dequant | `vpmaddubsw` int8 (abs/sign trick) + vectorised fp32 dequant | 8-wide |
 | avx512 | 16-wide FMA, 4 accumulators | AVX2 int8 path | vectorised fp32 dequant | 16-wide |
 | avx512-vnni | 16-wide FMA | 512-bit `vpdpbusd`, 2 groups/instr | 512-bit `vpdpbusd`, 2 groups/instr | 16-wide |
+| neon | 4-wide FMA, 4 accumulators | nibble unpack + `vmlal_s16` int8 dot | `vmull_s8`/`vpadalq_s16` int8 dot | 4-wide |
 
 Quantised decode kernels come in two flavours:
 
@@ -107,7 +111,7 @@ Two providers, one `GpuBackend` table of function pointers:
 
 | variable | effect |
 |----------|--------|
-| `VIC_AX` | force tier: `scalar`, `avx2`, `avx512`, `vnni`, `auto` |
+| `VIC_AX` | force tier: `scalar`, `avx2`, `avx512`, `vnni`, `neon`, `auto` |
 | `VIC_AX_PRECISION` | `int8` (W8A8), `fp32`, `auto` |
 | `VIC_AX_THREADS` | worker threads |
 | `OMP_NUM_THREADS` | respected if set and `VIC_AX_THREADS` is not |

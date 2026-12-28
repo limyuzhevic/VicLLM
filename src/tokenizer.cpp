@@ -73,6 +73,77 @@ bool is_letter_cp(std::uint32_t cp) {
 
 bool is_number_cp(std::uint32_t cp) { return cp >= '0' && cp <= '9'; }
 
+// Components this runtime reproduces exactly. Anything else rewrites the text
+// before or after BPE, and a guess would emit plausible-looking but wrong
+// tokens - the worst failure a runtime can have - so it is refused by name.
+const char* const kKnownPreTokenizers[] = {"ByteLevel", "Digits", "Sequence"};
+const char* const kKnownDecoders[] = {"ByteLevel", "Sequence", "Fuse"};
+
+std::string node_type(const json::Value& node) {
+    const json::Value* type = node.find("type");
+    return type != nullptr ? type->str_or("") : std::string();
+}
+
+void check_pre_tokenizer(const json::Value& node) {
+    if (!node.is_object()) return;
+    const std::string type = node_type(node);
+    if (std::find(std::begin(kKnownPreTokenizers), std::end(kKnownPreTokenizers), type) ==
+        std::end(kKnownPreTokenizers)) {
+        throw UnsupportedModelError(
+            "tokenizer pre_tokenizer '" + (type.empty() ? std::string("(no type)") : type) +
+            "' is not implemented (VicLLM v1 reproduces ByteLevel BPE exactly); refusing to tokenize "
+            "with a guess");
+    }
+    if (type == "Sequence") {
+        const json::Value* list = node.find("pretokenizers");
+        if (list != nullptr && list->is_array()) {
+            for (const auto& child : list->array) check_pre_tokenizer(child);
+        }
+    }
+}
+
+void check_decoder(const json::Value& node) {
+    if (!node.is_object()) return;
+    const std::string type = node_type(node);
+    if (std::find(std::begin(kKnownDecoders), std::end(kKnownDecoders), type) == std::end(kKnownDecoders)) {
+        throw UnsupportedModelError("tokenizer decoder '" + (type.empty() ? std::string("(no type)") : type) +
+                                    "' is not implemented; refusing to detokenize with a guess");
+    }
+    const json::Value* inner = node.find("decoders");
+    if (inner != nullptr && inner->is_array()) {
+        for (const auto& child : inner->array) check_decoder(child);
+    }
+}
+
+// A normalizer rewrites the input before BPE. Only the identity (absent, null,
+// or an empty Sequence) is reproduced here.
+void check_normalizer(const json::Value& node) {
+    if (node.is_null()) return;
+    if (!node.is_object()) throw UnsupportedModelError("tokenizer normalizer is not an object");
+    const std::string type = node_type(node);
+    if (type == "Sequence") {
+        const json::Value* list = node.find("normalizers");
+        if (list == nullptr || !list->is_array() || list->array.empty()) return;
+        throw UnsupportedModelError("tokenizer normalizer '" + node_type(list->array.front()) +
+                                    "' rewrites the input and is not implemented");
+    }
+    throw UnsupportedModelError("tokenizer normalizer '" + (type.empty() ? std::string("(no type)") : type) +
+                                "' rewrites the input and is not implemented");
+}
+
+void check_tokenizer_json(const json::Value& tokenizer_json) {
+    if (const json::Value* normalizer = tokenizer_json.find("normalizer")) check_normalizer(*normalizer);
+    if (const json::Value* pre = tokenizer_json.find("pre_tokenizer")) check_pre_tokenizer(*pre);
+    if (const json::Value* decoder = tokenizer_json.find("decoder")) check_decoder(*decoder);
+    const json::Value* model = tokenizer_json.find("model");
+    if (model != nullptr && model->is_object()) {
+        const json::Value* byte_fallback = model->find("byte_fallback");
+        if (byte_fallback != nullptr && byte_fallback->bool_or(false)) {
+            throw UnsupportedModelError("tokenizer byte_fallback (SentencePiece) is not implemented");
+        }
+    }
+}
+
 // GPT-2 / ByteLevel byte <-> printable unicode mapping.
 struct ByteMap {
     std::uint32_t cp_for_byte[256];
@@ -131,6 +202,7 @@ Tokenizer Tokenizer::bytes() {
 }
 
 Tokenizer Tokenizer::from_json(const json::Value& tokenizer_json) {
+    check_tokenizer_json(tokenizer_json);
     Tokenizer t;
     t.mode_ = Mode::Bpe;
     t.kind_ = "hf";

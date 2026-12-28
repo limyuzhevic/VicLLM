@@ -39,6 +39,18 @@ struct ModelConfig {
 
 ModelConfig config_from_header(const json::Value& header);
 
+// The RoPE tables for `ctx` positions, including the scaled variants (linear,
+// llama3, YaRN with its correction ramp and attention factor, dynamic NTK for
+// the context actually requested). `description` says which one was used so
+// `vic info` can report it instead of the caller guessing.
+struct RopeTable {
+    std::vector<float> cos;  // ctx * (head_dim / 2)
+    std::vector<float> sin;
+    std::vector<double> freq;  // head_dim / 2 inverse frequencies
+    std::string description;   // "yarn x4, mscale 1.14" or "dynamic NTK base 2.6e+06"
+};
+RopeTable build_rope_table(const ModelConfig& cfg, int ctx);
+
 // KV-cache storage precision. `group` only applies to 8/4-bit modes and must
 // divide head_dim. bits == 32 keeps the original fp32 path.
 struct KvOptions {
@@ -125,6 +137,9 @@ class LlamaRuntime {
 
     void reset();
     std::uint64_t scratch_bytes() const { return scratch_bytes_; }
+    // "yarn x4, mscale 1.14" or "" - which RoPE variant the table came from.
+    const std::string& rope_description() const { return rope_description_; }
+
     std::uint64_t kv_bytes() const { return kv_.bytes(); }
     int kv_bits() const { return kv_.bits(); }
     int kv_group() const { return kv_.group(); }
@@ -146,6 +161,7 @@ class LlamaRuntime {
     KvStore kv_;
     std::vector<float> rope_cos_;
     std::vector<float> rope_sin_;
+    std::string rope_description_;
     std::unordered_map<std::string, std::vector<float>> norm_cache_;
     std::string lm_head_name_;
     float attn_scale_ = 0.0f;  // precomputed 1/sqrt(head_dim) or the family's own scalar

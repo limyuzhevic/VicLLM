@@ -12,7 +12,7 @@
 
 namespace vic::ax {
 
-enum class Isa { Scalar = 0, Avx2 = 1, Avx512 = 2, Avx512Vnni = 3 };
+enum class Isa { Scalar = 0, Avx2 = 1, Avx512 = 2, Avx512Vnni = 3, Neon = 4 };
 
 enum class Precision { Auto = 0, Int8 = 1, Fp32 = 2 };
 
@@ -29,6 +29,7 @@ struct CpuFeatures {
     bool avx512vl = false;
     bool avx512vnni = false;
     bool avx512bf16 = false;
+    bool neon = false;  // AArch64 ASIMD, always present there
 };
 const CpuFeatures& cpu();
 
@@ -74,6 +75,7 @@ const Kernels& scalar_kernels();
 const Kernels& avx2_kernels();
 const Kernels& avx512_kernels();
 const Kernels& vnni_kernels();
+const Kernels& neon_kernels();
 
 const std::vector<const Kernels*>& all_kernels();
 const Kernels& kernels();  // validated, selected tier

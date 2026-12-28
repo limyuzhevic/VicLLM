@@ -8,6 +8,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <shellapi.h>
+
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
@@ -155,6 +157,11 @@ ProcResult run_process(const std::vector<std::string>& argv, bool merge_stderr) 
     return result;
 }
 
+bool open_url(const std::string& url) {
+    const HINSTANCE rc = ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<std::intptr_t>(rc) > 32;
+}
+
 #else  // POSIX
 
 bool map_read_only(int fd, std::size_t size, Mapping* out) {
@@ -290,6 +297,47 @@ ProcResult run_process(const std::vector<std::string>& argv, bool merge_stderr) 
     return result;
 }
 
+bool open_url(const std::string& url) {
+    struct Opener {
+        const char* path;
+        const char* arg0;
+        bool gio;
+    };
+#if defined(__APPLE__)
+    const Opener openers[] = {{"/usr/bin/open", "open", false}};
+#else
+    const Opener openers[] = {{"/usr/bin/xdg-open", "xdg-open", false},
+                              {"/usr/local/bin/xdg-open", "xdg-open", false},
+                              {"/usr/bin/gio", "gio", true}};
 #endif
+    for (const Opener& opener : openers) {
+        if (!is_executable(opener.path)) continue;
+        const pid_t pid = ::fork();
+        if (pid < 0) continue;
+        if (pid == 0) {
+            // Double fork: the grandchild outlives us without becoming a zombie.
+            ::setsid();
+            if (::fork() != 0) ::_exit(0);
+            const int devnull = ::open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                ::dup2(devnull, STDOUT_FILENO);
+                ::dup2(devnull, STDERR_FILENO);
+            }
+            if (opener.gio) {
+                ::execl(opener.path, opener.arg0, "open", url.c_str(), static_cast<char*>(nullptr));
+            } else {
+                ::execl(opener.path, opener.arg0, url.c_str(), static_cast<char*>(nullptr));
+            }
+            ::_exit(127);
+        }
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        return true;
+    }
+    return false;
+}
 
+
+#endif
 }  // namespace vic::plat

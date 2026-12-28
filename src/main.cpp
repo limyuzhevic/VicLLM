@@ -112,7 +112,7 @@ void usage() {
         "  box SUBCOMMAND             Container engine for agent sandboxes (see docs/BOX.md)\n"
         "\n"
         "global options:\n"
-        "  --isa NAME                force kernel tier: scalar|avx2|avx512|vnni|auto\n"
+        "  --isa NAME                force kernel tier: scalar|avx2|avx512|vnni|neon|auto\n"
         "  --precision NAME          int8|fp32|auto (int8 = W8A8 decode)\n"
         "  --threads N               worker threads (default: physical cores)\n"
         "  --npu NAME                use a validated NPU backend (cpu-vector, cpu-reference, plugin)\n"
@@ -122,7 +122,7 @@ void usage() {
         "  --key K / --key-env VAR   signing key (default $VIC_SIGNING_KEY)\n"
         "  --require-signed          refuse unsigned .vic files\n"
         "  --no-crc                  skip per-tensor CRC (faster load)\n"
-        "  --cache-mb N              weight cache budget, 0 = auto\n"
+        "  --cache-mb N              weight cache budget in MiB, 0 = 256 (or the model)\n"
         "\n"
         "ui options:\n"
         "  --port N                  port to listen on (default 12000)\n"
@@ -163,7 +163,7 @@ void usage() {
         "  --rep F         repetition penalty (default 1.0)\n"
         "  --seed N        sampling seed (default 1234)\n"
         "  --ctx N         context window in tokens (default 2048)\n"
-        "  --cache-mb N    weight cache budget (default auto)\n"
+        "  --cache-mb N    weight cache budget in MiB (default 256)\n"
         "  --no-fused      disable fused quantised decode kernels\n"
         "  --chat          wrap the prompt in the model's ChatML template\n"
         "  --system TEXT   system message used by --chat\n"
@@ -306,6 +306,16 @@ void print_summary(const std::unique_ptr<VicModel>& model) {
         std::cout << ")";
     }
     std::cout << "\n";
+    // Say which RoPE variant the runtime will build, including the scaled ones,
+    // so nobody has to guess whether yarn was applied or approximated.
+    if (cfg != nullptr) {
+        ModelConfig model_cfg = config_from_header(h);
+        const RopeTable rope = build_rope_table(model_cfg, 1);
+        const std::string& kind = model_cfg.features.rope_type;
+        std::cout << "rope       : " << (kind == "none" ? "plain" : kind);
+        if (!rope.description.empty()) std::cout << " (" << rope.description << ")";
+        std::cout << ", theta " << model_cfg.rope_theta << "\n";
+    }
     std::cout << "quant      : " << (quant != nullptr ? quant->find("scheme")->str_or("mixed") : "unknown");
     if (quant != nullptr) {
         const json::Value* counts = quant->find("tensor_counts");

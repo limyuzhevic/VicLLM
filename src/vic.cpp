@@ -672,10 +672,11 @@ std::unique_ptr<VicModel> VicModel::open(const std::string& path, const OpenOpti
     if (opts.cache_bytes != 0) {
         model->cache_budget_ = opts.cache_bytes;
     } else {
-        const std::uint64_t ideal = model->param_count_ * sizeof(float);
-        const std::uint64_t with_slack = ideal + ideal / 4 + (256ull << 20);
-        model->cache_budget_ = std::min<std::uint64_t>(std::max<std::uint64_t>(with_slack, 512ull << 20),
-                                                     8ull << 30);
+        // mmap is the point: dequantising a whole model into f32 and holding it
+        // would turn a 2 GiB f16 file into 8 GiB of RAM. Cache a window of hot
+        // tensors instead and let --cache-mb ask for more.
+        const std::uint64_t f32_bytes = model->param_count_ * sizeof(float);
+        model->cache_budget_ = std::min<std::uint64_t>(f32_bytes, 256ull << 20);
     }
 
     if (opts.verify_crc) {

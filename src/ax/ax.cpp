@@ -98,6 +98,9 @@ CpuFeatures detect_cpu() {
     f.avx512vl = __builtin_cpu_supports("avx512vl");
     f.avx512vnni = __builtin_cpu_supports("avx512vnni");
     f.avx512bf16 = __builtin_cpu_supports("avx512bf16");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    // NEON/ASIMD is mandatory on AArch64; the flag exists so `vic ax` can say so.
+    f.neon = true;
 #endif
     return f;
 }
@@ -314,8 +317,8 @@ const Kernels* g_selected = nullptr;
 Isa g_isa = Isa::Scalar;
 Precision g_precision = Precision::Auto;
 bool g_precision_forced = false;
-bool g_validated[4] = {false, false, false, false};
-std::string g_validation_reason[4];
+bool g_validated[5] = {false, false, false, false, false};
+std::string g_validation_reason[5];
 
 const Kernels* tier(Isa isa) {
     switch (isa) {
@@ -323,6 +326,7 @@ const Kernels* tier(Isa isa) {
         case Isa::Avx2: return &avx2_kernels();
         case Isa::Avx512: return &avx512_kernels();
         case Isa::Avx512Vnni: return &vnni_kernels();
+        case Isa::Neon: return &neon_kernels();
     }
     return &scalar_kernels();
 }
@@ -334,6 +338,7 @@ bool cpu_supports(Isa isa) {
         case Isa::Avx512: return g_cpu.avx512f && g_cpu.avx512bw && g_cpu.avx512vl;
         case Isa::Avx512Vnni:
             return g_cpu.avx512f && g_cpu.avx512bw && g_cpu.avx512vl && g_cpu.avx512vnni;
+        case Isa::Neon: return g_cpu.neon;
     }
     return false;
 }
@@ -341,6 +346,7 @@ bool cpu_supports(Isa isa) {
 void init_once() {
     g_cpu = detect_cpu();
     g_cpu.physical_cores = std::max(1, std::min(physical_cores(), g_cpu.logical_cores));
+#ifdef _OPENMP
     if (const char* t = std::getenv("VIC_AX_THREADS"); t != nullptr && *t != '\0') {
         omp_set_num_threads(std::max(1, std::atoi(t)));
     } else if (std::getenv("OMP_NUM_THREADS") == nullptr) {
@@ -349,6 +355,7 @@ void init_once() {
         if (quota > 0) workers = std::min(workers, quota);
         omp_set_num_threads(std::max(1, workers));
     }
+#endif
     if (const char* p = std::getenv("VIC_AX_PRECISION"); p != nullptr && *p != '\0') {
         g_precision_forced = true;
         if (std::strcmp(p, "int8") == 0) g_precision = Precision::Int8;
@@ -359,7 +366,7 @@ void init_once() {
         select_isa_by_name(s);
         return;
     }
-    for (Isa isa : {Isa::Avx512Vnni, Isa::Avx512, Isa::Avx2, Isa::Scalar}) {
+    for (Isa isa : {Isa::Avx512Vnni, Isa::Avx512, Isa::Avx2, Isa::Neon, Isa::Scalar}) {
         if (!cpu_supports(isa)) continue;
         const Kernels* k = tier(isa);
         std::string reason;
@@ -388,6 +395,7 @@ const char* isa_name(Isa isa) {
         case Isa::Avx2: return "avx2";
         case Isa::Avx512: return "avx512";
         case Isa::Avx512Vnni: return "avx512-vnni";
+        case Isa::Neon: return "neon";
     }
     return "scalar";
 }
@@ -401,6 +409,8 @@ const std::vector<const Kernels*>& all_kernels() {
 #if defined(__x86_64__) || defined(_M_X64)
     static const std::vector<const Kernels*> list{&scalar_kernels(), &avx2_kernels(), &avx512_kernels(),
                                                   &vnni_kernels()};
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    static const std::vector<const Kernels*> list{&scalar_kernels(), &neon_kernels()};
 #else
     static const std::vector<const Kernels*> list{&scalar_kernels()};
 #endif
@@ -435,7 +445,7 @@ bool select_isa(Isa isa) {
 bool select_isa_by_name(const std::string& name) {
     ensure_init();
     if (name == "auto") {
-        for (Isa isa : {Isa::Avx512Vnni, Isa::Avx512, Isa::Avx2}) {
+        for (Isa isa : {Isa::Avx512Vnni, Isa::Avx512, Isa::Avx2, Isa::Neon}) {
             if (cpu_supports(isa) && select_isa(isa)) return true;
         }
         return select_isa(Isa::Scalar);
@@ -444,6 +454,7 @@ bool select_isa_by_name(const std::string& name) {
     if (name == "avx2") return select_isa(Isa::Avx2);
     if (name == "avx512") return select_isa(Isa::Avx512);
     if (name == "vnni" || name == "avx512-vnni" || name == "int8") return select_isa(Isa::Avx512Vnni);
+    if (name == "neon" || name == "asimd") return select_isa(Isa::Neon);
     return false;
 }
 
@@ -485,11 +496,19 @@ bool wide_enabled() {
 
 int threads() {
     ensure_init();
+#ifdef _OPENMP
     return omp_get_max_threads();
+#else
+    return 1;
+#endif
 }
 
 void set_threads(int n) {
+#ifdef _OPENMP
     omp_set_num_threads(std::max(1, n));
+#else
+    (void)n;
+#endif
 }
 
 std::string build_info() {

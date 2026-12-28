@@ -1,4 +1,4 @@
-// Vic-AX CPU kernels: scalar reference plus AVX2 / AVX-512 / VNNI tiers.
+// Vic-AX CPU kernels: scalar reference plus AVX2 / AVX-512 / VNNI / NEON tiers.
 //
 // Quantised decode kernels come in two flavours:
 //   *_f32 : dequantise the group to floats and dot with fp32 activations
@@ -11,6 +11,13 @@
 #include <immintrin.h>
 #else
 #define VIC_AX_X86 0
+#endif
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define VIC_AX_NEON 1
+#include <arm_neon.h>
+#else
+#define VIC_AX_NEON 0
 #endif
 
 #include <algorithm>
@@ -1391,6 +1398,356 @@ const Kernels& vnni_kernels() {
                            gemm_f32_blocked_avx512, gemm_q4_int8_wide_vnni, gemm_q8_int8_wide_vnni,
                            dot_f32_avx512, axpy_f32_avx512, dequant_f16_avx512,
                            dequant_q8_avx512, dequant_q4_avx2};
+    return k;
+#endif
+}
+
+// ---------------------------------------------------------------- NEON
+#if VIC_AX_NEON
+namespace {
+
+// Nibbles (0..15) held in a uint8x8_t: the first or second four widened to f32.
+inline float32x4_t nib_u8x4_to_f32(uint8x8_t v, int half) {
+    const uint16x8_t w = vmovl_u8(v);
+    const uint32x4_t u = (half == 0) ? vmovl_u16(vget_low_u16(w)) : vmovl_u16(vget_high_u16(w));
+    return vcvtq_f32_u32(u);
+}
+
+// Nibble values are exact in int16, which keeps the W8A8 dot products integral.
+inline int16x8_t nib_u8x8_to_s16(uint8x8_t v) { return vreinterpretq_s16_u16(vmovl_u8(v)); }
+
+float dot_f32_neon(const float* a, const float* b, int n) {
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+    int i = 0;
+    for (; i + 15 < n; i += 16) {
+        a0 = vfmaq_f32(a0, vld1q_f32(a + i), vld1q_f32(b + i));
+        a1 = vfmaq_f32(a1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+        a2 = vfmaq_f32(a2, vld1q_f32(a + i + 8), vld1q_f32(b + i + 8));
+        a3 = vfmaq_f32(a3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
+    }
+    for (; i + 3 < n; i += 4) a0 = vfmaq_f32(a0, vld1q_f32(a + i), vld1q_f32(b + i));
+    float acc = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+    for (; i < n; ++i) acc += a[i] * b[i];
+    return acc;
+}
+
+void gemv_f32_neon(const float* w, const float* x, float* y, int out_dim, int in_dim) {
+    AX_PAR
+    for (int o = 0; o < out_dim; ++o) {
+        y[o] = dot_f32_neon(w + static_cast<std::size_t>(o) * in_dim, x, in_dim);
+    }
+}
+
+float q8_group_f32_neon(const std::int8_t* qb, const float* xb, int group) {
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = acc0;
+    int j = 0;
+    for (; j + 15 < group; j += 16) {
+        const int16x8_t lo = vmovl_s8(vld1_s8(qb + j));
+        const int16x8_t hi = vmovl_s8(vld1_s8(qb + j + 8));
+        acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))), vld1q_f32(xb + j));
+        acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo))), vld1q_f32(xb + j + 4));
+        acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))), vld1q_f32(xb + j + 8));
+        acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi))), vld1q_f32(xb + j + 12));
+    }
+    float acc = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; j < group; ++j) acc += float(qb[j]) * xb[j];
+    return acc;
+}
+
+void gemv_q8_f32_neon(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y,
+                      int out_dim, int in_dim, int group) {
+    const int groups = in_dim / group;
+    AX_PAR
+    for (int o = 0; o < out_dim; ++o) {
+        const std::int8_t* qrow = q + static_cast<std::size_t>(o) * in_dim;
+        const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
+        float total = 0.0f;
+        for (int g = 0; g < groups; ++g) {
+            total += half_to_float(srow[g]) * q8_group_f32_neon(qrow + g * group, x + g * group, group);
+        }
+        y[o] = total;
+    }
+}
+
+// Nibble group (values 0..15) against fp32 activations; the -8 offset is applied
+// by the caller with the group sum.
+float q4_group_f32_neon(const std::uint8_t* qb, const float* xb, int group) {
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = acc0;
+    int j = 0;
+    for (; j + 31 < group; j += 32) {
+        const uint8x16_t bytes = vld1q_u8(qb + j / 2);
+        const uint8x8_t lo = vget_low_u8(vandq_u8(bytes, vdupq_n_u8(0x0F)));
+        const uint8x8_t lo_hi = vget_high_u8(vandq_u8(bytes, vdupq_n_u8(0x0F)));
+        const uint8x8_t hi = vget_low_u8(vshrq_n_u8(bytes, 4));
+        const uint8x8_t hi_hi = vget_high_u8(vshrq_n_u8(bytes, 4));
+        const float32x4x2_t x0 = vld2q_f32(xb + j);
+        const float32x4x2_t x1 = vld2q_f32(xb + j + 8);
+        const float32x4x2_t x2 = vld2q_f32(xb + j + 16);
+        const float32x4x2_t x3 = vld2q_f32(xb + j + 24);
+        acc0 = vfmaq_f32(acc0, nib_u8x4_to_f32(lo, 0), x0.val[0]);
+        acc0 = vfmaq_f32(acc0, nib_u8x4_to_f32(hi, 0), x0.val[1]);
+        acc1 = vfmaq_f32(acc1, nib_u8x4_to_f32(lo, 1), x1.val[0]);
+        acc1 = vfmaq_f32(acc1, nib_u8x4_to_f32(hi, 1), x1.val[1]);
+        acc0 = vfmaq_f32(acc0, nib_u8x4_to_f32(lo_hi, 0), x2.val[0]);
+        acc0 = vfmaq_f32(acc0, nib_u8x4_to_f32(hi_hi, 0), x2.val[1]);
+        acc1 = vfmaq_f32(acc1, nib_u8x4_to_f32(lo_hi, 1), x3.val[0]);
+        acc1 = vfmaq_f32(acc1, nib_u8x4_to_f32(hi_hi, 1), x3.val[1]);
+    }
+    float acc = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; j + 1 < group; j += 2) {
+        const std::uint8_t byte = qb[j / 2];
+        acc += float(byte & 0x0F) * xb[j];
+        acc += float(byte >> 4) * xb[j + 1];
+    }
+    return acc;
+}
+
+void gemv_q4_f32_neon(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y,
+                      int out_dim, int in_dim, int group) {
+    const int groups = in_dim / group;
+    std::vector<float> sumx(static_cast<std::size_t>(groups), 0.0f);
+    for (int g = 0; g < groups; ++g) {
+        const float* xb = x + g * group;
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        int j = 0;
+        for (; j + 3 < group; j += 4) acc = vaddq_f32(acc, vld1q_f32(xb + j));
+        float s = vaddvq_f32(acc);
+        for (; j < group; ++j) s += xb[j];
+        sumx[std::size_t(g)] = s;
+    }
+    AX_PAR
+    for (int o = 0; o < out_dim; ++o) {
+        const std::uint8_t* qrow = q + static_cast<std::size_t>(o) * (in_dim / 2);
+        const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
+        float total = 0.0f;
+        for (int g = 0; g < groups; ++g) {
+            const float s = half_to_float(srow[g]);
+            total += s * (q4_group_f32_neon(qrow + g * (group / 2), x + g * group, group) -
+                          8.0f * sumx[std::size_t(g)]);
+        }
+        y[o] = total;
+    }
+}
+
+// Exact integer dot products: the W8A8 path must agree with the scalar tier
+// bit for bit, since both quantise the activations the same way.
+std::int32_t dot_q8_int8_neon(const std::int8_t* a, const std::int8_t* b, int n) {
+    int32x4_t acc = vdupq_n_s32(0);
+    int j = 0;
+    for (; j + 15 < n; j += 16) {
+        acc = vpadalq_s16(acc, vmull_s8(vld1_s8(a + j), vld1_s8(b + j)));
+        acc = vpadalq_s16(acc, vmull_s8(vld1_s8(a + j + 8), vld1_s8(b + j + 8)));
+    }
+    std::int32_t sum = vaddvq_s32(acc);
+    for (; j < n; ++j) sum += a[j] * b[j];
+    return sum;
+}
+
+// Each packed byte holds w[2k] in the low nibble and w[2k+1] in the high one, so
+// the int8 activations are de-interleaved into even/odd lanes to match.
+std::int32_t dot_q4_int8_neon(const std::uint8_t* qb, const std::int8_t* xb, int group) {
+    int32x4_t acc = vdupq_n_s32(0);
+    int j = 0;
+    for (; j + 31 < group; j += 32) {
+        const uint8x16_t bytes = vld1q_u8(qb + j / 2);
+        const uint8x8_t lo = vget_low_u8(vandq_u8(bytes, vdupq_n_u8(0x0F)));
+        const uint8x8_t lo_hi = vget_high_u8(vandq_u8(bytes, vdupq_n_u8(0x0F)));
+        const uint8x8_t hi = vget_low_u8(vshrq_n_u8(bytes, 4));
+        const uint8x8_t hi_hi = vget_high_u8(vshrq_n_u8(bytes, 4));
+        const int16x8_t x01a = vmovl_s8(vld1_s8(xb + j));
+        const int16x8_t x01b = vmovl_s8(vld1_s8(xb + j + 8));
+        const int16x8_t x23a = vmovl_s8(vld1_s8(xb + j + 16));
+        const int16x8_t x23b = vmovl_s8(vld1_s8(xb + j + 24));
+        const int16x8_t even01 = vuzp1q_s16(x01a, x01b);
+        const int16x8_t odd01 = vuzp2q_s16(x01a, x01b);
+        const int16x8_t even23 = vuzp1q_s16(x23a, x23b);
+        const int16x8_t odd23 = vuzp2q_s16(x23a, x23b);
+        const int16x8_t low_nibbles = nib_u8x8_to_s16(lo);
+        const int16x8_t high_nibbles = nib_u8x8_to_s16(hi);
+        const int16x8_t low_nibbles_hi = nib_u8x8_to_s16(lo_hi);
+        const int16x8_t high_nibbles_hi = nib_u8x8_to_s16(hi_hi);
+        acc = vmlal_s16(acc, vget_low_s16(low_nibbles), vget_low_s16(even01));
+        acc = vmlal_high_s16(acc, low_nibbles, even01);
+        acc = vmlal_s16(acc, vget_low_s16(high_nibbles), vget_low_s16(odd01));
+        acc = vmlal_high_s16(acc, high_nibbles, odd01);
+        acc = vmlal_s16(acc, vget_low_s16(low_nibbles_hi), vget_low_s16(even23));
+        acc = vmlal_high_s16(acc, low_nibbles_hi, even23);
+        acc = vmlal_s16(acc, vget_low_s16(high_nibbles_hi), vget_low_s16(odd23));
+        acc = vmlal_high_s16(acc, high_nibbles_hi, odd23);
+    }
+    std::int32_t sum = vaddvq_s32(acc);
+    for (; j + 1 < group; j += 2) {
+        const std::uint8_t byte = qb[j / 2];
+        sum += (byte & 0x0F) * xb[j];
+        sum += (byte >> 4) * xb[j + 1];
+    }
+    return sum;
+}
+
+void gemv_q8_int8_neon(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y,
+                       int out_dim, int in_dim, int group) {
+    quantize_activations(x, 1, in_dim, group, g_act);
+    const int groups = in_dim / group;
+    const std::int8_t* xq = g_act.q.data();
+    AX_PAR
+    for (int o = 0; o < out_dim; ++o) {
+        const std::int8_t* qrow = q + static_cast<std::size_t>(o) * in_dim;
+        const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
+        float total = 0.0f;
+        for (int g = 0; g < groups; ++g) {
+            const std::int32_t acc = dot_q8_int8_neon(qrow + g * group, xq + g * group, group);
+            total += float(acc) * (half_to_float(srow[g]) * g_act.scale[std::size_t(g)]);
+        }
+        y[o] = total;
+    }
+}
+
+void gemv_q4_int8_neon(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y,
+                       int out_dim, int in_dim, int group) {
+    quantize_activations(x, 1, in_dim, group, g_act);
+    const int groups = in_dim / group;
+    const std::int8_t* xq = g_act.q.data();
+    AX_PAR
+    for (int o = 0; o < out_dim; ++o) {
+        const std::uint8_t* qrow = q + static_cast<std::size_t>(o) * (in_dim / 2);
+        const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
+        float total = 0.0f;
+        for (int g = 0; g < groups; ++g) {
+            std::int32_t acc = dot_q4_int8_neon(qrow + g * (group / 2), xq + g * group, group);
+            acc -= 8 * g_act.sum[std::size_t(g)];
+            total += float(acc) * (half_to_float(srow[g]) * g_act.scale[std::size_t(g)]);
+        }
+        y[o] = total;
+    }
+}
+
+void gemm_q4_int8_neon(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y,
+                       int out_dim, int in_dim, int tokens, int group, int ldy) {
+    for (int t = 0; t < tokens; ++t) {
+        gemv_q4_int8_neon(q, scales, x + static_cast<std::size_t>(t) * in_dim,
+                          y + static_cast<std::size_t>(t) * ldy, out_dim, in_dim, group);
+    }
+}
+
+void gemm_q8_int8_neon(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y,
+                       int out_dim, int in_dim, int tokens, int group, int ldy) {
+    for (int t = 0; t < tokens; ++t) {
+        gemv_q8_int8_neon(q, scales, x + static_cast<std::size_t>(t) * in_dim,
+                          y + static_cast<std::size_t>(t) * ldy, out_dim, in_dim, group);
+    }
+}
+
+void gemm_f32_neon(const float* w, const float* x, float* y, int out_dim, int in_dim, int tokens, int ldy) {
+    for (int t = 0; t < tokens; ++t) {
+        gemv_f32_neon(w, x + static_cast<std::size_t>(t) * in_dim, y + static_cast<std::size_t>(t) * ldy,
+                      out_dim, in_dim);
+    }
+}
+
+void rmsnorm_neon(const float* x, int tokens, int dim, float eps, const float* weight, float* out) {
+    for (int t = 0; t < tokens; ++t) {
+        const float* row = x + static_cast<std::size_t>(t) * dim;
+        float* dst = out + static_cast<std::size_t>(t) * dim;
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        int i = 0;
+        for (; i + 3 < dim; i += 4) {
+            const float32x4_t v = vld1q_f32(row + i);
+            acc = vfmaq_f32(acc, v, v);
+        }
+        float ss = vaddvq_f32(acc);
+        for (; i < dim; ++i) ss += row[i] * row[i];
+        const float scale = 1.0f / std::sqrt(ss / float(dim) + eps);
+        const float32x4_t vs = vdupq_n_f32(scale);
+        i = 0;
+        for (; i + 3 < dim; i += 4) {
+            vst1q_f32(dst + i, vmulq_f32(vmulq_f32(vld1q_f32(row + i), vs), vld1q_f32(weight + i)));
+        }
+        for (; i < dim; ++i) dst[i] = row[i] * scale * weight[i];
+    }
+}
+
+void axpy_f32_neon(float* y, const float* x, float a, int n) {
+    const float32x4_t va = vdupq_n_f32(a);
+    int i = 0;
+    for (; i + 3 < n; i += 4) vst1q_f32(y + i, vfmaq_f32(vld1q_f32(y + i), vld1q_f32(x + i), va));
+    for (; i < n; ++i) y[i] += a * x[i];
+}
+
+// fp16 conversion instructions are optional before ARMv8.2 and this is memory
+// bound anyway, so the scalar loop stands in.
+void dequant_f16_neon(const std::uint16_t* src, float* dst, int n) { dequant_f16_scalar(src, dst, n); }
+
+void dequant_q8_neon(const std::int8_t* q, const std::uint16_t* scales, float* dst, int head_dim, int group) {
+    const int groups = head_dim / group;
+    for (int g = 0; g < groups; ++g) {
+        const float sf = half_to_float(scales[g]);
+        const float32x4_t vs = vdupq_n_f32(sf);
+        const std::int8_t* qb = q + g * group;
+        float* db = dst + g * group;
+        int j = 0;
+        for (; j + 15 < group; j += 16) {
+            const int16x8_t lo = vmovl_s8(vld1_s8(qb + j));
+            const int16x8_t hi = vmovl_s8(vld1_s8(qb + j + 8));
+            vst1q_f32(db + j, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))), vs));
+            vst1q_f32(db + j + 4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo))), vs));
+            vst1q_f32(db + j + 8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))), vs));
+            vst1q_f32(db + j + 12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi))), vs));
+        }
+        for (; j < group; ++j) db[j] = float(qb[j]) * sf;
+    }
+}
+
+void dequant_q4_neon(const std::uint8_t* q, const std::uint16_t* scales, float* dst, int head_dim, int group) {
+    const int groups = head_dim / group;
+    const float32x4_t eight = vdupq_n_f32(8.0f);
+    for (int g = 0; g < groups; ++g) {
+        const float sf = half_to_float(scales[g]);
+        const float32x4_t vs = vdupq_n_f32(sf);
+        const std::uint8_t* qb = q + g * (group / 2);
+        float* db = dst + g * group;
+        int j = 0;
+        for (; j + 31 < group; j += 32) {
+            const uint8x16_t bytes = vld1q_u8(qb + j / 2);
+            const uint8x8_t lo = vget_low_u8(vandq_u8(bytes, vdupq_n_u8(0x0F)));
+            const uint8x8_t lo_hi = vget_high_u8(vandq_u8(bytes, vdupq_n_u8(0x0F)));
+            const uint8x8_t hi = vget_low_u8(vshrq_n_u8(bytes, 4));
+            const uint8x8_t hi_hi = vget_high_u8(vshrq_n_u8(bytes, 4));
+            float32x4x2_t out;
+            out.val[0] = vmulq_f32(vsubq_f32(nib_u8x4_to_f32(lo, 0), eight), vs);
+            out.val[1] = vmulq_f32(vsubq_f32(nib_u8x4_to_f32(hi, 0), eight), vs);
+            vst2q_f32(db + j, out);
+            out.val[0] = vmulq_f32(vsubq_f32(nib_u8x4_to_f32(lo, 1), eight), vs);
+            out.val[1] = vmulq_f32(vsubq_f32(nib_u8x4_to_f32(hi, 1), eight), vs);
+            vst2q_f32(db + j + 8, out);
+            out.val[0] = vmulq_f32(vsubq_f32(nib_u8x4_to_f32(lo_hi, 0), eight), vs);
+            out.val[1] = vmulq_f32(vsubq_f32(nib_u8x4_to_f32(hi_hi, 0), eight), vs);
+            vst2q_f32(db + j + 16, out);
+            out.val[0] = vmulq_f32(vsubq_f32(nib_u8x4_to_f32(lo_hi, 1), eight), vs);
+            out.val[1] = vmulq_f32(vsubq_f32(nib_u8x4_to_f32(hi_hi, 1), eight), vs);
+            vst2q_f32(db + j + 24, out);
+        }
+        for (; j + 1 < group; j += 2) {
+            const std::uint8_t byte = qb[j / 2];
+            db[j] = float(int(byte & 0x0F) - 8) * sf;
+            db[j + 1] = float(int(byte >> 4) - 8) * sf;
+        }
+    }
+}
+
+}  // namespace
+#endif  // VIC_AX_NEON
+
+const Kernels& neon_kernels() {
+#if !VIC_AX_NEON
+    return scalar_kernels();
+#else
+    static const Kernels k{"neon", Isa::Neon, true,
+                           gemv_f32_neon,     gemv_q4_f32_neon,  gemv_q8_f32_neon,
+                           gemv_q4_int8_neon, gemv_q8_int8_neon, gemm_q4_int8_neon,
+                           gemm_q8_int8_neon, gemm_f32_neon,     rmsnorm_neon,
+                           gemm_f32_neon,     nullptr,           nullptr,
+                           dot_f32_neon,      axpy_f32_neon,     dequant_f16_neon,
+                           dequant_q8_neon,   dequant_q4_neon};
     return k;
 #endif
 }

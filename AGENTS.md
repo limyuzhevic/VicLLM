@@ -19,9 +19,9 @@ sudo ./build/tests box    # engine tests (namespaces, cgroups, seccomp)
 ```bash
 make            # build/vic, -O3 -march=native -fopenmp
 make ARCH=      # portable binary
-make test       # build/tests, must stay green (9227 checks unprivileged)
+make test       # build/tests, must stay green (9257 checks unprivileged on x86_64)
 make AX_GPU=1   # adds the OpenCL GPU provider (dlopen at runtime)
-make OPENMP=0   # no libomp on this machine
+make OPENMP=0   # no libomp on this machine (all omp_* calls are #ifdef _OPENMP)
 make CXX=x86_64-w64-mingw32-g++ ARCH= BUILD=build-win            # Windows cross build
 make CXX=aarch64-linux-gnu-g++ ARCH= BUILD=build-arm64 EXTRA_LDFLAGS=-static
 make assets     # web/* -> src/ui_assets.cpp (python3), needed after UI edits
@@ -83,14 +83,27 @@ determinism, context overflow.
 * **fused GEMV applies the q4 bias once per group** using `sum(x)` per group;
   keep that identity if you touch the kernel.
 * **Weight cache is bounded and evicts**; with a budget smaller than the model it
-  will thrash. The default budget is derived from `param_count * 4` (auto mode).
+  will thrash. Auto mode (`--cache-mb 0`) keeps **no** fp32 copy of the weights:
+  decode uses the fused quantised kernel, which dequantises a row into a thread
+  local buffer. Only an explicit `--cache-mb N` allocates the cache.
+* **Tokenizer support is an allow-list** (`kKnownPreTokenizers`, `kKnownDecoders`,
+  `check_normalizer` in `tokenizer.cpp`): unknown components throw
+  `UnsupportedModelError` naming the component. Adding a component means adding a
+  real implementation plus a test in `test_tokenizers`, not just a name.
+* **rope_scaling is parsed, not ignored** (`read_rope_scaling` in `arch.hpp`):
+  `linear`, `llama3`, `yarn`, `dynamic`; anything else is an error. New variants
+  go into `build_rope_table` in `model.cpp` and need a case in
+  `test_rope_scaling`.
 * **Vic-AX validates before it trusts**: `select_isa`/`init_once` run each tier
   on synthetic q4/q8/f32/RMSNorm data and compare with the scalar kernel. Never
   select a tier without validation; a kernel bug must degrade to scalar, not to
   wrong numbers.
-* **The SIMD tiers are x86-only** (`VIC_AX_X86` in `kernels.cpp`): on arm64
-  `all_kernels()` lists the scalar tier only and `cpu_supports` never claims an
-  AVX tier - do not "fix" a missing ARM build by unguarding `immintrin.h`.
+* **SIMD tiers are selected by architecture macro, not by unguarding includes**:
+  `VIC_AX_X86` guards `<immintrin.h>` and the AVX2/AVX-512/VNNI tiers,
+  `VIC_AX_NEON` guards `<arm_neon.h>` and the `neon` tier. On x86 `all_kernels()`
+  lists scalar+AVX tiers, on AArch64 scalar+neon; `cpu_supports` never claims a
+  tier the current translation unit cannot provide. Never include
+  `immintrin.h` on ARM or `arm_neon.h` on x86.
   `denied_syscalls()` in `box.cpp` is the x86_64 seccomp table; other
   architectures get no filter and say so.
 * **Everything POSIX goes through `src/plat.*`**: `mmap`, `dlopen`,

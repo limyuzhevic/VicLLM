@@ -54,11 +54,14 @@ struct ArchFeatures {
     float final_softcap = 0.0f;    // Gemma2: cap the logits
     float attn_scale = 0.0f;       // 0 = 1/sqrt(head_dim); Gemma2/3 use 1/sqrt(query_pre_attn_scalar)
 
-    std::string rope_type = "none";  // none | linear | llama3 | yarn
+    std::string rope_type = "none";  // none | linear | llama3 | yarn | dynamic
     float rope_factor = 1.0f;
     float rope_low = 1.0f;   // llama3 low_freq_factor
     float rope_high = 1.0f;  // llama3 high_freq_factor
-    int rope_orig_ctx = 0;   // llama3 original_max_position_embeddings
+    int rope_orig_ctx = 0;   // original_max_position_embeddings
+    float rope_beta_fast = 32.0f;  // yarn: rotations kept at full frequency
+    float rope_beta_slow = 1.0f;   // yarn: rotations that get divided by factor
+    float rope_mscale = 0.0f;      // yarn attention factor; 0 = 0.1*ln(factor)+1
 
     bool fused_qkv = false;     // Phi-3: one qkv_proj matrix
     bool fused_gate_up = false; // Phi-3: one gate_up_proj matrix
@@ -97,10 +100,17 @@ inline json::Value features_to_json(const ArchFeatures& f) {
     if (f.rope_type != "none") {
         out.set("rope_type", json::Value::string_of(f.rope_type));
         out.set("rope_factor", json::Value::number_of(f.rope_factor));
+        if (f.rope_type == "llama3" || f.rope_type == "yarn" || f.rope_type == "dynamic") {
+            out.set("rope_orig_ctx", json::Value::number_of(f.rope_orig_ctx));
+        }
         if (f.rope_type == "llama3") {
             out.set("rope_low", json::Value::number_of(f.rope_low));
             out.set("rope_high", json::Value::number_of(f.rope_high));
-            out.set("rope_orig_ctx", json::Value::number_of(f.rope_orig_ctx));
+        }
+        if (f.rope_type == "yarn") {
+            out.set("rope_beta_fast", json::Value::number_of(f.rope_beta_fast));
+            out.set("rope_beta_slow", json::Value::number_of(f.rope_beta_slow));
+            out.set("rope_mscale", json::Value::number_of(f.rope_mscale));
         }
     }
     if (f.fused_qkv) out.set("fused_qkv", json::Value::boolean_of(true));
@@ -138,6 +148,9 @@ inline ArchFeatures features_from_json(const json::Value& in) {
     if (const json::Value* v = in.find("rope_low"); v != nullptr) f.rope_low = float(v->num_or(1));
     if (const json::Value* v = in.find("rope_high"); v != nullptr) f.rope_high = float(v->num_or(1));
     if (const json::Value* v = in.find("rope_orig_ctx"); v != nullptr) f.rope_orig_ctx = int(v->int_or(0));
+    if (const json::Value* v = in.find("rope_beta_fast"); v != nullptr) f.rope_beta_fast = float(v->num_or(32));
+    if (const json::Value* v = in.find("rope_beta_slow"); v != nullptr) f.rope_beta_slow = float(v->num_or(1));
+    if (const json::Value* v = in.find("rope_mscale"); v != nullptr) f.rope_mscale = float(v->num_or(0));
     if (const json::Value* v = in.find("fused_qkv"); v != nullptr) f.fused_qkv = v->bool_or(false);
     if (const json::Value* v = in.find("fused_gate_up"); v != nullptr) f.fused_gate_up = v->bool_or(false);
     if (const json::Value* v = in.find("num_experts"); v != nullptr) f.num_experts = int(v->int_or(0));
@@ -196,12 +209,14 @@ inline bool bool_or(const json::Value& object, const char* key, bool fallback) {
     return (v != nullptr) ? v->bool_or(fallback) : fallback;
 }
 
-inline void read_rope_scaling(const json::Value& config, ArchFeatures* f) {
+// Returns false with a reason for scaling types whose frequencies this runtime
+// does not reproduce; a wrong RoPE table is silently wrong output.
+inline bool read_rope_scaling(const json::Value& config, ArchFeatures* f, std::string* error) {
     const json::Value* scaling = config.find("rope_scaling");
-    if (scaling == nullptr || !scaling->is_object()) return;
+    if (scaling == nullptr || !scaling->is_object()) return true;
     std::string type = scaling->find("rope_type") != nullptr ? scaling->find("rope_type")->str_or("")
                                                             : scaling->find("type")->str_or("");
-    if (type.empty()) return;
+    if (type.empty()) return true;
     if (type == "llama3") {
         f->rope_type = "llama3";
         f->rope_factor = num_or(*scaling, "factor", 8.0f);
@@ -212,13 +227,28 @@ inline void read_rope_scaling(const json::Value& config, ArchFeatures* f) {
     } else if (type == "linear") {
         f->rope_type = "linear";
         f->rope_factor = num_or(*scaling, "factor", 1.0f);
-    } else if (type == "yarn" || type == "dynamic") {
-        // Neither is a drop-in replacement for the truncated lengths this
-        // runtime runs at; a straight frequency division is the closest safe
-        // approximation and is reported as such by `vic info`.
-        f->rope_type = "linear";
+    } else if (type == "yarn") {
+        f->rope_type = "yarn";
         f->rope_factor = num_or(*scaling, "factor", 1.0f);
+        f->rope_beta_fast = num_or(*scaling, "beta_fast", 32.0f);
+        f->rope_beta_slow = num_or(*scaling, "beta_slow", 1.0f);
+        f->rope_mscale = num_or(*scaling, "mscale", num_or(*scaling, "attention_factor", 0.0f));
+        f->rope_orig_ctx = int_or(*scaling, "original_max_position_embeddings",
+                                  int_or(config, "max_position_embeddings", 4096));
+    } else if (type == "dynamic") {
+        // Dynamic NTK: the base grows with the sequence length, so the table is
+        // built for the context this runtime will actually reach.
+        f->rope_type = "dynamic";
+        f->rope_factor = num_or(*scaling, "factor", 1.0f);
+        f->rope_orig_ctx = int_or(*scaling, "original_max_position_embeddings",
+                                  int_or(config, "max_position_embeddings", 4096));
+    } else {
+        if (error != nullptr) {
+            *error = "rope_scaling type '" + type + "' is not implemented (none, linear, llama3, yarn, dynamic are)";
+        }
+        return false;
     }
+    return true;
 }
 
 }  // namespace detail
@@ -266,7 +296,7 @@ inline bool arch_from_config(const json::Value& config, ArchFeatures* out, std::
         if (error != nullptr) *error = "hidden_act '" + act + "' is not implemented";
         return false;
     }
-    detail::read_rope_scaling(config, &f);
+    if (!detail::read_rope_scaling(config, &f, error)) return false;
 
     const bool is_gemma = type == "gemma" || type == "gemma2" || type == "gemma3_text";
     const bool is_qwen2 = type == "qwen2" || type == "qwen2_moe";

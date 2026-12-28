@@ -65,4 +65,8 @@ struct ProcResult {
 // Runs `argv` to completion and captures its output. Output is capped at 4 MiB.
 ProcResult run_process(const std::vector<std::string>& argv, bool merge_stderr);
 
+// Hands `url` to the desktop's browser opener. No shell is involved, so the URL
+// cannot inject a command, and the call does not wait for the browser.
+bool open_url(const std::string& url);
+
 }  // namespace vic::plat

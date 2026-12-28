@@ -2078,15 +2078,8 @@ int run_studio(const StudioOptions& options) {
               << " threads\n";
     std::cout << "  stop with Ctrl-C\n" << std::flush;
 
-    if (options.open_browser) {
-#ifdef _WIN32
-        const std::string cmd = "start \"\" \"" + studio.url() + "\"";
-#elif defined(__APPLE__)
-        const std::string cmd = "open " + studio.url() + " >/dev/null 2>&1 &";
-#else
-        const std::string cmd = "xdg-open " + studio.url() + " >/dev/null 2>&1 &";
-#endif
-        std::system(cmd.c_str());
+    if (options.open_browser && !plat::open_url(studio.url())) {
+        std::cerr << "could not launch a browser; open " << studio.url() << " yourself\n";
     }
     studio.serve();
     return 0;

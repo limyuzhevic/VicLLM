@@ -200,7 +200,7 @@ struct OpenOptions {
     bool verify_crc = true;
     const std::string* sign_key = nullptr;
     bool require_signed = false;
-    std::uint64_t cache_bytes = 0;  // 0 = pick a budget from the model size
+    std::uint64_t cache_bytes = 0;  // 0 = min(f32 weights, 256 MiB)
     bool fused_gemv = true;         // decode-time q4/q8 kernels that skip the fp32 cache
 };
 
