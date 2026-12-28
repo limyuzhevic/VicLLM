@@ -16,7 +16,7 @@ endif
 BUILD ?= build
 LIB_SRC := src/json.cpp src/sha256.cpp src/vic.cpp src/tokenizer.cpp src/model.cpp src/convert.cpp \
            src/ax/ax.cpp src/ax/kernels.cpp src/ax/ax_gpu.cpp src/ax/ax_npu.cpp src/ax/devices.cpp \
-           src/agents.cpp src/apikeys.cpp src/http.cpp src/studio.cpp src/studio_agents.cpp src/ui_assets.cpp src/box/box.cpp
+           src/agents.cpp src/apikeys.cpp src/gallery.cpp src/http.cpp src/studio.cpp src/studio_agents.cpp src/studio_gallery.cpp src/ui_assets.cpp src/box/box.cpp
 LIB_OBJ := $(LIB_SRC:src/%.cpp=$(BUILD)/%.o)
 
 all: $(BUILD)/vic

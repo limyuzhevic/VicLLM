@@ -1291,12 +1291,14 @@ html[data-theme="light"] .field input { background: rgba(255, 255, 255, .6); }
 /* ------------------------------------------------------------------- crew */
 
 .view-crew {
-  display: flex;
   flex-direction: column;
   padding: 34px clamp(18px, 3vw, 40px) 22px;
   min-height: 0;
   overflow: hidden;
 }
+
+/* display only while this view is the active one, like .view-sandbox */
+.view-crew.is-active { display: flex; }
 .view-crew .page-head { width: 100%; margin-bottom: 18px; }
 .head-actions { display: flex; gap: 10px; align-items: center; }
 
@@ -1529,4 +1531,105 @@ html[data-theme="light"] .field input { background: rgba(255, 255, 255, .6); }
   .crew-list { flex-direction: row; overflow-x: auto; overflow-y: hidden; }
   .crew-card { min-width: 210px; }
   .audit-row { grid-template-columns: 1fr; }
+}
+
+.shell-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 18px 6px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.shell-prompt {
+  font-family: var(--mono, ui-monospace, monospace);
+  color: var(--muted, #9aa7b4);
+  font-size: 12px;
+}
+
+.shell-row input {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  border: 0;
+  outline: none;
+  color: inherit;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 12.5px;
+}
+
+.gallery {
+  margin-top: 34px;
+}
+
+.gallery-hint {
+  margin-left: 8px;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--muted, #9aa7b4);
+}
+
+.gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.gallery-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 14px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.gc-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.gc-emoji {
+  font-size: 20px;
+  line-height: 1;
+}
+
+.gc-title {
+  min-width: 0;
+}
+
+.gc-name {
+  font-weight: 600;
+  font-size: 13.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gc-repo {
+  font-size: 11.5px;
+  color: var(--muted, #9aa7b4);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gc-notes {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted, #9aa7b4);
+}
+
+.gc-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: auto;
 }

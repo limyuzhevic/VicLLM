@@ -1,5 +1,6 @@
 // VicLLM test suite: real code paths, no mocks.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -7,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -16,6 +18,7 @@
 #include "apikeys.hpp"
 #include "arch_ref.hpp"
 #include "convert.hpp"
+#include "gallery.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "model.hpp"
@@ -951,7 +954,8 @@ void test_studio() {
     CHECK(store.list().empty());
 
     // ---- registry: validation, add/dedupe/remove, persistence, refresh
-    const std::string demo = temp_path("vic_studio_demo.vic");
+    // Inside the test home, so a stale file from another user cannot block it.
+    const std::string demo = home + "/demo.vic";
     write_random_demo(demo, 64, 2, 4, 2, 160, 256, 21);
     const std::string not_a_model = temp_path("vic_studio_notes.txt");
     write_file(not_a_model, "not a model");
@@ -2422,6 +2426,38 @@ void test_box() {
         CHECK(result.exit_code == 0);
         CHECK(!fs::exists(rootfs / "ephemeral"));
 
+        // a bind mount gives the container a host directory it can write to,
+        // which is how an agent keeps its workspace across runs
+        const fs::path workspace = home / "mount-workspace";
+        fs::create_directories(workspace);
+        write_text_file((workspace / "notes.txt").string(), "before");
+        box::Spec mounted;
+        mounted.image = "probe";
+        mounted.cmd = {"/box_probe", "cat", "/work/notes.txt"};
+        mounted.limits = limits;
+        mounted.mounts.emplace_back(workspace.string(), "/work");
+        result = box::run(mounted, [&](const char* data, std::size_t n) { out.append(data, n); }, 0);
+        CHECK(result.ok());
+        CHECK(out.find("before") != std::string::npos);
+        out.clear();
+        box::Spec writing = mounted;
+        writing.cmd = {"/box_probe", "write", "/work/written-by-the-agent"};
+        result = box::run(writing);
+        CHECK(result.exit_code == 0);
+        CHECK(fs::is_regular_file(workspace / "written-by-the-agent"));  // it landed on the host
+        // a target that is not absolute is refused before anything runs
+        box::Spec bad_mount = mounted;
+        bad_mount.mounts.clear();
+        bad_mount.mounts.emplace_back(workspace.string(), "work");
+        result = box::run(bad_mount);
+        CHECK(!result.ok());
+        CHECK(result.error.find("absolute") != std::string::npos);
+        // and a source that does not exist is refused too
+        bad_mount.mounts.clear();
+        bad_mount.mounts.emplace_back((home / "nope").string(), "/work");
+        result = box::run(bad_mount);
+        CHECK(!result.ok());
+
         // a missing binary is a setup error, not an exit code
         result = run_probe({"/definitely-not-here"}, limits, true, 0, &out);
         CHECK(!result.ok());
@@ -2476,6 +2512,288 @@ void test_box() {
     fs::remove_all(home);
 }
 
+// ---------------------------------------------------------------- gallery
+
+// A stand-in for huggingface.co: serves the files of one repo over HTTP, so the
+// download path runs the real curl binary instead of a fake.
+struct StubHub {
+    StubHub(std::string root, std::string token = std::string())
+        : root_(std::move(root)), token_(std::move(token)),
+          server_([this](const http::Request& req, http::Response& res) { handle(req, res); }) {}
+
+    ~StubHub() { stop(); }
+
+    bool start(std::string* error) { return server_.start(http::ServerOptions(), error); }
+
+    void serve() {
+        thread_ = std::thread([this] { server_.serve(); });
+    }
+
+    void stop() {
+        if (!thread_.joinable()) return;
+        server_.stop();
+        thread_.join();
+    }
+
+    std::string base() const { return "http://127.0.0.1:" + std::to_string(server_.port()); }
+
+    std::size_t weight_hits() const { return weight_hits_.load(); }
+
+    void handle(const http::Request& req, http::Response& res) {
+        const auto reply = [&](int status, const std::string& body) {
+            if (res.open(status, "application/octet-stream", static_cast<long long>(body.size()))) res.write(body);
+        };
+        if (!token_.empty() && req.header("authorization") != "Bearer " + token_) {
+            reply(401, "token required");
+            return;
+        }
+        const std::string marker = "/resolve/main/";
+        const std::size_t at = req.path.find(marker);
+        if (at == std::string::npos) {
+            reply(404, "no such repo");
+            return;
+        }
+        const std::string name = req.path.substr(at + marker.size());
+        const std::string body = read_file(root_ + "/" + name);
+        if (body.empty()) {
+            reply(404, "no such file");
+            return;
+        }
+        if (name == "model.safetensors") ++weight_hits_;
+        reply(200, body);
+    }
+
+    std::string root_;
+    std::string token_;
+    http::Server server_;
+    std::thread thread_;
+    std::atomic<std::size_t> weight_hits_{0};
+};
+
+bool have_curl() {
+    for (const char* candidate : {"/usr/local/bin/curl", "/usr/bin/curl", "/bin/curl"}) {
+        if (::access(candidate, X_OK) == 0) return true;
+    }
+    return false;
+}
+
+// Writes a tiny llama checkpoint into `dir`, the way the hub lays a repo out.
+void write_hub_files(const std::string& dir, bool supported_arch) {
+    std::filesystem::create_directories(dir);
+    const victest::ArchCase llama = victest::make_case("llama", victest::Dims(), 7);
+    json::Value config = llama.config;
+    if (!supported_arch) {
+        config.set("model_type", json::Value::string_of("gpt2"));
+    }
+    write_file(dir + "/config.json", json::dump(config, 2));
+    write_file(dir + "/tokenizer.json", kTinyTokenizer);
+    write_safetensors(dir + "/model.safetensors", llama);
+    write_file(dir + "/generation_config.json", "{\"eos_token_id\":1}");
+}
+
+void test_gallery() {
+    std::cout << "vic gallery\n";
+    namespace fs = std::filesystem;
+
+    // ---- the catalogue: unique handles, honest fields, lookup
+    const std::vector<GalleryModel> catalogue = gallery_models();
+    CHECK(!catalogue.empty());
+    std::set<std::string> ids;
+    for (const GalleryModel& model : catalogue) {
+        CHECK(!model.id.empty());
+        CHECK(!model.name.empty());
+        CHECK(model.repo.find('/') != std::string::npos);
+        CHECK(!model.arch.empty());
+        CHECK(!model.license.empty());
+        CHECK(model.size_mb > 0);
+        CHECK(!model.notes.empty());
+        CHECK(ids.insert(model.id).second);
+        const GalleryModel* found = gallery_find(model.id);
+        CHECK(found != nullptr);
+        CHECK(found->repo == model.repo);
+    }
+    CHECK(gallery_find("smollm2-135m") != nullptr);
+    CHECK(gallery_find("smollm2-135m")->repo == "HuggingFaceTB/SmolLM2-135M-Instruct");
+    CHECK(gallery_find("nothing-here") == nullptr);
+    bool any_gated = false;
+    for (const GalleryModel& model : catalogue) any_gated = any_gated || model.gated;
+    CHECK(any_gated);
+
+    // ---- the base URL: the real hub by default, the override when set
+    ::unsetenv("VIC_HF_BASE");
+    CHECK(gallery_base() == "https://huggingface.co");
+    ::setenv("VIC_HF_BASE", "http://127.0.0.1:9///", 1);
+    CHECK(gallery_base() == "http://127.0.0.1:9");
+
+    if (!have_curl()) {
+        std::cout << "  (no curl: the download tests are skipped)\n";
+        ::unsetenv("VIC_HF_BASE");
+        return;
+    }
+
+    // ---- download: config, tokenizer, weights, and a second pass that resumes
+    const fs::path root = fs::path(temp_path("vic_gallery_hub"));
+    fs::remove_all(root);
+    write_hub_files(root.string(), true);
+
+    StubHub hub(root.string());
+    std::string error;
+    CHECK(hub.start(&error));
+    CHECK(error.empty());
+    hub.serve();
+    ::setenv("VIC_HF_BASE", hub.base().c_str(), 1);
+    ::unsetenv("HF_TOKEN");
+    CHECK(gallery_base() == hub.base());
+
+    const GalleryModel& smol = *gallery_find("smollm2-135m");
+    const fs::path dir = fs::path(temp_path("vic_gallery_dl"));
+    fs::remove_all(dir);
+    int last_percent = 0;
+    bool saw_hundred = false;
+    const bool ok = gallery_download(
+        smol, dir.string(),
+        [&](int percent, const std::string& what) {
+            CHECK(percent >= last_percent);
+            last_percent = percent;
+            CHECK(!what.empty());
+            if (percent == 100) saw_hundred = true;
+        },
+        &error);
+    CHECK(ok);
+    CHECK(error.empty());
+    CHECK(saw_hundred);
+    CHECK(fs::exists(dir / "config.json"));
+    CHECK(fs::exists(dir / "tokenizer.json"));
+    CHECK(fs::exists(dir / "model.safetensors"));
+    CHECK(fs::file_size(dir / "model.safetensors") > 0);
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        CHECK(entry.path().extension() != ".part");  // no half files left behind
+    }
+    // Converting the downloaded directory works: this is the whole point.
+    const fs::path vic = fs::path(temp_path("vic_gallery_dl.vic"));
+    fs::remove(vic);
+    ConvertOptions convert;
+    convert.quant = "f16";
+    convert.embed_quant = "f16";
+    convert.norm_quant = "f16";
+    convert.verbose = false;
+    const ConvertStats stats = convert_hf_model(dir.string(), vic.string(), convert);
+    CHECK(stats.tensor_count > 0);
+    CHECK(fs::file_size(vic) > 0);
+    CHECK(VicModel::open(vic.string()) != nullptr);
+
+    // A second download of the same directory does not refetch the weights.
+    const std::size_t weight_hits = hub.weight_hits();
+    CHECK(weight_hits > 0);
+    CHECK(gallery_download(smol, dir.string(), nullptr, &error));
+    CHECK(hub.weight_hits() == weight_hits);
+
+    // ---- an architecture this build cannot run stops before the weights
+    const fs::path unsupported = fs::path(temp_path("vic_gallery_unsupported"));
+    fs::remove_all(unsupported);
+    fs::create_directories(root);
+    write_hub_files(root.string(), false);
+    error.clear();
+    CHECK(!gallery_download(smol, unsupported.string(), nullptr, &error));
+    CHECK(error.find("cannot run") != std::string::npos);
+    CHECK(!fs::exists(unsupported / "model.safetensors"));
+    write_hub_files(root.string(), true);  // put the good one back
+
+    // ---- gated: the token the hub wants is the token we send
+    const GalleryModel& gemma = *gallery_find("gemma-2-2b");
+    CHECK(gemma.gated);
+    StubHub gated(root.string(), "hf-secret");
+    CHECK(gated.start(&error));
+    gated.serve();
+    ::setenv("VIC_HF_BASE", gated.base().c_str(), 1);
+    const fs::path gated_dir = fs::path(temp_path("vic_gallery_gated"));
+    fs::remove_all(gated_dir);
+    error.clear();
+    CHECK(!gallery_download(gemma, gated_dir.string(), nullptr, &error));
+    CHECK(error.find("gated") != std::string::npos);
+    ::setenv("HF_TOKEN", "hf-secret", 1);
+    error.clear();
+    CHECK(gallery_download(gemma, gated_dir.string(), nullptr, &error));
+    CHECK(error.empty());
+    ::unsetenv("HF_TOKEN");
+
+    // ---- the HTTP surface, against a studio whose hub is the stub
+    const fs::path home = fs::path(temp_path("vic_gallery_studio"));
+    fs::remove_all(home);
+    StudioOptions options;
+    options.port = 0;
+    options.home = home.string();
+    options.models_dir = (home / "models").string();
+    options.autoload = false;
+    Studio studio(options);
+    std::string start_error;
+    CHECK(studio.start(&start_error));
+    CHECK(start_error.empty());
+    std::thread server([&studio] { studio.serve(); });
+    const int port = studio.port();
+
+    const HttpReply list = http_call(port, "GET", "/api/gallery");
+    CHECK(list.status == 200);
+    CHECK(list.body.find("\"smollm2-135m\"") != std::string::npos);
+    CHECK(list.body.find("\"base\":\"" + gated.base() + "\"") != std::string::npos);
+    CHECK(list.body.find("\"downloaded\":false") != std::string::npos);
+    CHECK(http_call(port, "PUT", "/api/gallery", "{}").status == 405);
+
+    const HttpReply unknown = http_call(port, "POST", "/api/gallery", "{\"id\":\"no-such-model\"}");
+    CHECK(unknown.status == 404);
+    const HttpReply broken = http_call(port, "POST", "/api/gallery", "{not json");
+    CHECK(broken.status == 400);
+    const HttpReply no_id = http_call(port, "POST", "/api/gallery", "{}");
+    CHECK(no_id.status == 404);
+
+    // Import for real: download, register, convert, all through the API. The
+    // token is still needed for the stub, so set it for this call.
+    ::setenv("HF_TOKEN", "hf-secret", 1);
+    const HttpReply started = http_call(port, "POST", "/api/gallery", "{\"id\":\"smollm2-135m\"}");
+    CHECK(started.status == 200);
+    CHECK(started.body.find("\"job\":\"j") != std::string::npos);
+
+    bool converted = false;
+    bool failed = false;
+    std::string last_job;
+    for (int i = 0; i < 600 && !converted && !failed; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const json::Value state = json::parse(http_call(port, "GET", "/api/state").body);
+        for (const json::Value& job : state.find("jobs")->array) {
+            if (job.find("state")->str_or("") != "failed") continue;
+            failed = true;
+            last_job = job.find("message")->str_or("");
+        }
+        for (const json::Value& model : state.find("models")->array) {
+            if (model.find("kind")->str_or("") != "vic") continue;
+            if (model.find("path")->str_or("").find((home / "models").string()) != 0) continue;
+            converted = true;
+        }
+    }
+    ::unsetenv("HF_TOKEN");
+    CHECK(!failed);
+    if (failed) std::cout << "  import failed: " << last_job << "\n";
+    CHECK(converted);
+
+    const HttpReply after = http_call(port, "GET", "/api/gallery");
+    CHECK(after.status == 200);
+    CHECK(after.body.find("\"id\":\"smollm2-135m\",\"name\":\"SmolLM2 135M Instruct\",\"emoji\"") != std::string::npos);
+    CHECK(after.body.find("\"downloaded\":true") != std::string::npos);
+
+    studio.stop();
+    server.join();
+    gated.stop();
+    hub.stop();
+    ::unsetenv("VIC_HF_BASE");
+    fs::remove_all(root);
+    fs::remove_all(dir);
+    fs::remove_all(unsupported);
+    fs::remove_all(gated_dir);
+    fs::remove_all(home);
+    fs::remove(vic);
+}
+
+
 int main(int argc, char** argv) {
     // The device tests drive the real dlopen path with a local cblas shim.
     {
@@ -2501,6 +2819,7 @@ int main(int argc, char** argv) {
         {"npu", test_npu_backend},
         {"studio", test_studio},
         {"agents", test_agents},
+        {"gallery", test_gallery},
         {"box", test_box},
         {"architectures", test_architectures},
         {"devices", test_devices},

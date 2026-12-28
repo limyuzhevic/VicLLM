@@ -358,6 +358,9 @@ function syncUrl() {
   else params.delete('view');
   if (state.chat && state.chat.id) params.set('chat', state.chat.id);
   else params.delete('chat');
+  const room = state.view === 'crew' ? state.crewRoom : '';
+  if (room && room !== 'mika') params.set('room', room);
+  else params.delete('room');
   const query = params.toString();
   history.replaceState(null, '', query ? `?${query}` : location.pathname);
 }
@@ -372,6 +375,7 @@ function setView(view) {
   if (view === 'sandbox') refreshBox();
   if (view === 'api') refreshKeys();
   if (view === 'crew' && typeof crewRefresh === 'function') crewRefresh();
+  if (view === 'models' && typeof refreshGallery === 'function') refreshGallery();
 }
 
 function setCollapsed(collapsed) {
@@ -1071,7 +1075,11 @@ async function boot() {
   await refresh();
   const params = new URLSearchParams(location.search);
   const linkedChat = params.get('chat');
-  if (params.get('view') === 'crew') setView('crew');
+  if (params.get('view') === 'crew') {
+    setView('crew');
+    const room = params.get('room');
+    if (room && typeof crewOpenWhenReady === 'function') crewOpenWhenReady(room);
+  }
   else if (params.get('view') === 'models') setView('models');
   else if (params.get('view') === 'sandbox') setView('sandbox');
   else if (params.get('view') === 'api') setView('api');

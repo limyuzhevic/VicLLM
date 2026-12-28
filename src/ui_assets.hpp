@@ -11,6 +11,7 @@ const char* ui_index_html();
 const char* ui_app_css();
 const char* ui_app_js();
 const char* ui_crew_js();
+const char* ui_gallery_js();
 const char* ui_logo_svg();
 
 }  // namespace vic

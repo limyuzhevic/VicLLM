@@ -176,6 +176,12 @@
 
         <div class="room-transcript" id="roomTranscript"></div>
 
+        <form class="shell-row" id="crewShell" hidden>
+          <span class="shell-prompt" aria-hidden="true">$</span>
+          <input id="crewShellCmd" placeholder="stage a command for this agent" spellcheck="false" autocomplete="off" aria-label="Command to stage">
+          <button class="ghost small" type="submit">Stage</button>
+        </form>
+
         <form class="composer crew-composer" id="crewComposer">
           <textarea id="crewInput" rows="1" placeholder="Say something to the crew&hellip;" spellcheck="false"></textarea>
           <div class="composer-bar">
@@ -203,6 +209,14 @@
       </button>
     </header>
     <div class="model-grid" id="modelGrid"></div>
+    <section class="gallery">
+      <div class="side-label">
+        Gallery
+        <span class="gallery-hint">downloads from huggingface.co, then converts on this machine</span>
+      </div>
+      <div class="gallery-grid" id="galleryGrid"></div>
+      <p class="field-note" id="galleryNote" hidden></p>
+    </section>
     <div class="empty" id="modelsEmpty" hidden>
       <div class="empty-mark"><svg viewBox="0 0 48 48"><use href="#vicmark"/></svg></div>
       <h3>No models yet</h3>
@@ -426,5 +440,6 @@
 
 <script src="/app.js" defer></script>
 <script src="/crew.js" defer></script>
+<script src="/gallery.js" defer></script>
 </body>
 </html>

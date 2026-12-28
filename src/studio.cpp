@@ -2029,6 +2029,7 @@ void Studio::static_asset(const http::Request& req, http::Response& res) {
         {"/app.css", "text/css; charset=utf-8", &ui_app_css},
         {"/app.js", "application/javascript; charset=utf-8", &ui_app_js},
         {"/crew.js", "application/javascript; charset=utf-8", &ui_crew_js},
+        {"/gallery.js", "application/javascript; charset=utf-8", &ui_gallery_js},
         {"/logo.svg", "image/svg+xml", &ui_logo_svg},
     };
     for (const Asset& asset : assets) {
@@ -2068,6 +2069,10 @@ void Studio::handle(const http::Request& req, http::Response& res) {
     }
     if (path.rfind("/api/mika", 0) == 0) {
         api_mika(req, res);
+        return;
+    }
+    if (path.rfind("/api/gallery", 0) == 0) {
+        api_gallery(req, res);
         return;
     }
     if (path.rfind("/api/tools", 0) == 0) {

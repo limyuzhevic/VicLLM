@@ -182,6 +182,12 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
 
         <div class="room-transcript" id="roomTranscript"></div>
 
+        <form class="shell-row" id="crewShell" hidden>
+          <span class="shell-prompt" aria-hidden="true">$</span>
+          <input id="crewShellCmd" placeholder="stage a command for this agent" spellcheck="false" autocomplete="off" aria-label="Command to stage">
+          <button class="ghost small" type="submit">Stage</button>
+        </form>
+
         <form class="composer crew-composer" id="crewComposer">
           <textarea id="crewInput" rows="1" placeholder="Say something to the crew&hellip;" spellcheck="false"></textarea>
           <div class="composer-bar">
@@ -209,6 +215,14 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
       </button>
     </header>
     <div class="model-grid" id="modelGrid"></div>
+    <section class="gallery">
+      <div class="side-label">
+        Gallery
+        <span class="gallery-hint">downloads from huggingface.co, then converts on this machine</span>
+      </div>
+      <div class="gallery-grid" id="galleryGrid"></div>
+      <p class="field-note" id="galleryNote" hidden></p>
+    </section>
     <div class="empty" id="modelsEmpty" hidden>
       <div class="empty-mark"><svg viewBox="0 0 48 48"><use href="#vicmark"/></svg></div>
       <h3>No models yet</h3>
@@ -432,6 +446,7 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
 
 <script src="/app.js" defer></script>
 <script src="/crew.js" defer></script>
+<script src="/gallery.js" defer></script>
 </body>
 </html>
 )VIC_INDEX";
@@ -1728,12 +1743,14 @@ html[data-theme="light"] .field input { background: rgba(255, 255, 255, .6); }
 /* ------------------------------------------------------------------- crew */
 
 .view-crew {
-  display: flex;
   flex-direction: column;
   padding: 34px clamp(18px, 3vw, 40px) 22px;
   min-height: 0;
   overflow: hidden;
 }
+
+/* display only while this view is the active one, like .view-sandbox */
+.view-crew.is-active { display: flex; }
 .view-crew .page-head { width: 100%; margin-bottom: 18px; }
 .head-actions { display: flex; gap: 10px; align-items: center; }
 
@@ -1966,6 +1983,107 @@ html[data-theme="light"] .field input { background: rgba(255, 255, 255, .6); }
   .crew-list { flex-direction: row; overflow-x: auto; overflow-y: hidden; }
   .crew-card { min-width: 210px; }
   .audit-row { grid-template-columns: 1fr; }
+}
+
+.shell-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 18px 6px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.shell-prompt {
+  font-family: var(--mono, ui-monospace, monospace);
+  color: var(--muted, #9aa7b4);
+  font-size: 12px;
+}
+
+.shell-row input {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  border: 0;
+  outline: none;
+  color: inherit;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 12.5px;
+}
+
+.gallery {
+  margin-top: 34px;
+}
+
+.gallery-hint {
+  margin-left: 8px;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--muted, #9aa7b4);
+}
+
+.gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.gallery-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 14px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.gc-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.gc-emoji {
+  font-size: 20px;
+  line-height: 1;
+}
+
+.gc-title {
+  min-width: 0;
+}
+
+.gc-name {
+  font-weight: 600;
+  font-size: 13.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gc-repo {
+  font-size: 11.5px;
+  color: var(--muted, #9aa7b4);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gc-notes {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted, #9aa7b4);
+}
+
+.gc-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: auto;
 }
 )VIC_CSS";
 const char kui_app_js[] = R"VIC_JS(/* Vic Studio - UI logic. Vanilla JS, no framework, no build step.
@@ -2328,6 +2446,9 @@ function syncUrl() {
   else params.delete('view');
   if (state.chat && state.chat.id) params.set('chat', state.chat.id);
   else params.delete('chat');
+  const room = state.view === 'crew' ? state.crewRoom : '';
+  if (room && room !== 'mika') params.set('room', room);
+  else params.delete('room');
   const query = params.toString();
   history.replaceState(null, '', query ? `?${query}` : location.pathname);
 }
@@ -2342,6 +2463,7 @@ function setView(view) {
   if (view === 'sandbox') refreshBox();
   if (view === 'api') refreshKeys();
   if (view === 'crew' && typeof crewRefresh === 'function') crewRefresh();
+  if (view === 'models' && typeof refreshGallery === 'function') refreshGallery();
 }
 
 function setCollapsed(collapsed) {
@@ -3041,7 +3163,11 @@ async function boot() {
   await refresh();
   const params = new URLSearchParams(location.search);
   const linkedChat = params.get('chat');
-  if (params.get('view') === 'crew') setView('crew');
+  if (params.get('view') === 'crew') {
+    setView('crew');
+    const room = params.get('room');
+    if (room && typeof crewOpenWhenReady === 'function') crewOpenWhenReady(room);
+  }
   else if (params.get('view') === 'models') setView('models');
   else if (params.get('view') === 'sandbox') setView('sandbox');
   else if (params.get('view') === 'api') setView('api');
@@ -3080,6 +3206,8 @@ const crewEls = {
   note: () => $('#roomNote'),
   dm: () => $('#roomDm'),
   stop: () => $('#crewStop'),
+  shell: () => $('#crewShell'),
+  shellCmd: () => $('#crewShellCmd'),
   dialog: () => $('#crewDialog'),
   audit: () => $('#auditDialog'),
 };
@@ -3157,6 +3285,8 @@ function crewRenderList() {
 function crewSetRoom(room) {
   crew.room = room;
   crew.pending = null;
+  state.crewRoom = crewAgent(room) ? room : '';
+  if (typeof syncUrl === 'function') syncUrl();
   document.querySelectorAll('.room-tab').forEach((tab) => {
     tab.classList.toggle('is-active', room === 'mika');
   });
@@ -3173,44 +3303,64 @@ function crewSetRoom(room) {
       : `Direct line. ${esc(agent.name)} has no container; it can still write in its own workspace.`;
     crewEls.who().textContent = `${agent.emoji} ${agent.name}`;
     crewEls.input().placeholder = `Message ${agent.name}…`;
+    crewEls.shell().hidden = !agent.perms.container;
+    crewEls.shellCmd().placeholder = `run in ${agent.name}'s container…`;
   } else {
     dm.hidden = true;
     crewEls.note().textContent =
       'Mika is the shared room: every agent answers in turn, and they all share one machine.';
     crewEls.who().textContent = '🫧 Mika';
     crewEls.input().placeholder = 'Say something to the crew…';
+    crewEls.shell().hidden = true;
   }
   crewRenderList();
   crewLoadTranscript();
 }
 
-async function crewRefresh() {
-  try {
-    const data = await api('/api/agents');
-    crew.agents = data.agents || [];
-    crew.root = !!data.root;
-  } catch (err) {
-    toast(err.message, 'err');
-    return;
-  }
-  crewRenderList();
-  crewSetRoom(crew.room === 'mika' || crewAgent(crew.room) ? crew.room : 'mika');
+// One refresh at a time: the boot path, a room click and a job tick all ask for
+// the same list, and the last answer to arrive must not be an older one.
+let crewRefreshInFlight = null;
+function crewRefresh() {
+  if (crewRefreshInFlight) return crewRefreshInFlight;
+  crewRefreshInFlight = (async () => {
+    try {
+      const data = await api('/api/agents');
+      crew.agents = data.agents || [];
+      crew.root = !!data.root;
+    } catch (err) {
+      toast(err.message, 'err');
+      return;
+    }
+    crewRenderList();
+    crewSetRoom(crew.room === 'mika' || crewAgent(crew.room) ? crew.room : 'mika');
+  })().finally(() => {
+    crewRefreshInFlight = null;
+  });
+  return crewRefreshInFlight;
 }
 
+// Switching rooms twice in a row leaves two transcript requests in the air; the
+// sequence number makes the late one a no-op instead of the wrong conversation.
+let crewLoadSeq = 0;
 async function crewLoadTranscript() {
+  const seq = ++crewLoadSeq;
+  const room = crew.room;
+  let messages = [];
   try {
-    if (crew.room === 'mika') {
-      const data = await api('/api/mika');
-      crew.messages = data.messages || [];
-    } else {
-      const data = await api(`/api/agents/${crew.room}/transcript`);
-      crew.messages = data.messages || [];
-    }
+    const data = await api(room === 'mika' ? '/api/mika' : `/api/agents/${room}/transcript`);
+    messages = data.messages || [];
   } catch (err) {
-    crew.messages = [];
     toast(err.message, 'err');
   }
+  if (seq !== crewLoadSeq || room !== crew.room) return;
+  crew.messages = messages;
   crewRender();
+}
+
+// A link like ?view=crew&room=a_... opens that agent's direct line.
+async function crewOpenWhenReady(room) {
+  await crewRefresh();
+  if (crewAgent(room)) crewOpen(room);
 }
 
 async function crewOpen(agentId) {
@@ -3308,33 +3458,7 @@ async function crewSend(event) {
           crewEls.transcript().scrollTop = crewEls.transcript().scrollHeight;
         } else if (ev.type === 'tool') {
           const agent = crewAgent(ev.agent) || current?.agent;
-          const card = document.createElement('div');
-          card.className = 'tool-card';
-          const pendingNow = ev.status === 'pending';
-          card.innerHTML = `
-            <div class="tool-head">
-              <span class="tool-emoji">${esc(agent?.emoji || '🖥️')}</span>
-              <span class="tool-title">${esc(agent?.name || 'agent')} wants to run</span>
-              <code class="tool-cmd">${esc(ev.command)}</code>
-            </div>
-            <div class="tool-body">
-              ${
-                pendingNow
-                  ? `<span class="tool-wait">${esc(ev.reason || 'waiting for you')}</span>
-                     <button class="ghost small allow" type="button">Allow</button>
-                     <button class="ghost small deny" type="button">Deny</button>`
-                  : `<span class="tool-wait">${esc(ev.reason || ev.status)}</span>`
-              }
-            </div>`;
-          crewEls.transcript().appendChild(card);
-          if (pendingNow && agent) {
-            pending = { agent, command: ev.command, card };
-            card.querySelector('.allow').addEventListener('click', () => crewApprove(pending));
-            card.querySelector('.deny').addEventListener('click', () => {
-              card.querySelector('.tool-body').innerHTML = '<span class="tool-wait">denied — not run</span>';
-              crew.pending = null;
-            });
-          }
+          pending = crewToolCard(agent, ev.command, ev.status === 'pending', ev.reason);
         } else if (ev.type === 'tool_result') {
           if (pending && pending.card && pending.command === ev.command) {
             pending.card.querySelector('.tool-body').innerHTML = `<pre>${esc(
@@ -3378,6 +3502,51 @@ async function crewSend(event) {
     crewEls.stop().hidden = true;
     crewEls.transcript().scrollTop = crewEls.transcript().scrollHeight;
   }
+}
+
+// One tool card, whether the model asked for the command or you staged it.
+function crewToolCard(agent, command, waiting, reason) {
+  const card = document.createElement('div');
+  card.className = 'tool-card';
+  card.innerHTML = `
+    <div class="tool-head">
+      <span class="tool-emoji">${esc(agent?.emoji || '🖥️')}</span>
+      <span class="tool-title">${esc(agent?.name || 'agent')} wants to run</span>
+      <code class="tool-cmd">${esc(command)}</code>
+    </div>
+    <div class="tool-body">
+      ${
+        waiting
+          ? `<span class="tool-wait">${esc(reason || 'waiting for you')}</span>
+             <button class="ghost small allow" type="button">Allow</button>
+             <button class="ghost small deny" type="button">Deny</button>`
+          : `<span class="tool-wait">${esc(reason || 'not run')}</span>`
+      }
+    </div>`;
+  const box = crewEls.transcript();
+  const empty = box.querySelector('.crew-empty');
+  if (empty) empty.remove();
+  box.appendChild(card);
+  box.scrollTop = box.scrollHeight;
+  if (!waiting || !agent) return null;
+  const request = { agent, command, card };
+  card.querySelector('.allow').addEventListener('click', () => crewApprove(request));
+  card.querySelector('.deny').addEventListener('click', () => {
+    card.querySelector('.tool-body').innerHTML = '<span class="tool-wait">denied — not run</span>';
+    crew.pending = null;
+  });
+  return request;
+}
+
+// The operator stages a command for the agent; nothing runs until Allow.
+async function crewStageCommand(event) {
+  if (event) event.preventDefault();
+  const agent = crewAgent(crew.room);
+  const input = crewEls.shellCmd();
+  const command = input.value.trim();
+  if (!agent || !command) return;
+  input.value = '';
+  crew.pending = crewToolCard(agent, command, true, 'staged by you — allow it to run');
 }
 
 async function crewApprove(pending) {
@@ -3505,6 +3674,7 @@ function crewAutoGrow() {
 
 function wireCrew() {
   crewEls.form().addEventListener('submit', crewSend);
+  crewEls.shell().addEventListener('submit', crewStageCommand);
   crewEls.input().addEventListener('input', crewAutoGrow);
   crewEls.input().addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' && !ev.shiftKey) {
@@ -3534,6 +3704,102 @@ if (document.readyState === 'loading') {
   wireCrew();
 }
 )VIC_CREW_JS";
+const char kui_gallery_js[] = R"VIC_GALLERY_JS(// Model gallery: a curated list of real checkpoints this build can convert.
+// The server does the download and the conversion; this file only presents it.
+(function () {
+  const galleryGrid = () => document.getElementById('galleryGrid');
+  const galleryNote = () => document.getElementById('galleryNote');
+
+  let models = [];
+  let loaded = false;
+  let busy = '';
+
+  function card(model) {
+    const node = document.createElement('div');
+    node.className = 'gallery-card';
+    const size = model.size_mb >= 1024 ? `${(model.size_mb / 1024).toFixed(1)} GB` : `${Math.round(model.size_mb)} MB`;
+    const seen = new Set([model.params, model.license, 'gated'].map((t) => String(t).toLowerCase()));
+    const tags = (model.tags || [])
+      .filter((t) => !seen.has(t.toLowerCase()))
+      .map((t) => `<span class="badge">${esc(t)}</span>`)
+      .join('');
+    const label = busy === model.id ? 'Starting…' : model.downloaded ? 'Download again' : 'Import';
+    node.innerHTML = `
+      <div class="gc-top">
+        <span class="gc-emoji" aria-hidden="true">${esc(model.emoji)}</span>
+        <div class="gc-title">
+          <div class="gc-name">${esc(model.name)}</div>
+          <div class="gc-repo">${esc(model.repo)}</div>
+        </div>
+      </div>
+      <div class="badges">
+        <span class="badge">${esc(model.params)}</span>
+        <span class="badge">${esc(size)}</span>
+        <span class="badge">${esc(model.license)}</span>
+        ${model.downloaded ? '<span class="badge ready">on disk</span>' : ''}
+        ${model.gated ? '<span class="badge warn">gated</span>' : ''}
+        ${tags}
+      </div>
+      <p class="gc-notes">${esc(model.notes)}</p>
+      <div class="gc-actions">
+        <button class="primary sm" data-import="${esc(model.id)}" ${busy === model.id ? 'disabled' : ''}>${label}</button>
+      </div>`;
+    const button = node.querySelector('[data-import]');
+    button.addEventListener('click', () => importModel(model, button));
+    return node;
+  }
+
+  function render() {
+    const grid = galleryGrid();
+    if (!grid) return;
+    grid.innerHTML = '';
+    for (const model of models) grid.appendChild(card(model));
+  }
+
+  async function importModel(model, button) {
+    if (busy) {
+      toast('One import at a time', 'err', 3000);
+      return;
+    }
+    busy = model.id;
+    button.disabled = true;
+    button.textContent = 'Starting…';
+    try {
+      await api('/api/gallery', { method: 'POST', body: { id: model.id } });
+      toast(`Downloading ${model.name}: watch the job on its model card`, 'ok', 6000);
+      if (typeof refresh === 'function') setTimeout(refresh, 800);
+      setTimeout(refreshGallery, 4000);
+    } catch (err) {
+      toast(err.message, 'err', 7000);
+    } finally {
+      busy = '';
+      button.textContent = model.downloaded ? 'Download again' : 'Import';
+      button.disabled = false;
+    }
+  }
+
+  async function refreshGallery() {
+    try {
+      const data = await api('/api/gallery');
+      models = data.models || [];
+      loaded = true;
+      const note = galleryNote();
+      if (note) {
+        // Only worth saying when the hub is not the hub.
+        const local = !/^https:\/\/huggingface\.co$/.test(data.base || '');
+        note.hidden = !local;
+        if (local) note.textContent = `Downloads come from ${data.base}.`;
+      }
+      render();
+    } catch (err) {
+      if (loaded) toast(err.message, 'err');
+    }
+  }
+
+  window.refreshGallery = refreshGallery;
+  document.addEventListener('DOMContentLoaded', refreshGallery);
+})();
+)VIC_GALLERY_JS";
 const char kui_logo_svg[] = R"VIC_LOGO(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
   <defs>
     <linearGradient id="v" x1="0" y1="0" x2="1" y2="1">
@@ -3565,5 +3831,6 @@ const char* ui_index_html() { return kui_index_html; }
 const char* ui_app_css() { return kui_app_css; }
 const char* ui_app_js() { return kui_app_js; }
 const char* ui_crew_js() { return kui_crew_js; }
+const char* ui_gallery_js() { return kui_gallery_js; }
 const char* ui_logo_svg() { return kui_logo_svg; }
 }  // namespace vic

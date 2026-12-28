@@ -23,6 +23,8 @@ const crewEls = {
   note: () => $('#roomNote'),
   dm: () => $('#roomDm'),
   stop: () => $('#crewStop'),
+  shell: () => $('#crewShell'),
+  shellCmd: () => $('#crewShellCmd'),
   dialog: () => $('#crewDialog'),
   audit: () => $('#auditDialog'),
 };
@@ -100,6 +102,8 @@ function crewRenderList() {
 function crewSetRoom(room) {
   crew.room = room;
   crew.pending = null;
+  state.crewRoom = crewAgent(room) ? room : '';
+  if (typeof syncUrl === 'function') syncUrl();
   document.querySelectorAll('.room-tab').forEach((tab) => {
     tab.classList.toggle('is-active', room === 'mika');
   });
@@ -116,44 +120,64 @@ function crewSetRoom(room) {
       : `Direct line. ${esc(agent.name)} has no container; it can still write in its own workspace.`;
     crewEls.who().textContent = `${agent.emoji} ${agent.name}`;
     crewEls.input().placeholder = `Message ${agent.name}…`;
+    crewEls.shell().hidden = !agent.perms.container;
+    crewEls.shellCmd().placeholder = `run in ${agent.name}'s container…`;
   } else {
     dm.hidden = true;
     crewEls.note().textContent =
       'Mika is the shared room: every agent answers in turn, and they all share one machine.';
     crewEls.who().textContent = '🫧 Mika';
     crewEls.input().placeholder = 'Say something to the crew…';
+    crewEls.shell().hidden = true;
   }
   crewRenderList();
   crewLoadTranscript();
 }
 
-async function crewRefresh() {
-  try {
-    const data = await api('/api/agents');
-    crew.agents = data.agents || [];
-    crew.root = !!data.root;
-  } catch (err) {
-    toast(err.message, 'err');
-    return;
-  }
-  crewRenderList();
-  crewSetRoom(crew.room === 'mika' || crewAgent(crew.room) ? crew.room : 'mika');
+// One refresh at a time: the boot path, a room click and a job tick all ask for
+// the same list, and the last answer to arrive must not be an older one.
+let crewRefreshInFlight = null;
+function crewRefresh() {
+  if (crewRefreshInFlight) return crewRefreshInFlight;
+  crewRefreshInFlight = (async () => {
+    try {
+      const data = await api('/api/agents');
+      crew.agents = data.agents || [];
+      crew.root = !!data.root;
+    } catch (err) {
+      toast(err.message, 'err');
+      return;
+    }
+    crewRenderList();
+    crewSetRoom(crew.room === 'mika' || crewAgent(crew.room) ? crew.room : 'mika');
+  })().finally(() => {
+    crewRefreshInFlight = null;
+  });
+  return crewRefreshInFlight;
 }
 
+// Switching rooms twice in a row leaves two transcript requests in the air; the
+// sequence number makes the late one a no-op instead of the wrong conversation.
+let crewLoadSeq = 0;
 async function crewLoadTranscript() {
+  const seq = ++crewLoadSeq;
+  const room = crew.room;
+  let messages = [];
   try {
-    if (crew.room === 'mika') {
-      const data = await api('/api/mika');
-      crew.messages = data.messages || [];
-    } else {
-      const data = await api(`/api/agents/${crew.room}/transcript`);
-      crew.messages = data.messages || [];
-    }
+    const data = await api(room === 'mika' ? '/api/mika' : `/api/agents/${room}/transcript`);
+    messages = data.messages || [];
   } catch (err) {
-    crew.messages = [];
     toast(err.message, 'err');
   }
+  if (seq !== crewLoadSeq || room !== crew.room) return;
+  crew.messages = messages;
   crewRender();
+}
+
+// A link like ?view=crew&room=a_... opens that agent's direct line.
+async function crewOpenWhenReady(room) {
+  await crewRefresh();
+  if (crewAgent(room)) crewOpen(room);
 }
 
 async function crewOpen(agentId) {
@@ -251,33 +275,7 @@ async function crewSend(event) {
           crewEls.transcript().scrollTop = crewEls.transcript().scrollHeight;
         } else if (ev.type === 'tool') {
           const agent = crewAgent(ev.agent) || current?.agent;
-          const card = document.createElement('div');
-          card.className = 'tool-card';
-          const pendingNow = ev.status === 'pending';
-          card.innerHTML = `
-            <div class="tool-head">
-              <span class="tool-emoji">${esc(agent?.emoji || '🖥️')}</span>
-              <span class="tool-title">${esc(agent?.name || 'agent')} wants to run</span>
-              <code class="tool-cmd">${esc(ev.command)}</code>
-            </div>
-            <div class="tool-body">
-              ${
-                pendingNow
-                  ? `<span class="tool-wait">${esc(ev.reason || 'waiting for you')}</span>
-                     <button class="ghost small allow" type="button">Allow</button>
-                     <button class="ghost small deny" type="button">Deny</button>`
-                  : `<span class="tool-wait">${esc(ev.reason || ev.status)}</span>`
-              }
-            </div>`;
-          crewEls.transcript().appendChild(card);
-          if (pendingNow && agent) {
-            pending = { agent, command: ev.command, card };
-            card.querySelector('.allow').addEventListener('click', () => crewApprove(pending));
-            card.querySelector('.deny').addEventListener('click', () => {
-              card.querySelector('.tool-body').innerHTML = '<span class="tool-wait">denied — not run</span>';
-              crew.pending = null;
-            });
-          }
+          pending = crewToolCard(agent, ev.command, ev.status === 'pending', ev.reason);
         } else if (ev.type === 'tool_result') {
           if (pending && pending.card && pending.command === ev.command) {
             pending.card.querySelector('.tool-body').innerHTML = `<pre>${esc(
@@ -321,6 +319,51 @@ async function crewSend(event) {
     crewEls.stop().hidden = true;
     crewEls.transcript().scrollTop = crewEls.transcript().scrollHeight;
   }
+}
+
+// One tool card, whether the model asked for the command or you staged it.
+function crewToolCard(agent, command, waiting, reason) {
+  const card = document.createElement('div');
+  card.className = 'tool-card';
+  card.innerHTML = `
+    <div class="tool-head">
+      <span class="tool-emoji">${esc(agent?.emoji || '🖥️')}</span>
+      <span class="tool-title">${esc(agent?.name || 'agent')} wants to run</span>
+      <code class="tool-cmd">${esc(command)}</code>
+    </div>
+    <div class="tool-body">
+      ${
+        waiting
+          ? `<span class="tool-wait">${esc(reason || 'waiting for you')}</span>
+             <button class="ghost small allow" type="button">Allow</button>
+             <button class="ghost small deny" type="button">Deny</button>`
+          : `<span class="tool-wait">${esc(reason || 'not run')}</span>`
+      }
+    </div>`;
+  const box = crewEls.transcript();
+  const empty = box.querySelector('.crew-empty');
+  if (empty) empty.remove();
+  box.appendChild(card);
+  box.scrollTop = box.scrollHeight;
+  if (!waiting || !agent) return null;
+  const request = { agent, command, card };
+  card.querySelector('.allow').addEventListener('click', () => crewApprove(request));
+  card.querySelector('.deny').addEventListener('click', () => {
+    card.querySelector('.tool-body').innerHTML = '<span class="tool-wait">denied — not run</span>';
+    crew.pending = null;
+  });
+  return request;
+}
+
+// The operator stages a command for the agent; nothing runs until Allow.
+async function crewStageCommand(event) {
+  if (event) event.preventDefault();
+  const agent = crewAgent(crew.room);
+  const input = crewEls.shellCmd();
+  const command = input.value.trim();
+  if (!agent || !command) return;
+  input.value = '';
+  crew.pending = crewToolCard(agent, command, true, 'staged by you — allow it to run');
 }
 
 async function crewApprove(pending) {
@@ -448,6 +491,7 @@ function crewAutoGrow() {
 
 function wireCrew() {
   crewEls.form().addEventListener('submit', crewSend);
+  crewEls.shell().addEventListener('submit', crewStageCommand);
   crewEls.input().addEventListener('input', crewAutoGrow);
   crewEls.input().addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' && !ev.shiftKey) {

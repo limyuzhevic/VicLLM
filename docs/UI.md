@@ -53,6 +53,24 @@ registry without touching the file.
 
 ![Models](ui/models.png)
 
+**Crew page.** The agents, not the model: each one is a persona (a system
+prompt), a private workspace directory, and — if you grant it — its own `vic
+box` container. The left column lists them with what they are allowed to do
+(`reads others`, `container`, `net`, `asks first`); a card opens a direct chat,
+and the Mika tab is the shared room where every agent answers in turn.
+
+An agent that wants to run a command cannot do it silently. The reply carries a
+tool request, the transcript gets a card with the exact command, and nothing
+runs until you press **Allow**. The shell line above the composer stages a
+command yourself when the model is too small to ask for one, and `Run on all`
+runs one command on every agent that has a container. Every decision — allowed,
+denied, no permission, rate limited, file written, file fetched — is appended to
+`~/.vic/studio/audit.jsonl` and shown by **Audit log**.
+
+The container part needs `sudo vic ui`: the sandbox is the same engine as
+[docs/BOX.md](BOX.md), and without root the crew still talks, writes files and
+keeps transcripts, and says so in the note line.
+
 **API page.** The OpenAI-compatible endpoint for the loaded model, with the
 base URL to copy and the API keys: create one (shown once, stored as a hash),
 rename it in place, disable it, revoke it. The key button next to the logo opens
@@ -67,6 +85,16 @@ the same page from anywhere. See [API.md](API.md) for the routes.
   background job (q8/q4, per-tensor progress) and registers the result from
   `--models`.
 
+**Gallery.** Below the model cards is a short list of real Hub repos this build
+can convert (SmolLM2, Qwen2.5, TinyLlama, Phi-3.5, Mistral, Mixtral...). `Import`
+downloads `config.json`, a tokenizer and the weight shards straight from
+huggingface.co with `curl`, registers the folder and runs the same conversion
+job, so the progress bar and the resulting card behave exactly like a model you
+added by hand. Nothing is pre-cached: the download happens on your machine, at
+your bandwidth, and a gated repo (Gemma) needs `HF_TOKEN` in the studio's
+environment and a licence accepted on the Hub. The base URL can be pointed at a
+mirror or a local stub with `VIC_HF_BASE`.
+
 ## HTTP API
 
 The UI is a thin client over a small JSON API, so scripts can use it too.
@@ -77,10 +105,23 @@ The UI is a thin client over a small JSON API, so scripts can use it too.
 | `GET` / `POST` | `/api/models` | list models / add one (`{"path": "..."}`) |
 | `POST` | `/api/models/{id}/activate` | load a model (`202`, job progress in `/api/state`) |
 | `POST` | `/api/models/{id}/remove` | unregister (file stays on disk) |
+| `GET` | `/api/gallery` | the curated Hub list, with `base` and `downloaded` |
+| `POST` | `/api/gallery` | import one (`{"id": "qwen2.5-0.5b"}`): download, register, convert |
 | `GET` / `POST` | `/api/chats` | list chats / create one |
 | `GET` / `PATCH` / `DELETE` | `/api/chats/{id}` | read, rename, delete a chat |
 | `POST` | `/api/chat` | stream a reply as server-sent events |
 | `POST` | `/api/chat/stop` | stop the generation in flight |
+| `GET` / `POST` | `/api/agents` | list the crew / create one (`name` required) |
+| `GET` / `PATCH` / `DELETE` | `/api/agents/{id}` | read, edit or delete an agent |
+| `GET` / `DELETE` | `/api/agents/{id}/transcript` | read or clear a direct chat |
+| `POST` | `/api/agents/{id}/chat` | stream that agent's answer (SSE) |
+| `POST` | `/api/agents/{id}/run` | run a command in the agent's container |
+| `GET` / `PUT` | `/api/agents/{id}/files` | list or write files in its workspace |
+| `POST` | `/api/agents/{id}/fetch` | copy a file out of another agent's workspace |
+| `POST` | `/api/agents/parallel` | one command, every agent that may run it |
+| `GET` | `/api/agents/audit` | the last 200 audit entries |
+| `GET` / `POST` / `DELETE` | `/api/mika` | the shared room's transcript |
+| `POST` | `/api/mika/chat` | stream the whole crew answering in turn |
 | `GET` / `POST` | `/api/keys` | list keys / create one (returns the secret once) |
 | `PATCH` / `DELETE` | `/api/keys/{id}` | rename or enable/disable, revoke |
 | `GET` | `/v1/models` | OpenAI-compatible model list (needs a key) |
@@ -119,14 +160,18 @@ chat titled from the first user message.
 ~/.vic/studio/chats/*.json    one file per chat, atomic write-replace
 ~/.vic/studio/active.json     model to reload on the next start
 ~/.vic/studio/keys.json       API keys: SHA-256 hashes and metadata only
+~/.vic/studio/agents.json     the crew: personas and permissions
+~/.vic/studio/agents/*.json   one transcript per agent (and "mika" for the room)
+~/.vic/studio/<id>/workspace  each agent's private directory
+~/.vic/studio/audit.jsonl     append-only log of every capability decision
 ```
 
 Delete the folder to reset the UI. `--home` moves it.
 
 ## How the UI is built
 
-`web/index.html`, `web/app.css`, `web/app.js` and `web/logo.svg` are the source of
-truth. `tools/embed_assets.py` (run by `make assets`) turns them into raw string
+`web/index.html`, `web/app.css`, `web/app.js`, `web/crew.js`, `web/gallery.js`
+and `web/logo.svg` are the source of truth. `tools/embed_assets.py` (run by `make assets`) turns them into raw string
 literals in `src/ui_assets.cpp`, which is committed so a normal `make` never
 needs Python. The test suite compares the embedded copy with the files on disk,
 so editing `web/` without running `make assets` fails `make test` instead of

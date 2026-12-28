@@ -13,6 +13,7 @@ ASSETS = [
     ("ui_app_css", "web/app.css", "VIC_CSS"),
     ("ui_app_js", "web/app.js", "VIC_JS"),
     ("ui_crew_js", "web/crew.js", "VIC_CREW_JS"),
+    ("ui_gallery_js", "web/gallery.js", "VIC_GALLERY_JS"),
     ("ui_logo_svg", "web/logo.svg", "VIC_LOGO"),
 ]
 

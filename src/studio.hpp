@@ -16,6 +16,7 @@
 
 #include "agents.hpp"
 #include "apikeys.hpp"
+#include "gallery.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "model.hpp"
@@ -157,6 +158,9 @@ class Studio {
     // See docs/AGENTS.md for the capability model.
     void api_agents(const http::Request& req, http::Response& res);
     void api_mika(const http::Request& req, http::Response& res);
+    // Curated gallery: list, import (download + register + convert).
+    void api_gallery(const http::Request& req, http::Response& res);
+    std::string start_import(const GalleryModel& model);
     void agent_chat(const http::Request& req, http::Response& res, const Agent& agent);
     void mika_chat(const http::Request& req, http::Response& res);
     struct ToolRun {

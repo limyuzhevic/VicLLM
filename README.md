@@ -252,6 +252,20 @@ Same HTTP API, no framework, cross-platform sockets: see [docs/UI.md](docs/UI.md
 for the endpoints, the state layout in `~/.vic/studio`, the options and the
 notes on Windows/macOS.
 
+The **Crew** tab is the other half of the studio: agents with a persona, a
+private workspace and — once you allow it — their own `vic box` container. A
+command they ask for shows up as a card with **Allow** / **Deny**; nothing runs
+without your click, and every decision lands in an audit log.
+
+![Crew](docs/ui/crew.png)
+
+The **Models** tab lists a gallery of real Hub checkpoints this build can run:
+press `Import` on SmolLM2, Qwen2.5 or TinyLlama and the studio downloads it from
+huggingface.co, converts it to `.vic` in a background job and hands you a model
+card. Gated repos read `HF_TOKEN` from the environment; nothing is re-hosted.
+
+![Gallery](docs/ui/gallery.png)
+
 The **API** tab (or the key button next to the logo) turns the loaded model into
 an OpenAI-compatible endpoint: create a key, copy the base URL, and point any
 OpenAI client at `http://127.0.0.1:12000/v1`. Keys are shown once and stored as

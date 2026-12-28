@@ -171,6 +171,48 @@ in `~/.vic/studio` (`VIC_STUDIO_HOME` overrides it).
   therefore must not destroy the server object, or the accept thread walks
   freed memory (ASAN catches it).
 
+## The crew (agents in the Studio)
+
+`src/agents.*` holds the store, the personas and the capability rules,
+`src/studio_agents.cpp` the routes (`/api/agents/*`, `/api/mika/*`).
+
+* **A capability is checked in one place** (`Agent::permits` +
+  `AuditLog::write`). Every allow, deny, refusal, rate limit and file write ends
+  up in `<home>/audit.jsonl`; that file *is* the security story, so do not add a
+  code path that runs an agent's command without passing it.
+* **The model asks, the human approves.** The reply may carry `<<run: ...>>` /
+  `<<fetch: ...>>`; the server strips those markers from the text, turns them
+  into a `tool` SSE frame, and only stages the command. `POST
+  /api/agents/{id}/run` executes after an explicit approval (or a manual staging
+  from the shell line in the UI), inside that agent's own `vic box` container
+  with its workspace bind-mounted at `/work`.
+* **Containers need root** (`sudo vic ui`); everything else works unprivileged.
+  Say so in the UI when `geteuid() != 0` instead of failing silently.
+* **Transcripts are per agent** in `<home>/agents/<id>.json`; `mika` is the
+  shared room and every agent answers in turn. The JS guards against two
+  concurrent transcript loads writing the same array (`crewLoadSeq`), and
+  `crewRefresh()` is deduped — keep both, they fix a real wrong-room bug.
+* `?view=crew&room=<id>` is a permalink to one agent's direct line; `room` is
+  mirrored into the URL by `syncUrl()`.
+
+## The model gallery
+
+`src/gallery.*` is the catalogue plus the download, `src/studio_gallery.cpp` the
+`/api/gallery` route. Import = download -> register -> convert, reusing the
+existing job machinery so progress and the model card behave like a hand-added
+model.
+
+* **No vendored weights, no re-hosting**: `curl` (argv form, no shell) fetches
+  from `https://huggingface.co/<repo>/resolve/main/...`, `VIC_HF_BASE` points
+  the downloader at a mirror or the test stub, and `HF_TOKEN` is passed as a
+  bearer header for gated repos.
+* **Check the architecture before the weights** (`arch_supported(config)`), and
+  write through `<file>.part` then rename, so a failed download never leaves a
+  file that looks finished.
+* The tests in `tests/tests.cpp` (`test_gallery`) run the whole chain against a
+  local `http::Server` stub: download, resume, unsupported arch, gated token,
+  then `POST /api/gallery` -> convert -> a `vic` entry in `/api/state`.
+
 ## Quality and performance measurement
 
 ```bash
