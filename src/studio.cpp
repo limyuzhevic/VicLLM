@@ -15,11 +15,10 @@
 
 #ifndef _WIN32
 #include <signal.h>
-#include <sys/wait.h>
-#include <unistd.h>
 #endif
 
 #include "ax/ax.hpp"
+#include "plat.hpp"
 #include "convert.hpp"
 #include "http.hpp"
 #include "model.hpp"
@@ -944,70 +943,27 @@ FetchResult fetch_url(const std::string& url) {
         result.error = "only http:// and https:// urls are fetched";
         return result;
     }
-    const char* curl = nullptr;
-    for (const char* candidate : {"/usr/local/bin/curl", "/usr/bin/curl", "/bin/curl"}) {
-        if (::access(candidate, X_OK) == 0) {
+    std::string curl;
+    for (const std::string& candidate : plat::curl_candidates()) {
+        if (plat::is_executable(candidate.c_str())) {
             curl = candidate;
             break;
         }
     }
-    if (curl == nullptr) {
+    if (curl.empty()) {
         result.error = "the fetch tool needs curl installed";
         return result;
     }
-    int out_pipe[2];
-    int err_pipe[2];
-    if (::pipe(out_pipe) != 0 || ::pipe(err_pipe) != 0) {
-        result.error = "pipe() failed";
+    const std::vector<std::string> argv = {curl,          "-sS",  "-L",          "--max-time", "20",
+                                           "--max-filesize", "2097152", "-A", "vic-studio/1.0", url};
+    const plat::ProcResult proc = plat::run_process(argv, true);
+    if (proc.status != 0) {
+        result.status = proc.status < 0 ? 1 : proc.status;
+        result.error = proc.out.empty() ? "fetch failed (curl exit " + std::to_string(result.status) + ")"
+                                        : collapse_whitespace(proc.out);
         return result;
     }
-    const pid_t pid = ::fork();
-    if (pid == 0) {
-        ::dup2(out_pipe[1], STDOUT_FILENO);
-        ::dup2(err_pipe[1], STDERR_FILENO);
-        ::close(out_pipe[0]);
-        ::close(out_pipe[1]);
-        ::close(err_pipe[0]);
-        ::close(err_pipe[1]);
-        const char* argv[] = {curl,        "-sS",  "-L",          "--max-time", "20",
-                              "--max-filesize", "2097152", "-A", "vic-studio/1.0", url.c_str(), nullptr};
-        ::execv(curl, const_cast<char* const*>(argv));
-        ::_exit(127);
-    }
-    ::close(out_pipe[1]);
-    ::close(err_pipe[1]);
-    std::string body;
-    std::string errors;
-    char buffer[8192];
-    for (;;) {
-        const ssize_t n = ::read(out_pipe[0], buffer, sizeof buffer);
-        if (n > 0) {
-            body.append(buffer, static_cast<std::size_t>(n));
-            if (body.size() > 4u << 20) break;
-            continue;
-        }
-        break;
-    }
-    for (;;) {
-        const ssize_t n = ::read(err_pipe[0], buffer, sizeof buffer);
-        if (n > 0) {
-            errors.append(buffer, static_cast<std::size_t>(n));
-            continue;
-        }
-        break;
-    }
-    ::close(out_pipe[0]);
-    ::close(err_pipe[0]);
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    result.status = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-    if (result.status != 0) {
-        result.error = errors.empty() ? "fetch failed (curl exit " + std::to_string(result.status) + ")"
-                                      : collapse_whitespace(errors);
-        return result;
-    }
-    result.text = strip_html(body, &result.title);
+    result.text = strip_html(proc.out, &result.title);
     if (result.text.size() > 20000) result.text = result.text.substr(0, 20000) + " ...";
     return result;
 }
@@ -1033,7 +989,7 @@ void Studio::api_box(const http::Request& req, http::Response& res) {
         json::Value out = json::Value::object_of();
         out.set("images", std::move(arr));
         out.set("home", json::Value::string_of(store.home()));
-        out.set("root", json::Value::boolean_of(::geteuid() == 0));
+        out.set("root", json::Value::boolean_of(plat::effective_uid() == 0));
         send_json(res, 200, out);
         return;
     }
@@ -1077,7 +1033,7 @@ void Studio::api_box_run(const http::Request& req, http::Response& res) {
         emit("error", "error", message);
         res.close();
     };
-    if (::geteuid() != 0) {
+    if (plat::effective_uid() != 0) {
         fail("the sandbox needs root: start `sudo vic ui` (it is a container runtime)");
         return;
     }
@@ -1764,7 +1720,7 @@ Studio::ToolRun Studio::run_in_container(const Agent& agent, const std::string& 
         audit_.write(agent.id, action, command, false, "rate limited");
         return out;
     }
-    if (::geteuid() != 0) {
+    if (plat::effective_uid() != 0) {
         out.error = "containers need root: start `sudo vic ui`";
         audit_.write(agent.id, action, command, false, "not root");
         return out;

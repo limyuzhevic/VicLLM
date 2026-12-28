@@ -242,6 +242,7 @@ class VicModel {
     int fd_ = -1;
     const std::uint8_t* map_ = nullptr;
     std::size_t map_size_ = 0;
+    void* map_handle_ = nullptr;  // Windows section handle
     std::uint64_t file_size_ = 0;
     std::uint64_t data_offset_ = 0;
     std::uint64_t data_region_bytes_ = 0;

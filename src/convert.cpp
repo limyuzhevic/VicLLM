@@ -1,9 +1,7 @@
 #include "convert.hpp"
 
 #include <fcntl.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -17,6 +15,7 @@
 #include <sstream>
 
 #include "arch.hpp"
+#include "plat.hpp"
 #include "tokenizer.hpp"
 #include "vic.hpp"
 
@@ -50,15 +49,16 @@ class SafeTensors {
     };
 
     explicit SafeTensors(const std::string& path) : path_(path) {
-        fd_ = ::open(path.c_str(), O_RDONLY);
+        fd_ = plat::open_read(path.c_str());
         if (fd_ < 0) throw VicError("cannot open '" + path + "': " + std::strerror(errno));
-        struct stat st{};
-        if (fstat(fd_, &st) != 0) throw VicError("cannot stat '" + path + "'");
-        size_ = static_cast<std::size_t>(st.st_size);
+        std::uint64_t file_bytes = 0;
+        if (!plat::fd_size(fd_, &file_bytes)) throw VicError("cannot stat '" + path + "'");
+        size_ = static_cast<std::size_t>(file_bytes);
         if (size_ < 8) throw VicError("'" + path + "' is not a safetensors file");
-        void* m = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
-        if (m == MAP_FAILED) throw VicError("cannot mmap '" + path + "'");
-        map_ = static_cast<const std::uint8_t*>(m);
+        plat::Mapping mapping;
+        if (!plat::map_read_only(fd_, size_, &mapping)) throw VicError("cannot map '" + path + "'");
+        map_ = mapping.data;
+        map_handle_ = mapping.handle;
         std::uint64_t header_len = 0;
         std::memcpy(&header_len, map_, 8);
         if (header_len == 0 || 8 + header_len > size_) throw VicError("'" + path + "' has a bad safetensors header");
@@ -90,8 +90,11 @@ class SafeTensors {
     }
 
     ~SafeTensors() {
-        if (map_ != nullptr) munmap(const_cast<std::uint8_t*>(map_), size_);
-        if (fd_ >= 0) ::close(fd_);
+        if (map_ != nullptr) {
+            plat::Mapping mapping{map_, size_, map_handle_};
+            plat::unmap(mapping);
+        }
+        plat::close_fd(fd_);
     }
     SafeTensors(const SafeTensors&) = delete;
     SafeTensors& operator=(const SafeTensors&) = delete;
@@ -132,6 +135,7 @@ class SafeTensors {
     std::string path_;
     int fd_ = -1;
     const std::uint8_t* map_ = nullptr;
+    void* map_handle_ = nullptr;
     std::size_t size_ = 0;
     std::uint64_t data_begin_ = 0;
     std::vector<Tensor> tensors_;

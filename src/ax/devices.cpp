@@ -1,7 +1,6 @@
 // Device probing and the fp32 offload path. See devices.hpp for the contract.
 #include "ax/devices.hpp"
 
-#include <dlfcn.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -13,13 +12,14 @@
 #include <sstream>
 
 #include "ax/ax.hpp"
+#include "plat.hpp"
 
 namespace vic::ax {
 namespace {
 
 void* open_first(std::initializer_list<const char*> names) {
     for (const char* name : names) {
-        if (void* lib = dlopen(name, RTLD_NOW | RTLD_LOCAL)) return lib;
+        if (void* lib = plat::open_library(name)) return lib;
     }
     return nullptr;
 }
@@ -27,7 +27,7 @@ void* open_first(std::initializer_list<const char*> names) {
 template <typename T>
 T sym(void* lib, const char* name) {
     if (lib == nullptr) return nullptr;
-    return reinterpret_cast<T>(dlsym(lib, name));
+    return reinterpret_cast<T>(plat::library_symbol(lib, name));
 }
 
 // ml_dtypes-less float16 helpers are not needed here: everything the offload
@@ -100,8 +100,8 @@ bool CudaApi::load(int device_index, std::string* note) {
 }
 
 void CudaApi::unload() {
-    if (blas != nullptr) dlclose(blas);
-    if (driver != nullptr) dlclose(driver);
+    if (blas != nullptr) plat::close_library(blas);
+    if (driver != nullptr) plat::close_library(driver);
     *this = CudaApi{};
 }
 
@@ -160,8 +160,8 @@ bool RocmApi::load(int device_index, std::string* note) {
 }
 
 void RocmApi::unload() {
-    if (blas != nullptr) dlclose(blas);
-    if (runtime != nullptr) dlclose(runtime);
+    if (blas != nullptr) plat::close_library(blas);
+    if (runtime != nullptr) plat::close_library(runtime);
     *this = RocmApi{};
 }
 
@@ -176,7 +176,7 @@ struct BlasApi {
     std::string name;
     bool load();
     void unload() {
-        if (lib != nullptr) dlclose(lib);
+        if (lib != nullptr) plat::close_library(lib);
         *this = BlasApi{};
     }
 };
@@ -197,13 +197,13 @@ bool BlasApi::load() {
     // A shim can be injected explicitly, which is how the tests drive this path
     // on a machine without a vendor BLAS.
     if (const char* override_path = std::getenv("VIC_BLAS_LIB"); override_path != nullptr && *override_path != '\0') {
-        lib = dlopen(override_path, RTLD_NOW | RTLD_LOCAL);
+        lib = plat::open_library(override_path);
         name = "external shim";
         if (lib == nullptr) return false;
     }
     for (const Candidate& candidate : candidates) {
         if (lib != nullptr) break;
-        lib = dlopen(candidate.path, RTLD_NOW | RTLD_LOCAL);
+        lib = plat::open_library(candidate.path);
         if (lib != nullptr) name = candidate.name;
     }
     if (lib == nullptr) return false;
@@ -213,7 +213,7 @@ bool BlasApi::load() {
     sgemm = sym<decltype(sgemm)>(lib, "cblas_sgemm");
     if (sgemm == nullptr) sgemm = sym<decltype(sgemm)>(lib, "cblas_sgemm64_");
     if (sgemv == nullptr || sgemm == nullptr) {
-        dlclose(lib);
+        plat::close_library(lib);
         *this = BlasApi{};
         return false;
     }
@@ -236,7 +236,7 @@ struct VulkanProbe {
     int (*vkEnumerateInstanceExtensionProperties)(const char*, unsigned*, void*) = nullptr;
     bool probe(std::string* device, std::string* version, unsigned* device_count);
     void close() {
-        if (lib != nullptr) dlclose(lib);
+        if (lib != nullptr) plat::close_library(lib);
         lib = nullptr;
     }
 };
@@ -353,7 +353,7 @@ struct PresenceProbe {
     std::string path;
     bool open(std::initializer_list<const char*> names) {
         for (const char* name : names) {
-            if (void* handle = dlopen(name, RTLD_NOW | RTLD_LOCAL)) {
+            if (void* handle = plat::open_library(name)) {
                 lib = handle;
                 path = name;
                 return true;
@@ -608,10 +608,10 @@ void probe_all() {
         dev.vendor = "Apple";
         dev.name = "Metal";
 #ifdef __APPLE__
-        void* framework = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW | RTLD_LOCAL);
+        void* framework = plat::open_library("/System/Library/Frameworks/Metal.framework/Metal");
         if (framework != nullptr) {
             using create_fn = void* (*)();
-            auto create = reinterpret_cast<create_fn>(dlsym(framework, "MTLCreateSystemDefaultDevice"));
+            auto create = reinterpret_cast<create_fn>(plat::library_symbol(framework, "MTLCreateSystemDefaultDevice"));
             if (create != nullptr) {
                 void* device = create();
                 if (device != nullptr) {
@@ -629,7 +629,7 @@ void probe_all() {
                     }
                 }
             }
-            dlclose(framework);
+            plat::close_library(framework);
         }
         if (!dev.present) dev.reason = "no Metal device";
 #else
@@ -691,7 +691,7 @@ void probe_all() {
         } else {
             dev.reason = "no OpenCL loader (libOpenCL.so.1)";
         }
-        if (probe.lib != nullptr) dlclose(probe.lib);
+        if (probe.lib != nullptr) plat::close_library(probe.lib);
         r.list.push_back(dev);
     }
 
@@ -718,7 +718,7 @@ void probe_all() {
         } else {
             dev.reason = "no QNN libraries and no CDSP device node";
         }
-        if (qnn.lib != nullptr) dlclose(qnn.lib);
+        if (qnn.lib != nullptr) plat::close_library(qnn.lib);
         r.list.push_back(dev);
     }
 
@@ -732,7 +732,7 @@ void probe_all() {
             dev.present = true;
             dev.driver = sycl.path;
             dev.reason = "SYCL runtime found; VicLLM has no SYCL kernel provider in this build";
-            dlclose(sycl.lib);
+            plat::close_library(sycl.lib);
         } else {
             dev.reason = "no SYCL runtime (libsycl.so)";
         }
@@ -749,7 +749,7 @@ void probe_all() {
             dev.present = true;
             dev.driver = nn.path;
             dev.reason = "NNAPI found; VicLLM has no NNAPI kernel provider in this build";
-            dlclose(nn.lib);
+            plat::close_library(nn.lib);
         } else {
             dev.reason = "no NNAPI library (Android only)";
         }

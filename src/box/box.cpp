@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "json.hpp"
+#include "plat.hpp"
 #include "sha256.hpp"
 
 #if defined(__linux__)
@@ -59,7 +60,7 @@ bool write_text(const std::string& path, const std::string& data) {
 std::string now_iso() {
     std::time_t t = std::time(nullptr);
     std::tm tm{};
-    gmtime_r(&t, &tm);
+    plat::utc_time(t, &tm);
     char buf[64];
     std::snprintf(buf, sizeof buf, "%04d-%02d-%02dT%02d:%02d:%02dZ", tm.tm_year + 1900, tm.tm_mon + 1,
                   tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
@@ -263,9 +264,11 @@ std::vector<ContainerInfo> Store::containers() const {
             info.exit_code = static_cast<int>(doc.find("exit_code") != nullptr ? doc.find("exit_code")->int_or(0) : 0);
             info.pid = static_cast<int>(doc.find("pid") != nullptr ? doc.find("pid")->int_or(0) : 0);
             info.command = doc.find("command") != nullptr ? doc.find("command")->str_or("") : "";
+#if !defined(_WIN32)
             if (info.status == "running" && info.pid > 0) {
                 if (::kill(static_cast<pid_t>(info.pid), 0) != 0 && errno == ESRCH) info.status = "exited";
             }
+#endif
             out.push_back(std::move(info));
         } catch (const std::exception&) {
             continue;
@@ -291,10 +294,15 @@ bool Store::remove_container(const std::string& id, std::string* error) const {
             const json::Value doc = json::parse(read_text(state));
             const int pid = static_cast<int>(doc.find("pid") != nullptr ? doc.find("pid")->int_or(0) : 0);
             const std::string status = doc.find("status") != nullptr ? doc.find("status")->str_or("") : "";
+#if !defined(_WIN32)
             if (status == "running" && pid > 0 && ::kill(static_cast<pid_t>(pid), 0) == 0) {
                 if (error != nullptr) *error = "container " + id + " is still running (kill " + std::to_string(pid) + ")";
                 return false;
             }
+#else
+            (void)pid;
+            (void)status;
+#endif
         } catch (const std::exception&) {
         }
     }
@@ -533,6 +541,11 @@ constexpr std::uint32_t kSeccompArch = AUDIT_ARCH_AARCH64;
 // loading, kexec/reboot, host identity, tracing another process, namespaces and
 // keyrings of our own, and interfaces with a history of privilege bugs.
 std::vector<int> denied_syscalls() {
+#if !defined(__x86_64__)
+    // The list below is x86_64's; other architectures get no filter rather than
+    // a wrong one (install_seccomp reports that).
+    return {};
+#else
     std::vector<int> denied = {
         __NR_mount,        __NR_umount2,       __NR_pivot_root,     __NR_chroot,
         __NR_reboot,       __NR_kexec_load,    __NR_init_module,    __NR_finit_module,
@@ -565,10 +578,11 @@ std::vector<int> denied_syscalls() {
     denied.push_back(__NR_fspick);
 #endif
     return denied;
+#endif  // __x86_64__
 }
 
 bool install_seccomp(std::string* error) {
-#if !defined(__x86_64__) && !defined(__aarch64__)
+#if !defined(__x86_64__)
     *error = "no seccomp syscall table for this architecture";
     return false;
 #else

@@ -3,9 +3,7 @@
 #include "vic.hpp"
 
 #include <fcntl.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
@@ -15,6 +13,7 @@
 #include <ctime>
 #include <limits>
 
+#include "plat.hpp"
 #include "sha256.hpp"
 
 namespace vic {
@@ -67,7 +66,7 @@ bool ends_with_ci(const std::string& s, const std::string& suffix) {
 std::string iso8601_now() {
     std::time_t t = std::time(nullptr);
     std::tm tm{};
-    gmtime_r(&t, &tm);
+    plat::utc_time(t, &tm);
     char buf[32];
     std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tm);
     return buf;
@@ -501,7 +500,7 @@ WriteResult VicWriter::finish() {
     std::fflush(file_);
     if (std::ferror(file_)) throw VicError("failed writing .vic header");
 
-    if (ftruncate(fileno(file_), static_cast<off_t>(file_size)) != 0) {
+    if (!plat::truncate_stream(file_, file_size)) {
         throw VicError("failed to size .vic file: " + std::string(std::strerror(errno)));
     }
     std::fclose(file_);
@@ -525,23 +524,22 @@ std::unique_ptr<VicModel> VicModel::open(const std::string& path, const OpenOpti
     model->path_ = path;
     model->fused_gemv_ = opts.fused_gemv;
 
-    model->fd_ = ::open(path.c_str(), O_RDONLY);
+    model->fd_ = plat::open_read(path.c_str());
     if (model->fd_ < 0) throw VicError("cannot open '" + path + "': " + std::strerror(errno));
-    struct stat st{};
-    if (fstat(model->fd_, &st) != 0) throw VicError("cannot stat '" + path + "'");
-    model->file_size_ = static_cast<std::uint64_t>(st.st_size);
+    if (!plat::fd_size(model->fd_, &model->file_size_)) throw VicError("cannot stat '" + path + "'");
     if (model->file_size_ < kPreambleSize) {
         throw NotAVicModelError("'" + path + "' is too small to be a .vic model");
     }
-    model->map_size_ = static_cast<std::size_t>(st.st_size);
-    void* mapped = mmap(nullptr, model->map_size_, PROT_READ, MAP_PRIVATE, model->fd_, 0);
-    if (mapped == MAP_FAILED) {
-        ::close(model->fd_);
+    model->map_size_ = static_cast<std::size_t>(model->file_size_);
+    plat::Mapping mapping;
+    if (!plat::map_read_only(model->fd_, model->map_size_, &mapping)) {
+        plat::close_fd(model->fd_);
         model->fd_ = -1;
-        throw VicError("cannot mmap '" + path + "'");
+        throw VicError("cannot map '" + path + "'");
     }
-    model->map_ = static_cast<const std::uint8_t*>(mapped);
-    ::close(model->fd_);
+    model->map_ = mapping.data;
+    model->map_handle_ = mapping.handle;
+    plat::close_fd(model->fd_);
     model->fd_ = -1;
 
     const std::uint8_t* p = model->map_;
@@ -692,8 +690,11 @@ std::unique_ptr<VicModel> VicModel::open(const std::string& path, const OpenOpti
 }
 
 VicModel::~VicModel() {
-    if (map_ != nullptr) munmap(const_cast<std::uint8_t*>(map_), map_size_);
-    if (fd_ >= 0) ::close(fd_);
+    if (map_ != nullptr) {
+        plat::Mapping mapping{map_, map_size_, map_handle_};
+        plat::unmap(mapping);
+    }
+    plat::close_fd(fd_);
 }
 
 const TensorEntry* VicModel::find(const std::string& name) const {

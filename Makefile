@@ -1,10 +1,17 @@
 CXX ?= g++
 # ARCH=-march=native tunes the binary for this machine; `make ARCH=` builds a portable binary.
 ARCH ?= -march=native
+# OPENMP=0 drops -fopenmp (no libomp on the machine); the loops still run, serially.
+OPENMP ?= 1
+# EXTRA_CXXFLAGS / EXTRA_LDFLAGS carry toolchain-specific flags (libomp paths,
+# static linking) without replacing the defaults.
+OMPFLAGS := $(if $(filter 0,$(OPENMP)),,-fopenmp)
 CXXFLAGS ?= -std=c++17 -O3 $(ARCH) -Wall -Wextra -Isrc
-LDFLAGS ?= -fopenmp -ldl
+LDFLAGS ?= $(OMPFLAGS) -ldl
 VIC_ARCH ?= $(ARCH)
-CXXFLAGS += -fopenmp -MMD -MP -DVIC_ARCH="\"$(VIC_ARCH)\""
+CXXFLAGS += $(OMPFLAGS) -MMD -MP -DVIC_ARCH="\"$(VIC_ARCH)\""
+CXXFLAGS += $(EXTRA_CXXFLAGS)
+LDFLAGS += $(EXTRA_LDFLAGS)
 
 # AX_GPU=1 builds the OpenCL backend (needs an OpenCL driver at runtime).
 # macOS always builds the Metal backend: system frameworks only, no vendored code.
@@ -12,6 +19,13 @@ AX_GPU ?= 0
 ifeq ($(AX_GPU),1)
 CXXFLAGS += -DVIC_AX_OPENCL
 LDFLAGS += -ldl
+endif
+
+# Windows (MinGW-w64 cross build): static runtime, Winsock for the HTTP layer,
+# no -ldl. `make CXX=x86_64-w64-mingw32-g++ ARCH=`
+ifneq (,$(findstring mingw,$(CXX)))
+CXXFLAGS += -DVIC_WINDOWS
+LDFLAGS := -fopenmp -static -static-libgcc -static-libstdc++ -lws2_32
 endif
 
 METAL_OBJ :=
@@ -22,7 +36,7 @@ LDFLAGS += -framework Metal -framework Foundation
 endif
 
 BUILD ?= build
-LIB_SRC := src/json.cpp src/sha256.cpp src/vic.cpp src/tokenizer.cpp src/model.cpp src/convert.cpp \
+LIB_SRC := src/json.cpp src/sha256.cpp src/plat.cpp src/vic.cpp src/tokenizer.cpp src/model.cpp src/convert.cpp \
            src/ax/ax.cpp src/ax/kernels.cpp src/ax/ax_gpu.cpp src/ax/ax_npu.cpp src/ax/devices.cpp \
            src/agents.cpp src/apikeys.cpp src/gallery.cpp src/http.cpp src/studio.cpp src/studio_agents.cpp src/studio_gallery.cpp src/ui_assets.cpp src/box/box.cpp
 LIB_OBJ := $(LIB_SRC:src/%.cpp=$(BUILD)/%.o)

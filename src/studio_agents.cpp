@@ -9,7 +9,8 @@
 #include <iterator>
 #include <thread>
 
-#include <unistd.h>
+#include "plat.hpp"
+
 
 #include "studio.hpp"
 
@@ -119,7 +120,7 @@ void Studio::api_agents(const http::Request& req, http::Response& res) {
             json::Value out = json::Value::object_of();
             out.set("agents", std::move(list));
             out.set("home", json::Value::string_of(agents_.dir()));
-            out.set("root", json::Value::boolean_of(::geteuid() == 0));
+            out.set("root", json::Value::boolean_of(plat::effective_uid() == 0));
             out.set("audit", json::Value::string_of(audit_.path()));
             send_json(res, 200, out);
             return;

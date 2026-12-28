@@ -4,7 +4,14 @@
 //   *_f32 : dequantise the group to floats and dot with fp32 activations
 //   *_int8: quantise activations to int8 per group (W8A8) and use integer
 //           dot products (vpmaddubsw on AVX2, vpdpbusd on AVX-512 VNNI)
+// The AVX2 / AVX-512 tiers are x86-only; other targets build the scalar tier
+// (and, on a Mac, Metal for the heavy matmuls).
+#if defined(__x86_64__) || defined(_M_X64)
+#define VIC_AX_X86 1
 #include <immintrin.h>
+#else
+#define VIC_AX_X86 0
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -290,6 +297,7 @@ const Kernels& scalar_kernels() {
     return k;
 }
 
+#if VIC_AX_X86
 namespace {
 
 // ---------------------------------------------------------------- AVX2
@@ -766,8 +774,12 @@ AX_AVX2 void gemm_q4_int8_avx2(const std::uint8_t* q, const std::uint16_t* scale
 }
 
 }  // namespace
+#endif  // VIC_AX_X86
 
 const Kernels& avx2_kernels() {
+#if !VIC_AX_X86
+    return scalar_kernels();
+#else
     static const Kernels k{"avx2", Isa::Avx2, true,
                            gemv_f32_avx2,       gemv_q4_f32_avx2,  gemv_q8_f32_avx2,
                            gemv_q4_int8_avx2,   gemv_q8_int8_avx2,  gemm_q4_int8_avx2,
@@ -776,9 +788,11 @@ const Kernels& avx2_kernels() {
                            dot_f32_avx2, axpy_f32_avx2, dequant_f16_avx2,
                            dequant_q8_avx2, dequant_q4_avx2};
     return k;
+#endif
 }
 
 
+#if VIC_AX_X86
 namespace {
 
 // ---------------------------------------------------------------- AVX-512
@@ -1349,8 +1363,12 @@ AX_AVX512 void dequant_q8_avx512(const std::int8_t* q, const std::uint16_t* scal
 }
 
 }  // namespace
+#endif  // VIC_AX_X86
 
 const Kernels& avx512_kernels() {
+#if !VIC_AX_X86
+    return scalar_kernels();
+#else
     static const Kernels k{"avx512", Isa::Avx512, false,
                            gemv_f32_avx512,   gemv_q4_f32_avx2, gemv_q8_f32_avx2,
                            nullptr,           nullptr,           nullptr,
@@ -1359,9 +1377,13 @@ const Kernels& avx512_kernels() {
                            dot_f32_avx512, axpy_f32_avx512, dequant_f16_avx512,
                            dequant_q8_avx512, dequant_q4_avx2};
     return k;
+#endif
 }
 
 const Kernels& vnni_kernels() {
+#if !VIC_AX_X86
+    return scalar_kernels();
+#else
     static const Kernels k{"avx512-vnni", Isa::Avx512Vnni, true,
                            gemv_f32_avx512,   gemv_q4_f32_avx2,  gemv_q8_f32_avx2,
                            gemv_q4_int8_vnni, gemv_q8_int8_vnni, gemm_q4_int8_vnni,
@@ -1370,6 +1392,7 @@ const Kernels& vnni_kernels() {
                            dot_f32_avx512, axpy_f32_avx512, dequant_f16_avx512,
                            dequant_q8_avx512, dequant_q4_avx2};
     return k;
+#endif
 }
 
 }  // namespace vic::ax

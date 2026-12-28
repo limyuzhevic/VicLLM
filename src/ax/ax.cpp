@@ -89,6 +89,7 @@ CpuFeatures detect_cpu() {
     f.model = read_cpu_model();
     f.logical_cores = static_cast<int>(std::thread::hardware_concurrency());
     if (f.logical_cores <= 0) f.logical_cores = 1;
+#if defined(__x86_64__) || defined(_M_X64)
     __builtin_cpu_init();
     f.avx2 = __builtin_cpu_supports("avx2");
     f.fma = __builtin_cpu_supports("fma");
@@ -97,6 +98,7 @@ CpuFeatures detect_cpu() {
     f.avx512vl = __builtin_cpu_supports("avx512vl");
     f.avx512vnni = __builtin_cpu_supports("avx512vnni");
     f.avx512bf16 = __builtin_cpu_supports("avx512bf16");
+#endif
     return f;
 }
 
@@ -396,8 +398,12 @@ const CpuFeatures& cpu() {
 }
 
 const std::vector<const Kernels*>& all_kernels() {
+#if defined(__x86_64__) || defined(_M_X64)
     static const std::vector<const Kernels*> list{&scalar_kernels(), &avx2_kernels(), &avx512_kernels(),
                                                   &vnni_kernels()};
+#else
+    static const std::vector<const Kernels*> list{&scalar_kernels()};
+#endif
     return list;
 }
 

@@ -1,0 +1,198 @@
+name: release
+
+# Builds the `vic` binary on every supported platform, runs its test suite and
+# attaches the archives to a GitHub release when a v* tag is pushed.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Create a release from the artifacts"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        # ARCH= builds the portable baseline: a release must not assume the
+        # AVX-512 of the machine that produced it.
+        run: make -j"$(nproc)" ARCH= BUILD=build
+      - name: test
+        run: make -j"$(nproc)" ARCH= BUILD=build build/tests && ./build/tests
+      - name: package
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          out="vic-${version}-linux-x86_64"
+          mkdir -p "dist/${out}/docs"
+          cp build/vic "dist/${out}/"
+          cp README.md "dist/${out}/"
+          cp docs/*.md "dist/${out}/docs/"
+          tar -C dist -czf "dist/${out}.tar.gz" "${out}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  linux-aarch64:
+    # GitHub's native arm64 runner: same glibc generation as the x86 baseline.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        run: make -j"$(nproc)" ARCH= BUILD=build
+      - name: test
+        run: make -j"$(nproc)" ARCH= BUILD=build build/tests && ./build/tests
+      - name: package
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          out="vic-${version}-linux-aarch64"
+          mkdir -p "dist/${out}/docs"
+          cp build/vic "dist/${out}/"
+          cp README.md "dist/${out}/"
+          cp docs/*.md "dist/${out}/docs/"
+          tar -C dist -czf "dist/${out}.tar.gz" "${out}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-aarch64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install libomp
+        run: brew install libomp
+      - name: build
+        # Apple clang ships no OpenMP; Homebrew's libomp is the drop-in.
+        run: |
+          set -euo pipefail
+          omp="$(brew --prefix libomp)"
+          make -j"$(sysctl -n hw.ncpu)" ARCH= BUILD=build \
+            EXTRA_CXXFLAGS="-Xpreprocessor -fopenmp -I${omp}/include -mmacosx-version-min=11.0" \
+            EXTRA_LDFLAGS="-L${omp}/lib -lomp -mmacosx-version-min=11.0"
+      - name: test
+        run: |
+          set -euo pipefail
+          omp="$(brew --prefix libomp)"
+          make -j"$(sysctl -n hw.ncpu)" ARCH= BUILD=build build/tests \
+            EXTRA_CXXFLAGS="-Xpreprocessor -fopenmp -I${omp}/include" \
+            EXTRA_LDFLAGS="-L${omp}/lib -lomp"
+          ./build/tests
+      - name: package
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          out="vic-${version}-macos-arm64"
+          mkdir -p "dist/${out}/docs"
+          cp build/vic "dist/${out}/"
+          cp README.md "dist/${out}/"
+          cp docs/*.md "dist/${out}/docs/"
+          tar -C dist -czf "dist/${out}.tar.gz" "${out}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  macos-x86_64:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: install libomp
+        run: brew install libomp
+      - name: build
+        run: |
+          set -euo pipefail
+          omp="$(brew --prefix libomp)"
+          make -j"$(sysctl -n hw.ncpu)" ARCH= BUILD=build \
+            EXTRA_CXXFLAGS="-Xpreprocessor -fopenmp -I${omp}/include -mmacosx-version-min=11.0" \
+            EXTRA_LDFLAGS="-L${omp}/lib -lomp -mmacosx-version-min=11.0"
+      - name: test
+        run: |
+          set -euo pipefail
+          omp="$(brew --prefix libomp)"
+          make -j"$(sysctl -n hw.ncpu)" ARCH= BUILD=build build/tests \
+            EXTRA_CXXFLAGS="-Xpreprocessor -fopenmp -I${omp}/include" \
+            EXTRA_LDFLAGS="-L${omp}/lib -lomp"
+          ./build/tests
+      - name: package
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          out="vic-${version}-macos-x86_64"
+          mkdir -p "dist/${out}/docs"
+          cp build/vic "dist/${out}/"
+          cp README.md "dist/${out}/"
+          cp docs/*.md "dist/${out}/docs/"
+          tar -C dist -czf "dist/${out}.tar.gz" "${out}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  windows-x86_64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: install toolchain
+        run: choco install -y --no-progress mingw make
+      - name: build
+        run: make -j4 ARCH= BUILD=build-win
+      - name: test
+        run: make -j4 ARCH= BUILD=build-win build-win/tests && ./build-win/tests.exe
+      - name: package
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          out="vic-${version}-windows-x86_64"
+          mkdir -p "dist/${out}/docs"
+          cp build-win/vic.exe "dist/${out}/"
+          cp README.md "dist/${out}/"
+          cp docs/*.md "dist/${out}/docs/"
+          cd dist && 7z a "${out}.zip" "${out}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: [linux-x86_64, linux-aarch64, macos-arm64, macos-x86_64, windows-x86_64]
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', github.run_number) }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Vickie $TAG" --generate-notes
+          fi

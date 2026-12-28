@@ -329,6 +329,16 @@ read the file can write a loader for it. If you need confidentiality or
 non-repudiation, that is a future format layer (encryption + public-key
 signatures), not something v1 pretends to give you.
 
+## Install
+
+Prebuilt binaries are attached to every release: Linux x86-64, Linux arm64,
+macOS arm64, macOS x86-64 and Windows x86-64. Nothing to install, no runtime to
+download: unpack and run `vic`.
+
+```bash
+tar -xzf vic-0.1.0-linux-x86_64.tar.gz && ./vic-0.1.0-linux-x86_64/vic
+```
+
 ## Build
 
 ```bash
@@ -337,12 +347,25 @@ make ARCH=          # portable binary (no -march)
 make test
 ```
 
-Requirements: a C++17 compiler, OpenMP runtime (`libgomp`), POSIX. No third
-party libraries.
+Requirements: a C++17 compiler, an OpenMP runtime (`libgomp`, or `libomp` on
+macOS) and the system C library. No third party libraries.
+
+Platforms: Linux (x86-64, arm64), macOS (arm64, x86-64) and Windows (x86-64,
+MinGW-w64). The SIMD tiers are x86-only, so arm64 runs the scalar tier plus,
+on macOS, Metal. `vic box` (namespaces, cgroups, seccomp) works on Linux only;
+elsewhere it reports that it needs Linux instead of half-running. On Windows
+the OpenCL backend is not built.
+
+```bash
+make OPENMP=0                          # no libomp on this machine
+make CXX=x86_64-w64-mingw32-g++ ARCH=  # Windows cross build -> build/vic.exe
+make CXX=aarch64-linux-gnu-g++ ARCH= EXTRA_LDFLAGS=-static BUILD=build-arm64
+```
 
 ## Project layout
 
 ```
+src/plat.*         the OS services we need: mmap, dlopen, subprocess, UTC time
 src/json.*         minimal JSON parser/serialiser
 src/sha256.*       SHA-256, HMAC-SHA256, CRC32
 src/vic.*          container writer/reader, quantiser, fused GEMV
@@ -379,8 +402,9 @@ docs/API.md        the OpenAI-compatible API and its keys
 5. **Sharded `.vic`** and streaming conversion for 7B+ checkpoints.
 6. **More architectures**: Qwen2 biases, MoE, sliding-window attention.
 7. **Public-key signatures and optional encryption** for distribution.
-8. **A Windows build**: the UI already speaks Winsock, but `mmap`, `dlopen` and
-   `/proc` need shims before `vic ui` runs on Windows. macOS and Linux are fine.
+8. ~~**A Windows build**~~ - done: `src/plat.*` carries the `mmap`/`dlopen`
+   (`MapViewOfFile`/`LoadLibrary`) shims and `vic box` reports that it needs
+   Linux. Released binaries are built by `.github/workflows/release.yml`.
 9. **Backends**: Metal/CUDA/Vulkan kernels behind the same Vic-AX interface. The
    NPU plugin ABI v2 (`vic-npu-*.so`, int8 weights, capability mask, validated
    before use) is ready for hardware; an async queue is the next ABI step.

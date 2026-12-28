@@ -8,11 +8,9 @@
 #include <fstream>
 #include <iterator>
 
-#include <fcntl.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include "arch.hpp"
+#include "plat.hpp"
 #include "json.hpp"
 
 namespace vic {
@@ -26,11 +24,11 @@ std::string read_text(const std::string& path) {
     return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
-const char* find_curl() {
-    for (const char* candidate : {"/usr/local/bin/curl", "/usr/bin/curl", "/bin/curl"}) {
-        if (::access(candidate, X_OK) == 0) return candidate;
+std::string find_curl() {
+    for (const std::string& candidate : plat::curl_candidates()) {
+        if (plat::is_executable(candidate.c_str())) return candidate;
     }
-    return nullptr;
+    return std::string();
 }
 
 // curl, argv form, no shell. `fail_on_http` turns a 404 into an error instead of
@@ -43,8 +41,8 @@ struct CurlResult {
 CurlResult run_curl(const std::string& url, const std::string& dest, long long max_bytes, int timeout_seconds,
                     const std::string& auth = std::string()) {
     CurlResult result;
-    const char* curl = find_curl();
-    if (curl == nullptr) {
+    const std::string curl = find_curl();
+    if (curl.empty()) {
         result.error = "downloading needs curl installed";
         return result;
     }
@@ -52,35 +50,17 @@ CurlResult run_curl(const std::string& url, const std::string& dest, long long m
     const std::string bearer = "Authorization: Bearer " + auth;
     const std::string max_time = std::to_string(timeout_seconds);
     const std::string tmp = dest + ".part";
-    const pid_t pid = ::fork();
-    if (pid == 0) {
-        const int devnull = ::open("/dev/null", O_WRONLY);
-        if (devnull >= 0) ::dup2(devnull, STDERR_FILENO);
-        const char* argv[] = {curl,
-                              "-sS",
-                              "-L",
-                              "--fail",
-                              "--retry",
-                              "2",
-                              "--max-time",
-                              max_time.c_str(),
-                              "--max-filesize",
-                              max_size.c_str(),
-                              "-H",
-                              "User-Agent: vic-studio/1.0",
-                              auth.empty() ? "-sS" : "-H",
-                              auth.empty() ? "-sS" : bearer.c_str(),
-                              "-o",
-                              tmp.c_str(),
-                              url.c_str(),
-                              nullptr};
-        ::execv(curl, const_cast<char* const*>(argv));
-        ::_exit(127);
+    std::vector<std::string> argv = {curl,          "-sS",  "-L", "--fail", "--retry", "2", "--max-time", max_time,
+                                     "--max-filesize", max_size, "-H", "User-Agent: vic-studio/1.0"};
+    if (!auth.empty()) {
+        argv.push_back("-H");
+        argv.push_back(bearer);
     }
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    result.status = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    argv.push_back("-o");
+    argv.push_back(tmp);
+    argv.push_back(url);
+    const plat::ProcResult proc = plat::run_process(argv, false);
+    result.status = proc.status;
     if (result.status != 0) {
         std::error_code ec;
         fs::remove(tmp, ec);

@@ -21,6 +21,9 @@ make            # build/vic, -O3 -march=native -fopenmp
 make ARCH=      # portable binary
 make test       # build/tests, must stay green (9227 checks unprivileged)
 make AX_GPU=1   # adds the OpenCL GPU provider (dlopen at runtime)
+make OPENMP=0   # no libomp on this machine
+make CXX=x86_64-w64-mingw32-g++ ARCH= BUILD=build-win            # Windows cross build
+make CXX=aarch64-linux-gnu-g++ ARCH= BUILD=build-arm64 EXTRA_LDFLAGS=-static
 make assets     # web/* -> src/ui_assets.cpp (python3), needed after UI edits
 make clean
 ```
@@ -35,6 +38,7 @@ determinism, context overflow.
 
 | file | role |
 |------|------|
+| `src/plat.*` | the OS services the runtime needs: mmap (`MapViewOfFile`), dlopen (`LoadLibrary`), a subprocess runner, UTC time - the only `#ifdef _WIN32` layer |
 | `src/json.*` | JSON parser/serialiser; compact dump is the canonical form used for hashing and signatures |
 | `src/sha256.*` | SHA-256, HMAC-SHA256, CRC32 |
 | `src/vic.*` | preamble/dir codec, writer, mmap reader, quantiser, weight cache, fused GEMV |
@@ -58,6 +62,7 @@ determinism, context overflow.
 | `bench/run_phase2.sh` | prefill matrix, cross-tier and KV sweeps -> `bench/results/` |
 | `bench/run_kv_quality.sh` | KV mode/group perplexity sweep on a fixed corpus |
 | `bench/run_arch_matrix.sh` | builds+tests portable / x86-64-v2 / v3 / native binaries |
+| `.github/workflows/release.yml` | builds + tests every platform, attaches the archives to a `v*` release |
 
 ## Invariants that are easy to break
 
@@ -83,6 +88,14 @@ determinism, context overflow.
   on synthetic q4/q8/f32/RMSNorm data and compare with the scalar kernel. Never
   select a tier without validation; a kernel bug must degrade to scalar, not to
   wrong numbers.
+* **The SIMD tiers are x86-only** (`VIC_AX_X86` in `kernels.cpp`): on arm64
+  `all_kernels()` lists the scalar tier only and `cpu_supports` never claims an
+  AVX tier - do not "fix" a missing ARM build by unguarding `immintrin.h`.
+  `denied_syscalls()` in `box.cpp` is the x86_64 seccomp table; other
+  architectures get no filter and say so.
+* **Everything POSIX goes through `src/plat.*`**: `mmap`, `dlopen`,
+  `fork`/`execv`, `geteuid`, `gmtime_r`. New code that reaches for `unistd.h`
+  directly is what breaks the Windows build.
 * **The GPU is optional and validated**: `gpu_*` entry points return `false`
   unless `verify_backend()` compared all five kernels with the CPU; keep that
   gate. On macOS the Metal provider is compiled in by `uname -s`, on Linux it

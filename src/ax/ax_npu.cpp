@@ -15,13 +15,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
-#include <dlfcn.h>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "ax/ax.hpp"
+#include "plat.hpp"
 #include "vic.hpp"
 
 namespace vic::ax {
@@ -250,18 +250,18 @@ bool validate_backend(NpuBackend& b, std::string* reason) {
 // --- plugin discovery ------------------------------------------------------
 
 void add_plugin(const std::string& path) {
-    void* lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* lib = plat::open_library(path.c_str());
     Entry e;
     e.lib = lib;
     e.backend.source = path;
     if (lib == nullptr) {
         e.backend.name = "plugin:" + path;
-        e.backend.reason = std::string("dlopen failed: ") + dlerror();
+        e.backend.reason = "cannot load plugin: " + plat::library_error();
         entries().push_back(e);
         return;
     }
     // Prefer the v2 descriptor; fall back to v1 so old plugins keep working.
-    auto query2 = reinterpret_cast<QueryFnV2>(dlsym(lib, "vic_npu_query_v2"));
+    auto query2 = reinterpret_cast<QueryFnV2>(plat::library_symbol(lib, "vic_npu_query_v2"));
     if (query2 != nullptr) {
         const vic_npu_backend_v2* abi = query2();
         if (abi == nullptr || abi->abi_version != kNpuAbiVersionV2) {
@@ -285,7 +285,7 @@ void add_plugin(const std::string& path) {
         entries().push_back(e);
         return;
     }
-    auto query = reinterpret_cast<QueryFn>(dlsym(lib, "vic_npu_query"));
+    auto query = reinterpret_cast<QueryFn>(plat::library_symbol(lib, "vic_npu_query"));
     if (query == nullptr) {
         e.backend.name = "plugin:" + path;
         e.backend.reason = "no vic_npu_query_v2 or vic_npu_query symbol";
