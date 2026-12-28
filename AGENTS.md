@@ -98,6 +98,12 @@ determinism, context overflow.
   on synthetic q4/q8/f32/RMSNorm data and compare with the scalar kernel. Never
   select a tier without validation; a kernel bug must degrade to scalar, not to
   wrong numbers.
+* **OpenMP inside a target-attributed kernel is clang-hostile**: clang outlines
+  the loop into a plain helper without the target attribute and rejects the
+  vector code ("changes the ABI"). Row-parallel kernels therefore use the plain
+  `ax_rows(rows, row_fn, args...)` driver in `kernels.cpp`; `AX_PAR` is only for
+  functions without a target attribute (scalar, NEON) and `AX_PAR_ISA` degrades
+  to serial under clang. Do not move a `#pragma omp` back into an AVX kernel.
 * **SIMD tiers are selected by architecture macro, not by unguarding includes**:
   `VIC_AX_X86` guards `<immintrin.h>` and the AVX2/AVX-512/VNNI tiers,
   `VIC_AX_NEON` guards `<arm_neon.h>` and the `neon` tier. On x86 `all_kernels()`

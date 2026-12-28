@@ -1,3 +1,9 @@
+// Darwin hides POSIX declarations such as kill(2) in a strict -std=c++17 build
+// unless the extended namespace is requested before any system header.
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
+
 #include "box/box.hpp"
 
 #include <algorithm>

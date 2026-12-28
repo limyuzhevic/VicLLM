@@ -138,6 +138,12 @@ Tiers, from slowest to fastest:
 | `avx512-vnni` | 512-bit `vpdpbusd` int8 dot products, two quantisation groups per instruction |
 | `neon` | AArch64 baseline: 4-wide FMA f32 GEMV/GEMM, `vmull`/`vmlal` int8 dots, vectorised RMSNorm and KV dequant |
 
+Decode kernels are parallelised by a plain row driver that calls an
+ISA-attributed row kernel, which is the only form clang accepts (its OpenMP
+outlining drops the target attribute). On clang x86 builds — Intel Macs — the
+decode GEMVs are threaded but the prefill GEMMs run on one core; GCC builds and
+every arm64 build thread both.
+
 The engine detects CPU features with `__builtin_cpu_supports`, then **runs each
 candidate tier on synthetic data and compares it with the scalar reference
 before trusting it**. A mis-detected CPU, a broken kernel or a bad driver makes

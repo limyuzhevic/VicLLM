@@ -35,6 +35,27 @@
 #define AX_PAR
 #endif
 
+// Same, but for loops inside a function that carries a target attribute. clang
+// outlines the loop into a plain helper and does not carry the attribute over,
+// so the vector code inside the outlined region is rejected ("changes the ABI").
+// GCC has no such problem. Kernels whose parallel loop is the row loop use the
+// ax_rows() driver below instead and stay threaded everywhere.
+#if defined(_OPENMP) && !defined(__clang__)
+#define AX_PAR_ISA _Pragma("omp parallel for schedule(static)")
+#else
+#define AX_PAR_ISA
+#endif
+
+// Row-parallel driver: a plain function, so clang can outline it, that calls an
+// attributed kernel once per row. Only scalars and pointers cross the call.
+template <typename Fn, typename... Args>
+inline void ax_rows(int rows, Fn fn, Args... args) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+    for (int i = 0; i < rows; ++i) fn(i, args...);
+}
+
 #define AX_AVX2 __attribute__((target("avx2,fma,f16c")))
 #define AX_AVX512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq")))
 #define AX_VNNI __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni")))
@@ -336,24 +357,37 @@ AX_AVX2 inline __m256i unpack_q4_32(__m128i packed) {
     return _mm256_set_m128i(b, a);
 }
 
-AX_AVX2 void gemv_f32_avx2(const float* w, const float* x, float* y, int out_dim, int in_dim) {
-    AX_PAR
-    for (int o = 0; o < out_dim; ++o) {
-        const float* wr = w + static_cast<std::size_t>(o) * in_dim;
-        __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
-        int k = 0;
-        for (; k + 31 < in_dim; k += 32) {
-            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k), _mm256_loadu_ps(x + k), a0);
-            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k + 8), _mm256_loadu_ps(x + k + 8), a1);
-            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k + 16), _mm256_loadu_ps(x + k + 16), a2);
-            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k + 24), _mm256_loadu_ps(x + k + 24), a3);
-        }
-        for (; k + 7 < in_dim; k += 8) a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k), _mm256_loadu_ps(x + k), a0);
-        __m256 acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
-        float sum = hsum256_ps(acc);
-        for (; k < in_dim; ++k) sum += wr[k] * x[k];
-        y[o] = sum;
+// Row kernels for the parallel drivers above; declared first so a driver can be
+// read next to the row it runs.
+AX_AVX2 void gemv_f32_row_avx2(int o, const float* w, const float* x, float* y, int in_dim);
+AX_AVX2 void gemv_q4_f32_row_avx2(int o, const std::uint8_t* q, const std::uint16_t* scales, const float* x,
+                                  float* y, int in_dim, int group, const float* sumx);
+AX_AVX2 void gemv_q8_f32_row_avx2(int o, const std::int8_t* q, const std::uint16_t* scales, const float* x,
+                                  float* y, int in_dim, int group);
+AX_AVX2 void gemv_q4_int8_row_avx2(int o, const std::uint8_t* q, const std::uint16_t* scales, float* y, int in_dim,
+                                   int group, const std::int8_t* xq, const float* sx, const std::int32_t* sq);
+AX_AVX2 void gemv_q8_int8_row_avx2(int o, const std::int8_t* q, const std::uint16_t* scales, float* y, int in_dim,
+                                   int group, const std::int8_t* xq, const float* sx);
+
+AX_AVX2 void gemv_f32_row_avx2(int o, const float* w, const float* x, float* y, int in_dim) {
+    const float* wr = w + static_cast<std::size_t>(o) * in_dim;
+    __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+    int k = 0;
+    for (; k + 31 < in_dim; k += 32) {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k), _mm256_loadu_ps(x + k), a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k + 8), _mm256_loadu_ps(x + k + 8), a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k + 16), _mm256_loadu_ps(x + k + 16), a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k + 24), _mm256_loadu_ps(x + k + 24), a3);
     }
+    for (; k + 7 < in_dim; k += 8) a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k), _mm256_loadu_ps(x + k), a0);
+    __m256 acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+    float sum = hsum256_ps(acc);
+    for (; k < in_dim; ++k) sum += wr[k] * x[k];
+    y[o] = sum;
+}
+
+AX_AVX2 void gemv_f32_avx2(const float* w, const float* x, float* y, int out_dim, int in_dim) {
+    ax_rows(out_dim, gemv_f32_row_avx2, w, x, y, in_dim);
 }
 
 AX_AVX2 void gemv_q4_f32_avx2(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y,
@@ -366,84 +400,88 @@ AX_AVX2 void gemv_q4_f32_avx2(const std::uint8_t* q, const std::uint16_t* scales
         for (int j = 0; j < group; ++j) s += xb[j];
         sumx[std::size_t(g)] = s;
     }
-    AX_PAR
-    for (int o = 0; o < out_dim; ++o) {
-        const std::uint8_t* qrow = q + static_cast<std::size_t>(o) * (in_dim / 2);
-        const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
-        __m256 acc = _mm256_setzero_ps();
-        float bias = 0.0f;
-        for (int g = 0; g < groups; ++g) {
-            __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qrow + g * (group / 2)));
-            __m256i w8 = unpack_q4_32(packed);
-            __m128i b0 = _mm256_castsi256_si128(w8);
-            __m128i b1 = _mm256_extracti128_si256(w8, 1);
-            __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b0));
-            __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(b0, 8)));
-            __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b1));
-            __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(b1, 8)));
-            const float* xb = x + g * group;
-            __m256 d = _mm256_mul_ps(f0, _mm256_loadu_ps(xb));
-            d = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xb + 8), d);
-            d = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xb + 16), d);
-            d = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xb + 24), d);
-            const float s = half_to_float(srow[g]);
-            acc = _mm256_fmadd_ps(d, _mm256_set1_ps(s), acc);
-            bias += s * sumx[std::size_t(g)];
-        }
-        y[o] = hsum256_ps(acc) - 8.0f * bias;
+    ax_rows(out_dim, gemv_q4_f32_row_avx2, q, scales, x, y, in_dim, group, sumx.data());
+}
+
+AX_AVX2 void gemv_q4_f32_row_avx2(int o, const std::uint8_t* q, const std::uint16_t* scales, const float* x,
+                                  float* y, int in_dim, int group, const float* sumx) {
+    const int groups = in_dim / group;
+    const std::uint8_t* qrow = q + static_cast<std::size_t>(o) * (in_dim / 2);
+    const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
+    __m256 acc = _mm256_setzero_ps();
+    float bias = 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qrow + g * (group / 2)));
+        __m256i w8 = unpack_q4_32(packed);
+        __m128i b0 = _mm256_castsi256_si128(w8);
+        __m128i b1 = _mm256_extracti128_si256(w8, 1);
+        __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b0));
+        __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(b0, 8)));
+        __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b1));
+        __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(b1, 8)));
+        const float* xb = x + g * group;
+        __m256 d = _mm256_mul_ps(f0, _mm256_loadu_ps(xb));
+        d = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xb + 8), d);
+        d = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xb + 16), d);
+        d = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xb + 24), d);
+        const float s = half_to_float(srow[g]);
+        acc = _mm256_fmadd_ps(d, _mm256_set1_ps(s), acc);
+        bias += s * sumx[std::size_t(g)];
     }
+    y[o] = hsum256_ps(acc) - 8.0f * bias;
 }
 
 AX_AVX2 void gemv_q8_f32_avx2(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y,
                               int out_dim, int in_dim, int group) {
-    const int groups = in_dim / group;
-    AX_PAR
-    for (int o = 0; o < out_dim; ++o) {
-        const std::int8_t* qrow = q + static_cast<std::size_t>(o) * in_dim;
-        const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
-        float total = 0.0f;
-        for (int g = 0; g < groups; ++g) {
-            const std::int8_t* qb = qrow + g * group;
-            __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qb));
-            __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qb + 16));
-            __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b0));
-            __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(b0, 8)));
-            __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b1));
-            __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(b1, 8)));
-            const float* xb = x + g * group;
-            __m256 d = _mm256_mul_ps(f0, _mm256_loadu_ps(xb));
-            d = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xb + 8), d);
-            d = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xb + 16), d);
-            d = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xb + 24), d);
-            total += hsum256_ps(d) * half_to_float(srow[g]);
-        }
-        y[o] = total;
-    }
+    ax_rows(out_dim, gemv_q8_f32_row_avx2, q, scales, x, y, in_dim, group);
 }
+
+AX_AVX2 void gemv_q8_f32_row_avx2(int o, const std::int8_t* q, const std::uint16_t* scales, const float* x,
+                                  float* y, int in_dim, int group) {
+    const int groups = in_dim / group;
+    const std::int8_t* qrow = q + static_cast<std::size_t>(o) * in_dim;
+    const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
+    float total = 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        const std::int8_t* qb = qrow + g * group;
+        __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qb));
+        __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qb + 16));
+        __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b0));
+        __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(b0, 8)));
+        __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b1));
+        __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(b1, 8)));
+        const float* xb = x + g * group;
+        __m256 d = _mm256_mul_ps(f0, _mm256_loadu_ps(xb));
+        d = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xb + 8), d);
+        d = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xb + 16), d);
+        d = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xb + 24), d);
+        total += hsum256_ps(d) * half_to_float(srow[g]);
+    }
+    y[o] = total;}
 
 AX_AVX2 void gemv_q4_int8_avx2(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y,
                                int out_dim, int in_dim, int group) {
     quantize_activations(x, 1, in_dim, group, g_act);
+    ax_rows(out_dim, gemv_q4_int8_row_avx2, q, scales, y, in_dim, group, g_act.q.data(), g_act.scale.data(),
+            g_act.sum.data());
+}
+
+AX_AVX2 void gemv_q4_int8_row_avx2(int o, const std::uint8_t* q, const std::uint16_t* scales, float* y, int in_dim,
+                                   int group, const std::int8_t* xq, const float* sx, const std::int32_t* sq) {
     const int groups = in_dim / group;
-    const std::int8_t* xq = g_act.q.data();
-    const float* sx = g_act.scale.data();
-    const std::int32_t* sq = g_act.sum.data();
     const __m256i ones = _mm256_set1_epi16(1);
-    AX_PAR
-    for (int o = 0; o < out_dim; ++o) {
-        const std::uint8_t* qrow = q + static_cast<std::size_t>(o) * (in_dim / 2);
-        const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
-        float total = 0.0f;
-        for (int g = 0; g < groups; ++g) {
-            __m256i w = unpack_q4_32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qrow + g * (group / 2))));
-            __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + g * group));
-            __m256i prod16 = _mm256_maddubs_epi16(w, xv);
-            __m256i prod32 = _mm256_madd_epi16(prod16, ones);
-            const std::int32_t acc = hsum256_epi32(prod32) - 8 * sq[g];
-            total += float(acc) * (half_to_float(srow[g]) * sx[g]);
-        }
-        y[o] = total;
+    const std::uint8_t* qrow = q + static_cast<std::size_t>(o) * (in_dim / 2);
+    const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
+    float total = 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        __m256i w = unpack_q4_32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qrow + g * (group / 2))));
+        __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + g * group));
+        __m256i prod16 = _mm256_maddubs_epi16(w, xv);
+        __m256i prod32 = _mm256_madd_epi16(prod16, ones);
+        const std::int32_t acc = hsum256_epi32(prod32) - 8 * sq[g];
+        total += float(acc) * (half_to_float(srow[g]) * sx[g]);
     }
+    y[o] = total;
 }
 
 AX_AVX2 void rmsnorm_avx2(const float* x, int tokens, int dim, float eps, const float* weight, float* out) {
@@ -472,7 +510,7 @@ AX_AVX2 void gemm_f32_avx2(const float* w, const float* x, float* y, int out_dim
     for (int t = 0; t < tokens; ++t) {
         const float* xt = x + static_cast<std::size_t>(t) * in_dim;
         float* yt = y + static_cast<std::size_t>(t) * ldy;
-        AX_PAR
+        AX_PAR_ISA
         for (int o = 0; o < out_dim; ++o) {
             const float* wr = w + static_cast<std::size_t>(o) * in_dim;
             __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
@@ -496,7 +534,7 @@ AX_AVX2 void gemm_f32_avx2(const float* w, const float* x, float* y, int out_dim
 // prompt is long enough that activation reuse pays for the extra registers.
 AX_AVX2 void gemm_f32_blocked_avx2(const float* w, const float* x, float* y, int out_dim, int in_dim, int tokens,
                                    int ldy) {
-    AX_PAR
+    AX_PAR_ISA
     for (int o = 0; o < out_dim; ++o) {
         const float* wr = w + static_cast<std::size_t>(o) * in_dim;
         int t = 0;
@@ -555,7 +593,7 @@ AX_AVX2 void gemm_q4_int8_wide_avx2(const std::uint8_t* q, const std::uint16_t* 
     const float* sx = g_act.scale.data();
     const std::int32_t* sq = g_act.sum.data();
     const __m256i ones = _mm256_set1_epi16(1);
-    AX_PAR
+    AX_PAR_ISA
     for (int o = 0; o < out_dim; ++o) {
         const std::uint8_t* qrow = q + static_cast<std::size_t>(o) * (in_dim / 2);
         const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
@@ -701,26 +739,25 @@ AX_AVX2 inline __m256i madd_q8_avx2(const __m256i w, const __m256i xv) {
 AX_AVX2 void gemv_q8_int8_avx2(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y,
                                int out_dim, int in_dim, int group) {
     quantize_activations(x, 1, in_dim, group, g_act);
+    ax_rows(out_dim, gemv_q8_int8_row_avx2, q, scales, y, in_dim, group, g_act.q.data(), g_act.scale.data());
+}
+
+AX_AVX2 void gemv_q8_int8_row_avx2(int o, const std::int8_t* q, const std::uint16_t* scales, float* y, int in_dim,
+                                   int group, const std::int8_t* xq, const float* sx) {
     const int groups = in_dim / group;
-    const std::int8_t* xq = g_act.q.data();
-    const float* sx = g_act.scale.data();
     const __m256i ones = _mm256_set1_epi16(1);
-    AX_PAR
-    for (int o = 0; o < out_dim; ++o) {
-        const std::int8_t* qrow = q + static_cast<std::size_t>(o) * in_dim;
-        const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
-        // Scale each group's int32 lanes into a vector accumulator so the row
-        // needs one horizontal sum instead of one per group.
-        __m256 total = _mm256_setzero_ps();
-        for (int g = 0; g < groups; ++g) {
-            const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qrow + g * group));
-            const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + g * group));
-            const __m256i prod32 = _mm256_madd_epi16(madd_q8_avx2(w, xv), ones);
-            total = _mm256_fmadd_ps(_mm256_cvtepi32_ps(prod32),
-                                    _mm256_set1_ps(half_to_float(srow[g]) * sx[g]), total);
-        }
-        y[o] = hsum256_ps(total);
+    const std::int8_t* qrow = q + static_cast<std::size_t>(o) * in_dim;
+    const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
+    // Scale each group's int32 lanes into a vector accumulator so the row
+    // needs one horizontal sum instead of one per group.
+    __m256 total = _mm256_setzero_ps();
+    for (int g = 0; g < groups; ++g) {
+        const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qrow + g * group));
+        const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + g * group));
+        const __m256i prod32 = _mm256_madd_epi16(madd_q8_avx2(w, xv), ones);
+        total = _mm256_fmadd_ps(_mm256_cvtepi32_ps(prod32), _mm256_set1_ps(half_to_float(srow[g]) * sx[g]), total);
     }
+    y[o] = hsum256_ps(total);
 }
 
 // One weight unpack feeds four prompt tokens, same blocking as the q4 kernel.
@@ -731,7 +768,7 @@ AX_AVX2 void gemm_q8_int8_avx2(const std::int8_t* q, const std::uint16_t* scales
     const std::int8_t* xq = g_act.q.data();
     const float* sx = g_act.scale.data();
     const __m256i ones = _mm256_set1_epi16(1);
-    AX_PAR
+    AX_PAR_ISA
     for (int o = 0; o < out_dim; ++o) {
         const std::int8_t* qrow = q + static_cast<std::size_t>(o) * in_dim;
         const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
@@ -804,7 +841,7 @@ namespace {
 
 // ---------------------------------------------------------------- AVX-512
 AX_AVX512 void gemv_f32_avx512(const float* w, const float* x, float* y, int out_dim, int in_dim) {
-    AX_PAR
+    AX_PAR_ISA
     for (int o = 0; o < out_dim; ++o) {
         const float* wr = w + static_cast<std::size_t>(o) * in_dim;
         __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
@@ -848,7 +885,7 @@ AX_AVX512 void gemm_f32_avx512(const float* w, const float* x, float* y, int out
     for (int t = 0; t < tokens; ++t) {
         const float* xt = x + static_cast<std::size_t>(t) * in_dim;
         float* yt = y + static_cast<std::size_t>(t) * ldy;
-        AX_PAR
+        AX_PAR_ISA
         for (int o = 0; o < out_dim; ++o) {
             const float* wr = w + static_cast<std::size_t>(o) * in_dim;
             __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
@@ -869,7 +906,7 @@ AX_AVX512 void gemm_f32_avx512(const float* w, const float* x, float* y, int out
 
 AX_AVX512 void gemm_f32_blocked_avx512(const float* w, const float* x, float* y, int out_dim, int in_dim,
                                        int tokens, int ldy) {
-    AX_PAR
+    AX_PAR_ISA
     for (int o = 0; o < out_dim; ++o) {
         const float* wr = w + static_cast<std::size_t>(o) * in_dim;
         int t = 0;
@@ -948,7 +985,7 @@ AX_VNNI void gemv_q4_int8_vnni(const std::uint8_t* q, const std::uint16_t* scale
     const std::int8_t* xq = g_act.q.data();
     const float* sx = g_act.scale.data();
     const std::int32_t* sq = g_act.sum.data();
-    AX_PAR
+    AX_PAR_ISA
     for (int o = 0; o < out_dim; ++o) {
         const std::uint8_t* qrow = q + static_cast<std::size_t>(o) * (in_dim / 2);
         const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
@@ -999,7 +1036,7 @@ AX_VNNI void gemv_q8_int8_vnni(const std::int8_t* q, const std::uint16_t* scales
     const float* sx = g_act.scale.data();
     const std::int32_t* sq = g_act.sum.data();
     const __m512i sign_bit = _mm512_set1_epi8(static_cast<char>(0x80));
-    AX_PAR
+    AX_PAR_ISA
     for (int o = 0; o < out_dim; ++o) {
         const std::int8_t* qrow = q + static_cast<std::size_t>(o) * in_dim;
         const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
@@ -1039,7 +1076,7 @@ AX_VNNI void gemm_q4_int8_vnni(const std::uint8_t* q, const std::uint16_t* scale
     const std::int8_t* xq = g_act.q.data();
     const float* sx = g_act.scale.data();
     const std::int32_t* sq = g_act.sum.data();
-    AX_PAR
+    AX_PAR_ISA
     for (int o = 0; o < out_dim; ++o) {
         const std::uint8_t* qrow = q + static_cast<std::size_t>(o) * (in_dim / 2);
         const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
@@ -1067,7 +1104,7 @@ AX_VNNI void gemm_q8_int8_vnni(const std::int8_t* q, const std::uint16_t* scales
     const float* sx = g_act.scale.data();
     const std::int32_t* sq = g_act.sum.data();
     const __m256i sign_bit = _mm256_set1_epi8(static_cast<char>(0x80));
-    AX_PAR
+    AX_PAR_ISA
     for (int o = 0; o < out_dim; ++o) {
         const std::int8_t* qrow = q + static_cast<std::size_t>(o) * in_dim;
         const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
@@ -1126,7 +1163,7 @@ AX_VNNI void gemm_q4_int8_wide_vnni(const std::uint8_t* q, const std::uint16_t* 
     const float* sx = g_act.scale.data();
     const std::int32_t* sq = g_act.sum.data();
     const int gp = groups & ~1;
-    AX_PAR
+    AX_PAR_ISA
     for (int o = 0; o < out_dim; ++o) {
         const std::uint8_t* qrow = q + static_cast<std::size_t>(o) * (in_dim / 2);
         const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
@@ -1229,7 +1266,7 @@ AX_VNNI void gemm_q8_int8_wide_vnni(const std::int8_t* q, const std::uint16_t* s
     const std::int32_t* sq = g_act.sum.data();
     const __m512i sign_bit = _mm512_set1_epi8(static_cast<char>(0x80));
     const int gp = groups & ~1;
-    AX_PAR
+    AX_PAR_ISA
     for (int o = 0; o < out_dim; ++o) {
         const std::int8_t* qrow = q + static_cast<std::size_t>(o) * in_dim;
         const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;

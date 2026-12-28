@@ -2388,7 +2388,11 @@ void test_box() {
         fs::create_directories(rootfs / "sub");
         fs::create_directories((rootfs / "bin").string());
         // a symlink must be stored as a link, never followed out of the tree
-        fs::create_symlink("/bin/sh", rootfs / "bin" / "sh");
+        // (Windows refuses to create one without developer mode or admin rights,
+        // so the link assertions below are conditional)
+        std::error_code link_ec;
+        fs::create_symlink("/bin/sh", rootfs / "bin" / "sh", link_ec);
+        const bool have_link = !link_ec;
 
         box::Store store(home.string());
         box::ImageInfo info;
@@ -2409,8 +2413,10 @@ void test_box() {
         CHECK(loaded.files == 1);
         CHECK(loaded.bytes == 5);
         CHECK(loaded.digest.rfind("sha256:", 0) == 0);
-        CHECK(fs::is_symlink(store.rootfs_dir("t1") + "/bin/sh"));
-        CHECK(fs::read_symlink(store.rootfs_dir("t1") + "/bin/sh") == "/bin/sh");
+        if (have_link) {
+            CHECK(fs::is_symlink(store.rootfs_dir("t1") + "/bin/sh"));
+            CHECK(fs::read_symlink(store.rootfs_dir("t1") + "/bin/sh") == "/bin/sh");
+        }
 
         // the digest follows the content
         write_text_file((rootfs / "hello.txt").string(), "hello again");
