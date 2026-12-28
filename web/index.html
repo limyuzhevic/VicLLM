@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark light">
+<meta name="color-scheme" content="light">
 <title>Vic Studio</title>
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/app.css">
@@ -21,9 +21,9 @@
 <svg class="defs" aria-hidden="true" focusable="false">
   <defs>
     <linearGradient id="markFill" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#ffd9a8"/>
-      <stop offset=".48" stop-color="#ff8f63"/>
-      <stop offset="1" stop-color="#8a7bff"/>
+      <stop offset="0" stop-color="#33333a"/>
+      <stop offset=".48" stop-color="#0b0b0c"/>
+      <stop offset="1" stop-color="#0b0b0c"/>
     </linearGradient>
     <linearGradient id="markSheen" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#fff" stop-opacity=".95"/>
@@ -35,8 +35,8 @@
             stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
       <path d="M13.5 13.5 L24 35" fill="none" stroke="url(#markSheen)"
             stroke-width="1.6" stroke-linecap="round" opacity=".85"/>
-      <circle cx="13.5" cy="13.5" r="2.1" fill="#fff" opacity=".9"/>
-      <circle cx="34.5" cy="13.5" r="1.4" fill="#fff" opacity=".55"/>
+      <circle cx="13.5" cy="13.5" r="2.1" fill="#0b0b0c" opacity=".9"/>
+      <circle cx="34.5" cy="13.5" r="1.4" fill="#0b0b0c" opacity=".5"/>
     </symbol>
   </defs>
 </svg>
@@ -209,7 +209,7 @@
       </button>
     </header>
     <div class="model-grid" id="modelGrid"></div>
-    <section class="gallery">
+    <section class="gallery" id="gallery">
       <div class="side-label">
         Gallery
         <span class="gallery-hint">downloads from huggingface.co, then converts on this machine</span>

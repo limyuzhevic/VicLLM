@@ -40,7 +40,7 @@ function crewTurn(message) {
   node.className = 'turn crew-turn';
   const who = message.role === 'user' ? { name: 'you', emoji: '', color: '' } : message;
   const agent = message.agent ? crewAgent(message.agent) : null;
-  const color = (agent && agent.color) || '#ff8a4c';
+  const color = '#0b0b0c';
   const tool = message.role === 'tool';
   node.innerHTML = `
     <div class="avatar" style="--accent:${esc(color)}">${esc(who.emoji || '🙂')}</div>
@@ -78,7 +78,7 @@ function crewRenderList() {
     const card = document.createElement('button');
     card.type = 'button';
     card.className = `crew-card${crew.room === agent.id ? ' is-active' : ''}${agent.enabled ? '' : ' is-off'}`;
-    card.style.setProperty('--accent', agent.color || '#ff8a4c');
+    card.style.setProperty('--accent', '#0b0b0c');
     card.innerHTML = `
       <span class="crew-emoji">${esc(agent.emoji)}</span>
       <span class="crew-body">
@@ -112,7 +112,7 @@ function crewSetRoom(room) {
   if (agent) {
     dm.hidden = false;
     dm.innerHTML = `<span class="room-emoji">${esc(agent.emoji)}</span> ${esc(agent.name)}`;
-    dm.style.setProperty('--accent', agent.color || '#ff8a4c');
+    dm.style.setProperty('--accent', '#0b0b0c');
     crewEls.note().innerHTML = agent.perms.container
       ? `Direct line. ${esc(agent.name)} can run commands in its own container${
           agent.perms.approval ? ' — you approve each one' : ''

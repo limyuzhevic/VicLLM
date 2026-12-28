@@ -922,6 +922,63 @@ json::Value last_event(const std::string& stream, const std::string& type) {
 }
 #endif
 
+void test_gpu_backend() {
+    std::cout << "gpu backend\n";
+    const ax::GpuStatus& gpu = ax::gpu_status();
+    CHECK(gpu.api == "none" || gpu.api == "opencl" || gpu.api == "metal");
+    // The status line is part of `vic doctor`, so it must always be printable.
+    CHECK(ax::summary().find("gpu       :") != std::string::npos);
+
+    const int out_dim = 8, in_dim = 64, group = 32, groups = in_dim / group, tokens = 3;
+    std::vector<std::uint8_t> q4(static_cast<std::size_t>(out_dim) * in_dim / 2);
+    std::vector<std::int8_t> q8(static_cast<std::size_t>(out_dim) * in_dim);
+    std::vector<std::uint16_t> scales(static_cast<std::size_t>(out_dim) * groups);
+    std::vector<float> w(static_cast<std::size_t>(out_dim) * in_dim);
+    std::vector<float> x(static_cast<std::size_t>(tokens) * in_dim);
+    for (std::size_t i = 0; i < q4.size(); ++i) q4[i] = static_cast<std::uint8_t>((i * 37) & 0xFF);
+    for (std::size_t i = 0; i < q8.size(); ++i) q8[i] = static_cast<std::int8_t>((static_cast<int>(i * 53) % 255) - 127);
+    for (std::size_t i = 0; i < scales.size(); ++i) scales[i] = float_to_half(0.01f + 0.001f * float(i % 7));
+    for (std::size_t i = 0; i < w.size(); ++i) w[i] = 0.01f * float(static_cast<int>(i % 23) - 11);
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = float(static_cast<int>(i % 11) - 5);
+
+    if (!gpu.ready) {
+        // No provider: every entry point declines instead of computing garbage.
+        std::vector<float> y(static_cast<std::size_t>(tokens) * out_dim, 0.0f);
+        CHECK(!ax::gpu_gemv_q4(q4.data(), scales.data(), x.data(), y.data(), out_dim, in_dim, group));
+        CHECK(!ax::gpu_gemv_q8(q8.data(), scales.data(), x.data(), y.data(), out_dim, in_dim, group));
+        CHECK(!ax::gpu_gemv_f32(w.data(), x.data(), y.data(), out_dim, in_dim));
+        CHECK(!ax::gpu_gemm_q4(q4.data(), scales.data(), x.data(), y.data(), out_dim, in_dim, tokens, group, out_dim));
+        CHECK(!ax::gpu_gemm_q8(q8.data(), scales.data(), x.data(), y.data(), out_dim, in_dim, tokens, group, out_dim));
+        CHECK(!gpu.prefill);
+        return;
+    }
+
+    // A ready provider already passed its own self-test; check it again here so
+    // the gate stays covered on machines that have one.
+    std::vector<float> got(static_cast<std::size_t>(tokens) * out_dim, 0.0f);
+    std::vector<float> want(static_cast<std::size_t>(tokens) * out_dim, 0.0f);
+    CHECK(ax::gpu_gemv_q8(q8.data(), scales.data(), x.data(), got.data(), out_dim, in_dim, group));
+    ax::scalar_kernels().gemv_q8_f32(q8.data(), scales.data(), x.data(), want.data(), out_dim, in_dim, group);
+    for (int i = 0; i < out_dim; ++i) CHECK(std::fabs(got[i] - want[i]) <= 1e-4f * (1.0f + std::fabs(want[i])));
+
+    std::fill(got.begin(), got.end(), 0.0f);
+    CHECK(ax::gpu_gemm_q8(q8.data(), scales.data(), x.data(), got.data(), out_dim, in_dim, tokens, group, out_dim));
+    CHECK(gpu.prefill);
+    for (int t = 0; t < tokens; ++t) {
+        for (int o = 0; o < out_dim; ++o) {
+            double want_v = 0.0;
+            for (int k = 0; k < in_dim; ++k) {
+                const int g = k / group;
+                want_v += double(q8[static_cast<std::size_t>(o) * in_dim + k]) *
+                          double(half_to_float(scales[static_cast<std::size_t>(o) * groups + g])) *
+                          double(x[static_cast<std::size_t>(t) * in_dim + k]);
+            }
+            const float got_v = got[static_cast<std::size_t>(t) * out_dim + o];
+            CHECK(std::fabs(got_v - float(want_v)) <= 1e-4f * (1.0f + std::fabs(float(want_v))));
+        }
+    }
+}
+
 void test_studio() {
     std::cout << "vic studio\n";
     const std::string home = temp_path("vic_studio_home");
@@ -2817,6 +2874,7 @@ int main(int argc, char** argv) {
         {"prefill", test_vic_ax_prefill},
         {"kv", test_kv_quant},
         {"npu", test_npu_backend},
+        {"gpu", test_gpu_backend},
         {"studio", test_studio},
         {"agents", test_agents},
         {"gallery", test_gallery},

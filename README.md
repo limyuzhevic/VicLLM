@@ -163,11 +163,24 @@ VIC_AX_WIDE=0 ./build/vic bench model.vic            # A/B against phase-1 kerne
 `VIC_NPU_PLUGIN` do the same through the environment. The default worker count is the number of physical cores (SMT
 siblings make these small GEMVs slower), bounded by any cgroup CPU quota.
 
-The GPU backend is an OpenCL implementation loaded through `dlopen`, so the
-default build has no dependency on it. Build with `make AX_GPU=1` on a machine
-with a driver; it self-tests against the CPU before running any model. It is
-functional but new, and the kernels are a straightforward baseline rather than a
-tuned GPU implementation.
+The GPU backend has two providers behind one interface. On macOS the Metal
+provider is compiled in automatically (system frameworks only, no vendored
+code): one `MTLBuffer` per weight tensor, kept for the life of the process, with
+`gemv_q4` / `gemv_q8` / `gemv_f32` for decode and tiled `gemm_q4` / `gemm_q8`
+for prefill. Elsewhere, `make AX_GPU=1` builds the OpenCL provider, which is
+loaded through `dlopen` so the default build keeps its no-dependency promise.
+
+Both providers are gated the same way: on first use they run every kernel
+against the scalar CPU reference, and a mismatch, a failed kernel build or a
+missing device simply leaves the CPU kernels in charge. Decode sends q4 **and**
+q8 GEMVs to the GPU; prefill offloads batches of 8 tokens or more, where the
+transfer is amortised. `vic ax` reports which provider is live:
+
+```
+gpu       : metal - ready (Apple M3 Pro), gemv+gemm
+gpu       : opencl - ready (Intel Arc A770), gemv+gemm
+gpu       : none - not built (make AX_GPU=1, or build on macOS for Metal)
+```
 
 ## Speed
 
@@ -355,8 +368,9 @@ docs/API.md        the OpenAI-compatible API and its keys
 
 1. ~~**INT8 kernels**: AVX-512 VNNI dot products with per-group activation
    quantisation (W8A8)~~ - done, see `vic ax`.
-2. **GPU validation and tuning**: the OpenCL backend exists and self-tests, but
-   its kernels are a baseline; local-memory reduction and tiled GEMM are next.
+2. **GPU tuning**: both providers self-test and cover decode and prefill, but
+   their kernels are a baseline; local-memory reduction and threadgroup tiling
+   are next.
 3. ~~**KV-cache quantisation** (f16/q8/q4, configurable group)~~ - done, and the
    read path is now vectorised with one dequantisation per KV head
    (`docs/AX_PHASE3.md`). Paged cache and a vectorised write path still open.

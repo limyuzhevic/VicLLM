@@ -19,7 +19,8 @@ sudo ./build/tests box    # engine tests (namespaces, cgroups, seccomp)
 ```bash
 make            # build/vic, -O3 -march=native -fopenmp
 make ARCH=      # portable binary
-make test       # build/tests, must stay green (8605 checks unprivileged)
+make test       # build/tests, must stay green (9227 checks unprivileged)
+make AX_GPU=1   # adds the OpenCL GPU provider (dlopen at runtime)
 make assets     # web/* -> src/ui_assets.cpp (python3), needed after UI edits
 make clean
 ```
@@ -42,7 +43,8 @@ determinism, context overflow.
 | `src/convert.*` | safetensors reader/parser, HF -> `.vic`, random demo model |
 | `src/ax/ax.*` | Vic-AX scheduler: CPU detection, tier validation, precision, threads, microbench |
 | `src/ax/kernels.cpp` | scalar / AVX2 / AVX-512 / VNNI kernels (GCC target attributes) |
-| `src/ax/ax_gpu.cpp` | OpenCL GPU backend behind `AX_GPU=1`, dlopen + self-test |
+| `src/ax/ax_gpu.cpp` | GPU backend: Metal provider (`ax_metal.mm`, macOS only) or OpenCL (`AX_GPU=1`), both self-tested |
+| `src/ax/ax_metal.mm` | Objective-C++ Metal provider: MSL kernels, `MTLBuffer` cache, no ARC |
 | `src/ax/ax_npu.cpp` | NPU plugin ABI v1/v2 (`vic_npu_query`, `vic_npu_query_v2`), loader, fp64 validation gate, built-in `cpu-reference`/`cpu-vector` backends |
 | `src/http.*` | BSD-socket HTTP/1.1 server + client (`select` loop, Winsock shim) |
 | `src/studio.*` | Vic Studio: registry, chats, conversion jobs, SSE chat, API handlers |
@@ -81,6 +83,11 @@ determinism, context overflow.
   on synthetic q4/q8/f32/RMSNorm data and compare with the scalar kernel. Never
   select a tier without validation; a kernel bug must degrade to scalar, not to
   wrong numbers.
+* **The GPU is optional and validated**: `gpu_*` entry points return `false`
+  unless `verify_backend()` compared all five kernels with the CPU; keep that
+  gate. On macOS the Metal provider is compiled in by `uname -s`, on Linux it
+  needs `AX_GPU=1`. `src/ax/ax_metal.mm` is compiled without ARC (its `id`
+  members live in plain C++ structs), so it releases objects by hand.
 * **int8 kernels assume `group == 32`** and `in_dim % 32 == 0`. `VicModel::linear`
   checks this and falls back to the scalar kernel for other group sizes. The
   512-bit VNNI path also assumes two groups per iteration (the tail uses 256-bit).

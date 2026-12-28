@@ -525,7 +525,10 @@ std::string summary() {
     out << "precision : " << (precision() == Precision::Int8 ? "int8 W8A8" : "fp32") << "\n";
     out << "build     : " << build_info() << "\n";
     out << "npu       : " << npu_status() << "\n";
-    out << "gpu       : " << gpu_status().api << " - " << gpu_status().reason << "\n";
+    out << "gpu       : " << gpu_status().api << " - " << gpu_status().reason;
+    if (!gpu_status().device.empty()) out << " (" << gpu_status().device << ")";
+    if (gpu_status().prefill) out << ", gemv+gemm";
+    out << "\n";
     for (const Kernels* k : all_kernels()) {
         const int idx = static_cast<int>(k->isa);
         const bool supported = cpu_supports(k->isa);

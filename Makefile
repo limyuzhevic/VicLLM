@@ -6,11 +6,19 @@ LDFLAGS ?= -fopenmp -ldl
 VIC_ARCH ?= $(ARCH)
 CXXFLAGS += -fopenmp -MMD -MP -DVIC_ARCH="\"$(VIC_ARCH)\""
 
-# AX_GPU=1 builds the experimental OpenCL backend (needs an OpenCL driver at runtime).
+# AX_GPU=1 builds the OpenCL backend (needs an OpenCL driver at runtime).
+# macOS always builds the Metal backend: system frameworks only, no vendored code.
 AX_GPU ?= 0
 ifeq ($(AX_GPU),1)
 CXXFLAGS += -DVIC_AX_OPENCL
 LDFLAGS += -ldl
+endif
+
+METAL_OBJ :=
+ifeq ($(shell uname -s),Darwin)
+CXXFLAGS += -DVIC_AX_METAL
+METAL_OBJ := $(BUILD)/ax/ax_metal.o
+LDFLAGS += -framework Metal -framework Foundation
 endif
 
 BUILD ?= build
@@ -28,17 +36,23 @@ $(BUILD)/%.o: src/%.cpp | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+# Objective-C++ source (Metal): no ARC, so its id members can live in plain
+# C++ structs. Only reached on macOS, where METAL_OBJ is set above.
+$(BUILD)/%.o: src/%.mm | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -fno-objc-arc -c $< -o $@
+
 $(BUILD)/tests.o: tests/tests.cpp | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD)/vic: $(LIB_OBJ) $(BUILD)/main.o
+$(BUILD)/vic: $(LIB_OBJ) $(BUILD)/main.o $(METAL_OBJ)
 	$(CXX) $^ -o $@ $(LDFLAGS)
 
-$(BUILD)/tests: $(LIB_OBJ) $(BUILD)/tests.o
+$(BUILD)/tests: $(LIB_OBJ) $(BUILD)/tests.o $(METAL_OBJ)
 	$(CXX) $^ -o $@ $(LDFLAGS)
 
--include $(LIB_OBJ:.o=.d) $(BUILD)/main.d $(BUILD)/tests.d
+-include $(LIB_OBJ:.o=.d) $(METAL_OBJ:.o=.d) $(BUILD)/main.d $(BUILD)/tests.d
 
 # The container tests run a static probe inside the sandbox; a toolchain without
 # a static libc skips them instead of failing the build.

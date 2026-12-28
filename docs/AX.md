@@ -13,8 +13,9 @@ scheduler (src/ax/ax.cpp)
       +-- kernels (src/ax/kernels.cpp)
       |     scalar  |  avx2  |  avx512  |  avx512-vnni
       |
-      +-- GPU (src/ax/ax_gpu.cpp, AX_GPU=1)
-            OpenCL via dlopen, self-tested before use
+      +-- GPU (src/ax/ax_gpu.cpp)
+            Metal on macOS (ax_metal.mm), OpenCL with AX_GPU=1,
+            both self-tested against the scalar kernels before use
 ```
 
 * All tiers are compiled into one binary with GCC function `target`
@@ -77,18 +78,30 @@ instead of once per query head. See [AX_PHASE3.md](AX_PHASE3.md).
 
 ## GPU backend
 
-* Compiled only with `AX_GPU=1`; resolved with `dlopen` at runtime, no headers
-  or link dependency.
-* Uses the same scheduler contract: `gpu_status()` reports
-  `compiled / ready / reason`, and `gpu_gemv_q4` / `gpu_gemv_f32` return `false`
-  when the device is unavailable so the caller falls back to the CPU tier.
-* On first use it builds the OpenCL program, runs a small quantised GEMV and
-  compares it with the scalar kernel. A mismatch disables the GPU for the
-  process.
-* Weight buffers are cached by host pointer, so mmap'd weights upload once.
-* The kernels are a functional baseline (one work item per output row). Tiled
-  GEMM and local-memory reduction are future work; there is no GPU on the
-  development machine, so this path is marked experimental.
+Two providers, one `GpuBackend` table of function pointers:
+
+| provider | built when | how it reaches the driver |
+| --- | --- | --- |
+| Metal | always on macOS (`VIC_AX_METAL`) | `src/ax/ax_metal.mm`, system frameworks |
+| OpenCL | `make AX_GPU=1` (`VIC_AX_OPENCL`) | `dlopen`, no headers or link dependency |
+
+* Entry points: `gpu_gemv_q4`, `gpu_gemv_q8`, `gpu_gemv_f32` (decode) and
+  `gpu_gemm_q4`, `gpu_gemm_q8` (prefill, `y[t * ldy + o]`).
+* `gpu_status()` reports `compiled / ready / prefill / api / device / reason`.
+  Every entry point returns `false` when its provider is not ready, so the
+  caller falls back to the CPU tier.
+* On first use `verify_backend()` runs all five kernels on synthetic data and
+  compares them with the scalar kernels (prefill against a double-precision
+  dequantised reference, because it keeps fp32 activations). A mismatch, a
+  failed kernel build or a missing device disables the GPU for the process -
+  the failure mode is always "slower", never "wrong".
+* Weight buffers are cached by host pointer, so mmap'd weights upload once:
+  Metal keeps an `MTLBuffer` per tensor, OpenCL a `cl_mem` per tensor.
+* Decode sends q4 and q8 GEMVs to the GPU; `kGpuPrefillTokens` (8) is the batch
+  size at which prefill moves to the GPU. An explicitly selected NPU plugin
+  keeps priority over the GPU.
+* The kernels are a straight baseline (one work item per output row, no
+  threadgroup tiling or local-memory reduction yet).
 
 ## Environment
 

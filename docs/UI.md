@@ -177,10 +177,13 @@ needs Python. The test suite compares the embedded copy with the files on disk,
 so editing `web/` without running `make assets` fails `make test` instead of
 silently serving an old UI.
 
-There is no framework and no build step. The look is "liquid glass": backdrop
-blurred surfaces with specular edges over a slow-drifting aurora, an orange
-accent on the agent page, and the logo as a floating lit orb with an orbiting
-ring. Everything degrades to opaque panels when `backdrop-filter` is missing.
+There is no framework and no build step. The look is monochrome glass: white
+and near-white paper, blurred translucent cards with hairline edges, black ink
+for text and for the one primary action on a screen, and a single soft shadow
+per surface instead of colour. The logo is a black orb with an orbiting ring.
+Emoji and the running-status dot are the only colour in the product. Everything
+degrades to opaque panels when `backdrop-filter` is missing, and the pages are
+built for `color-scheme: light`.
 
 ## Platform notes
 

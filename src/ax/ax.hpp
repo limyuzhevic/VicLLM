@@ -88,10 +88,13 @@ void set_threads(int n);
 std::string summary();
 std::string build_info();  // compiler, optimiser level, -march
 
-// GPU backend (OpenCL, built only with AX_GPU=1, self-tested before use).
+// GPU backend: Metal on macOS, OpenCL elsewhere (the OpenCL path is built only
+// with AX_GPU=1). Both are self-tested against the scalar kernels before use,
+// so a broken driver or kernel build can only cost speed, never accuracy.
 struct GpuStatus {
-    bool compiled = false;
-    bool ready = false;
+    bool compiled = false;   // a GPU provider is in this binary
+    bool ready = false;      // single-token GEMV validated
+    bool prefill = false;    // multi-token GEMM validated
     std::string api = "none";
     std::string device;
     std::string reason = "not built (make AX_GPU=1)";
@@ -99,7 +102,14 @@ struct GpuStatus {
 const GpuStatus& gpu_status();
 bool gpu_gemv_q4(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y, int out_dim,
                  int in_dim, int group);
+bool gpu_gemv_q8(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y, int out_dim,
+                 int in_dim, int group);
 bool gpu_gemv_f32(const float* w, const float* x, float* y, int out_dim, int in_dim);
+// Multi-token (prefill) GEMM: y[t * ldy + o], x[t * in_dim + k].
+bool gpu_gemm_q4(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y, int out_dim,
+                 int in_dim, int tokens, int group, int ldy);
+bool gpu_gemm_q8(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y, int out_dim,
+                 int in_dim, int tokens, int group, int ldy);
 
 // Capability bits a backend may advertise (ABI v2). A backend that claims a
 // capability must implement the matching entry point, and the entry point is

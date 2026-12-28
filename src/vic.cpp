@@ -25,6 +25,10 @@ namespace {
 
 constexpr std::uint32_t kFlagSigned = 1u;
 
+// Prefill batches below this stay on the CPU: the GPU only wins once a few
+// tokens amortise the activation upload.
+constexpr int kGpuPrefillTokens = 8;
+
 inline void put_u16(std::uint8_t* p, std::uint16_t v) {
     p[0] = std::uint8_t(v);
     p[1] = std::uint8_t(v >> 8);
@@ -770,11 +774,23 @@ void VicModel::linear(const std::string& name, const float* x, int tokens, float
                 else if (k.gemv_q4_f32 != nullptr) k.gemv_q4_f32(q, scales, x, y, out_dim, in_dim, entry->group);
                 else ax::scalar_kernels().gemv_q4_f32(q, scales, x, y, out_dim, in_dim, entry->group);
             } else {
+                if (ax::gpu_gemv_q8(reinterpret_cast<const std::int8_t*>(q), scales, x, y, out_dim, in_dim, entry->group)) {
+                    return;
+                }
                 if (int8 && k.gemv_q8_int8 != nullptr) k.gemv_q8_int8(reinterpret_cast<const std::int8_t*>(q), scales, x, y, out_dim, in_dim, entry->group);
                 else if (k.gemv_q8_f32 != nullptr) k.gemv_q8_f32(reinterpret_cast<const std::int8_t*>(q), scales, x, y, out_dim, in_dim, entry->group);
                 else ax::scalar_kernels().gemv_q8_f32(reinterpret_cast<const std::int8_t*>(q), scales, x, y, out_dim, in_dim, entry->group);
             }
             return;
+        }
+        // Prefill on the GPU once a batch is big enough to amortise the transfers.
+        // An explicitly selected NPU plugin keeps priority.
+        if (tokens >= kGpuPrefillTokens && ax::npu_active() == nullptr) {
+            const bool done = entry->dtype == DType::Q4
+                                  ? ax::gpu_gemm_q4(q, scales, x, y, out_dim, in_dim, tokens, entry->group, out_dim)
+                                  : ax::gpu_gemm_q8(reinterpret_cast<const std::int8_t*>(q), scales, x, y, out_dim,
+                                                    in_dim, tokens, entry->group, out_dim);
+            if (done) return;
         }
         if (int8) {
             if (entry->dtype == DType::Q4 && ax::npu_active() != nullptr &&

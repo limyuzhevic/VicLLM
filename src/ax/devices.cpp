@@ -617,7 +617,16 @@ void probe_all() {
                 if (device != nullptr) {
                     dev.present = true;
                     dev.driver = "Metal";
-                    dev.reason = "device found; VicLLM has no Metal kernel provider in this build";
+                    const GpuStatus& gpu = gpu_status();
+                    if (gpu.api == "metal" && gpu.ready) {
+                        dev.compute = true;
+                        dev.reason = "";
+                        if (!gpu.device.empty()) dev.name = gpu.device;
+                    } else if (gpu.api == "metal") {
+                        dev.reason = gpu.reason;
+                    } else {
+                        dev.reason = "device found; the Metal kernels are built on macOS only";
+                    }
                 }
             }
             dlclose(framework);
