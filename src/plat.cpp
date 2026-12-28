@@ -97,6 +97,10 @@ std::string library_error() {
     return buf;
 }
 
+void set_env(const std::string& name, const std::string& value) { ::_putenv_s(name.c_str(), value.c_str()); }
+
+void unset_env(const std::string& name) { ::_putenv_s(name.c_str(), ""); }
+
 int effective_uid() { return 1; }
 
 bool is_executable(const char* path) {
@@ -201,6 +205,10 @@ std::string library_error() {
     const char* err = dlerror();
     return err == nullptr ? std::string() : std::string(err);
 }
+
+void set_env(const std::string& name, const std::string& value) { ::setenv(name.c_str(), value.c_str(), 1); }
+
+void unset_env(const std::string& name) { ::unsetenv(name.c_str()); }
 
 int effective_uid() { return static_cast<int>(::geteuid()); }
 

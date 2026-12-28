@@ -41,6 +41,11 @@ void* library_symbol(void* lib, const char* name);
 void close_library(void* lib);
 std::string library_error();
 
+// ---------------------------------------------------------------- environment
+
+void set_env(const std::string& name, const std::string& value);
+void unset_env(const std::string& name);
+
 // ---------------------------------------------------------------- process
 
 int effective_uid();  // 1 on Windows: there is no root to be

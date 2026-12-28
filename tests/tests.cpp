@@ -29,12 +29,36 @@
 #include "ax/devices.hpp"
 #include "vic.hpp"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
+
+#include "plat.hpp"
+
+namespace {
+
+#ifdef _WIN32
+using test_socket = SOCKET;
+bool test_socket_usable(test_socket s) { return s != INVALID_SOCKET; }
+void test_socket_close(test_socket s) { closesocket(s); }
+int test_socket_init() {
+    WSADATA wsa;
+    return WSAStartup(MAKEWORD(2, 2), &wsa);
+}
+#else
+using test_socket = int;
+bool test_socket_usable(test_socket s) { return s >= 0; }
+void test_socket_close(test_socket s) { ::close(s); }
+int test_socket_init() { return 0; }
+#endif
+
+}  // namespace
 
 using namespace vic;
 
@@ -816,7 +840,6 @@ void test_npu_backend() {
 
 // ------------------------------------------------------------- Vic Studio
 
-#ifndef _WIN32
 struct HttpReply {
     int status = 0;
     std::string headers;
@@ -852,14 +875,14 @@ bool valid_utf8(const std::string& s) {
 HttpReply http_call(int port, const std::string& method, const std::string& path, const std::string& body = {},
                     const std::string& host = "localhost", const std::vector<std::string>& headers = {}) {
     HttpReply reply;
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return reply;
+    const test_socket fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (!test_socket_usable(fd)) return reply;
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<unsigned short>(port));
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
-        ::close(fd);
+        test_socket_close(fd);
         return reply;
     }
     std::string request = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n";
@@ -873,11 +896,11 @@ HttpReply http_call(int port, const std::string& method, const std::string& path
     std::string raw;
     char buffer[8192];
     for (;;) {
-        const ssize_t n = ::recv(fd, buffer, sizeof buffer, 0);
+        const auto n = ::recv(fd, buffer, static_cast<int>(sizeof buffer), 0);
         if (n <= 0) break;
         raw.append(buffer, static_cast<std::size_t>(n));
     }
-    ::close(fd);
+    test_socket_close(fd);
 
     const std::size_t space = raw.find(' ');
     if (space != std::string::npos) reply.status = std::atoi(raw.c_str() + space + 1);
@@ -920,7 +943,7 @@ json::Value last_event(const std::string& stream, const std::string& type) {
     }
     return out;
 }
-#endif
+// (see test_socket above: the client is portable)
 
 void test_gpu_backend() {
     std::cout << "gpu backend\n";
@@ -1134,7 +1157,7 @@ void test_studio() {
         CHECK(corrupt.list().empty());
     }
 
-#ifndef _WIN32
+    // (the real server: portable again)
     // ---- the real server: static assets, model registry, load, streaming chat
     const std::string server_home = (std::filesystem::path(home) / "server").string();
     StudioOptions options;
@@ -1541,7 +1564,7 @@ void test_studio() {
     CHECK(!refused.find("ok")->bool_or(true));
     CHECK(refused.find("error")->str_or("").find("container permission") != std::string::npos);
     // an agent with a container still cannot run in this test process (not root)
-    if (::geteuid() != 0) {
+    if (plat::effective_uid() != 0) {
         const HttpReply not_root =
             http_call(port, "POST", "/api/agents/" + testy + "/run", R"({"command":"echo hi"})");
         CHECK(not_root.status == 200);
@@ -1667,7 +1690,6 @@ void test_studio() {
 
     studio.stop();
     server.join();
-#endif
 
     // ---- the embedded UI must match web/ (catches a forgotten `make assets`)
     const std::pair<const char*, const char*> pairs[] = {
@@ -2148,11 +2170,12 @@ void test_devices() {
     }
 
     // A wrong BLAS must fail the self-test and leave the CPU tier selected.
-    if (::setenv("BLAS_SHIM_WRONG", "1", 1) == 0) {
+    plat::set_env("BLAS_SHIM_WRONG", "1");
+    if (std::getenv("BLAS_SHIM_WRONG") != nullptr) {
         ax::clear_device();
         CHECK(!ax::select_device("blas"));
         CHECK(ax::active_device() == nullptr);
-        ::unsetenv("BLAS_SHIM_WRONG");
+        plat::unset_env("BLAS_SHIM_WRONG");
     }
 
     // The shim built by the Makefile has no such problem: it becomes the active
@@ -2358,12 +2381,12 @@ void test_box() {
 #ifndef _WIN32
     // ---- the real engine. Needs root and a statically linked probe.
     const std::string probe = "build/box_probe";
-    if (::geteuid() != 0) {
+    if (plat::effective_uid() != 0) {
         std::cout << "  (skipping container runs: needs root, run `sudo ./build/tests`)\n";
     } else if (!fs::exists(probe)) {
         std::cout << "  (skipping container runs: no static build/box_probe)\n";
     } else {
-        setenv("VIC_BOX_HOME", home.string().c_str(), 1);
+        plat::set_env("VIC_BOX_HOME", home.string());
         const fs::path rootfs = home / "probe-rootfs";
         fs::create_directories(rootfs / "tmp");
         fs::create_directories(rootfs / "proc");
@@ -2628,8 +2651,8 @@ struct StubHub {
 };
 
 bool have_curl() {
-    for (const char* candidate : {"/usr/local/bin/curl", "/usr/bin/curl", "/bin/curl"}) {
-        if (::access(candidate, X_OK) == 0) return true;
+    for (const std::string& candidate : plat::curl_candidates()) {
+        if (plat::is_executable(candidate.c_str())) return true;
     }
     return false;
 }
@@ -2677,14 +2700,14 @@ void test_gallery() {
     CHECK(any_gated);
 
     // ---- the base URL: the real hub by default, the override when set
-    ::unsetenv("VIC_HF_BASE");
+    plat::unset_env("VIC_HF_BASE");
     CHECK(gallery_base() == "https://huggingface.co");
-    ::setenv("VIC_HF_BASE", "http://127.0.0.1:9///", 1);
+    plat::set_env("VIC_HF_BASE", "http://127.0.0.1:9///");
     CHECK(gallery_base() == "http://127.0.0.1:9");
 
     if (!have_curl()) {
         std::cout << "  (no curl: the download tests are skipped)\n";
-        ::unsetenv("VIC_HF_BASE");
+        plat::unset_env("VIC_HF_BASE");
         return;
     }
 
@@ -2698,8 +2721,8 @@ void test_gallery() {
     CHECK(hub.start(&error));
     CHECK(error.empty());
     hub.serve();
-    ::setenv("VIC_HF_BASE", hub.base().c_str(), 1);
-    ::unsetenv("HF_TOKEN");
+    plat::set_env("VIC_HF_BASE", hub.base());
+    plat::unset_env("HF_TOKEN");
     CHECK(gallery_base() == hub.base());
 
     const GalleryModel& smol = *gallery_find("smollm2-135m");
@@ -2762,17 +2785,17 @@ void test_gallery() {
     StubHub gated(root.string(), "hf-secret");
     CHECK(gated.start(&error));
     gated.serve();
-    ::setenv("VIC_HF_BASE", gated.base().c_str(), 1);
+    plat::set_env("VIC_HF_BASE", gated.base());
     const fs::path gated_dir = fs::path(temp_path("vic_gallery_gated"));
     fs::remove_all(gated_dir);
     error.clear();
     CHECK(!gallery_download(gemma, gated_dir.string(), nullptr, &error));
     CHECK(error.find("gated") != std::string::npos);
-    ::setenv("HF_TOKEN", "hf-secret", 1);
+    plat::set_env("HF_TOKEN", "hf-secret");
     error.clear();
     CHECK(gallery_download(gemma, gated_dir.string(), nullptr, &error));
     CHECK(error.empty());
-    ::unsetenv("HF_TOKEN");
+    plat::unset_env("HF_TOKEN");
 
     // ---- the HTTP surface, against a studio whose hub is the stub
     const fs::path home = fs::path(temp_path("vic_gallery_studio"));
@@ -2805,7 +2828,7 @@ void test_gallery() {
 
     // Import for real: download, register, convert, all through the API. The
     // token is still needed for the stub, so set it for this call.
-    ::setenv("HF_TOKEN", "hf-secret", 1);
+    plat::set_env("HF_TOKEN", "hf-secret");
     const HttpReply started = http_call(port, "POST", "/api/gallery", "{\"id\":\"smollm2-135m\"}");
     CHECK(started.status == 200);
     CHECK(started.body.find("\"job\":\"j") != std::string::npos);
@@ -2827,7 +2850,7 @@ void test_gallery() {
             converted = true;
         }
     }
-    ::unsetenv("HF_TOKEN");
+    plat::unset_env("HF_TOKEN");
     CHECK(!failed);
     if (failed) std::cout << "  import failed: " << last_job << "\n";
     CHECK(converted);
@@ -2841,7 +2864,7 @@ void test_gallery() {
     server.join();
     gated.stop();
     hub.stop();
-    ::unsetenv("VIC_HF_BASE");
+    plat::unset_env("VIC_HF_BASE");
     fs::remove_all(root);
     fs::remove_all(dir);
     fs::remove_all(unsupported);
@@ -2852,10 +2875,16 @@ void test_gallery() {
 
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (test_socket_init() != 0) {
+        std::cout << "winsock did not start\n";
+        return 1;
+    }
+#endif
     // The device tests drive the real dlopen path with a local cblas shim.
     {
         const std::string shim = "build/blas_probe.so";
-        if (std::filesystem::exists(shim)) ::setenv("VIC_BLAS_LIB", shim.c_str(), 1);
+        if (std::filesystem::exists(shim)) plat::set_env("VIC_BLAS_LIB", shim);
     }
     // An optional argument runs just the groups whose name contains it, which
     // is how the container tests run as root: `sudo ./build/tests box`.
