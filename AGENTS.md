@@ -132,6 +132,11 @@ determinism, context overflow.
   later model multiplies by a freed model's weights: that was the O(1)
   chunked-vs-one-shot prefill failure on the macOS (Metal) release jobs, and it
   reproduces on Linux with `make AX_GPU=1` + pocl.
+* **`vic box` copies a link as a copy of its in-tree target where the host
+  cannot create symlinks** (MinGW's libstdc++ always reports ENOSYS; FAT; or
+  `VIC_BOX_NO_SYMLINKS=1`, which the tests use). Absolute targets resolve
+  against the tree root, every hop is resolved inside the tree, and dangling or
+  escaping links are dropped, never followed to the host.
 * **int8 kernels assume `group == 32`** and `in_dim % 32 == 0`. `VicModel::linear`
   checks this and falls back to the scalar kernel for other group sizes. The
   512-bit VNNI path also assumes two groups per iteration (the tail uses 256-bit).

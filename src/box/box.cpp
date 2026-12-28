@@ -324,7 +324,109 @@ bool Store::remove_container(const std::string& id, std::string* error) const {
 
 /* -------------------------------------------------------------- file trees */
 
+namespace {
+
+// Hosts that cannot create symlinks: Windows without developer mode or admin
+// rights (MinGW's libstdc++ reports ENOSYS, MSVC's a privilege error), and
+// filesystems such as FAT/exFAT. VIC_BOX_NO_SYMLINKS=1 forces the same path,
+// which is how the fallback is tested on hosts that do have links.
+bool symlinks_disabled() {
+    const char* v = std::getenv("VIC_BOX_NO_SYMLINKS");
+    return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
+}
+
+// Where a link inside the tree `root` points, resolved within that tree as a
+// container would see it: an absolute target is relative to the tree root (a
+// rootfs's /bin/sh is <root>/bin/sh), a relative one to the link's directory,
+// and every link along the way - including directory links in the middle of a
+// path, such as a merged-/usr bin -> usr/bin - is resolved the same way rather
+// than by the host. Returns an empty path for a dangling link, a loop, or one
+// that leads out of the tree, which is never followed.
+fs::path resolve_in_tree(const fs::path& root, const fs::path& link) {
+    const fs::path base = root.lexically_normal();
+    auto inside = [&base](const fs::path& p) {
+        const fs::path rel = p.lexically_relative(base);
+        return !rel.empty() && *rel.begin() != "..";
+    };
+    std::error_code ec;
+    const fs::path first = fs::read_symlink(link, ec);
+    if (ec) return {};
+    // pending: the path still to walk, relative to base.
+    fs::path pending = (first.has_root_directory() || first.has_root_name()
+                            ? base / first.relative_path()
+                            : link.parent_path() / first)
+                           .lexically_normal();
+    for (int hop = 0; hop < 40; ++hop) {
+        if (!inside(pending)) return {};
+        const fs::path rel = pending.lexically_relative(base);
+        fs::path walked = base;
+        bool restarted = false;
+        for (auto c = rel.begin(); c != rel.end(); ++c) {
+            if (c->empty() || *c == ".") continue;
+            const fs::path candidate = walked / *c;
+            const auto st = fs::symlink_status(candidate, ec);
+            if (ec || !fs::exists(st)) return {};
+            if (fs::is_symlink(st)) {
+                const fs::path target = fs::read_symlink(candidate, ec);
+                if (ec) return {};
+                fs::path rest;
+                for (auto r = std::next(c); r != rel.end(); ++r) rest /= *r;
+                fs::path next = target.has_root_directory() || target.has_root_name() ? base / target.relative_path()
+                                                                                      : walked / target;
+                if (!rest.empty()) next /= rest;
+                pending = next.lexically_normal();
+                restarted = true;
+                break;
+            }
+            walked = candidate;
+        }
+        if (!restarted) return walked == base ? fs::path() : walked;
+    }
+    return {};  // a link loop
+}
+
+bool copy_tree_impl(const fs::path& root, const std::string& from, const std::string& to, int depth,
+                    std::string* error);
+
+// Stand-in for a link the host refused: a copy of what it points at inside the
+// tree. Copy rather than hardlink, so a later write in one image can never show
+// up in another. A dangling or escaping link has nothing safe to copy and is
+// dropped, which is what an unprivileged Windows extraction does as well.
+bool materialise_link(const fs::path& root, const fs::path& src, const fs::path& dst, int depth,
+                      std::string* error) {
+    const fs::path target = resolve_in_tree(root, src);
+    if (target.empty()) return true;
+    std::error_code ec;
+    fs::remove(dst, ec);
+    ec.clear();
+    if (fs::is_directory(target, ec)) {
+        if (depth > 16) return true;  // directory links nested this deep are a cycle
+        return copy_tree_impl(root, target.string(), dst.string(), depth + 1, error);
+    }
+    fs::create_directories(dst.parent_path(), ec);
+    ec.clear();
+    fs::copy_file(target, dst, fs::copy_options::overwrite_existing, ec);
+    if (!ec) {
+        const auto perms = fs::status(target, ec).permissions();
+        if (!ec) fs::permissions(dst, perms, fs::perm_options::replace, ec);
+    }
+    if (ec) {
+        if (error != nullptr) *error = "cannot copy " + target.string() + " for link " + src.string() + ": " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 bool copy_tree(const std::string& from, const std::string& to, std::string* error) {
+    return copy_tree_impl(fs::path(from), from, to, 0, error);
+}
+
+namespace {
+
+bool copy_tree_impl(const fs::path& root, const std::string& from, const std::string& to, int depth,
+                    std::string* error) {
     std::error_code ec;
     fs::create_directories(to, ec);
     if (ec) {
@@ -349,7 +451,12 @@ bool copy_tree(const std::string& from, const std::string& to, std::string* erro
             const fs::path target = fs::read_symlink(src, inner);
             if (!inner) {
                 fs::remove(dst, inner);
-                fs::create_symlink(target, dst, inner);
+                inner.clear();
+                if (!symlinks_disabled()) fs::create_symlink(target, dst, inner);
+                if (symlinks_disabled() || inner) {
+                    inner.clear();
+                    if (!materialise_link(root, src, dst, depth, error)) return false;
+                }
             }
         } else if (it->is_directory(inner)) {
             fs::create_directories(dst, inner);
@@ -370,6 +477,8 @@ bool copy_tree(const std::string& from, const std::string& to, std::string* erro
     }
     return true;
 }
+
+}  // namespace
 
 void tree_stats(const std::string& dir, std::size_t* bytes, std::size_t* files) {
     if (bytes != nullptr) *bytes = 0;

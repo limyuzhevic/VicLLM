@@ -2429,6 +2429,57 @@ void test_box() {
         CHECK(words[3] == "f g");
     }
 
+    // ---- copy_tree on a host without symlinks: links become copies of their
+    // in-tree target, and links that dangle or leave the tree are dropped.
+    // VIC_BOX_NO_SYMLINKS=1 forces the path a Windows host takes by itself.
+    {
+        const fs::path src = home / "linky";
+        write_text_file((src / "etc" / "real.txt").string(), "real");
+        write_text_file((src / "usr" / "bin" / "tool").string(), "tool");
+        write_text_file((home / "outside.txt").string(), "secret");
+        fs::create_directories(src / "bin");
+        std::error_code link_ec;
+        fs::create_symlink("/etc/real.txt", src / "bin" / "sh", link_ec);  // absolute = tree root
+        if (link_ec) {
+            std::cout << "  (skipping symlink fallback checks: this host cannot create symlinks: "
+                      << link_ec.message() << ")\n";
+        } else {
+            fs::create_symlink("../etc/real.txt", src / "bin" / "rel", link_ec);
+            fs::create_symlink("etc", src / "lib", link_ec);                       // directory link
+            fs::create_symlink("usr/bin", src / "bin2", link_ec);                  // merged-/usr style
+            fs::create_symlink("/bin2/tool", src / "via", link_ec);                // through a dir link
+            fs::create_symlink("../../outside.txt", src / "bin" / "out", link_ec);  // leaves the tree
+            fs::create_symlink((home / "outside.txt").string(), src / "abs_out", link_ec);
+            fs::create_symlink("/nope", src / "bin" / "dangling", link_ec);
+            fs::create_symlink("loop2", src / "loop1", link_ec);
+            fs::create_symlink("loop1", src / "loop2", link_ec);
+            CHECK(!link_ec);
+
+            const fs::path dst = home / "linky-copy";
+            plat::set_env("VIC_BOX_NO_SYMLINKS", "1");
+            std::string error;
+            const bool copied = box::copy_tree(src.string(), dst.string(), &error);
+            plat::unset_env("VIC_BOX_NO_SYMLINKS");
+            CHECK(copied);
+            CHECK(error.empty());
+            CHECK(!fs::is_symlink(dst / "bin" / "sh") && read_file((dst / "bin" / "sh").string()) == "real");
+            CHECK(!fs::is_symlink(dst / "bin" / "rel") && read_file((dst / "bin" / "rel").string()) == "real");
+            CHECK(!fs::is_symlink(dst / "lib") && fs::is_directory(dst / "lib"));
+            CHECK(read_file((dst / "lib" / "real.txt").string()) == "real");
+            CHECK(!fs::is_symlink(dst / "via") && read_file((dst / "via").string()) == "tool");
+            CHECK(!fs::exists(fs::symlink_status(dst / "bin" / "out")));
+            CHECK(!fs::exists(fs::symlink_status(dst / "abs_out")));
+            CHECK(!fs::exists(fs::symlink_status(dst / "bin" / "dangling")));
+            CHECK(!fs::exists(fs::symlink_status(dst / "loop1")));
+
+            // With links available and nothing forcing the fallback, links stay links.
+            const fs::path kept = home / "linky-kept";
+            CHECK(box::copy_tree(src.string(), kept.string(), &error));
+            CHECK(fs::is_symlink(kept / "bin" / "sh"));
+            CHECK(fs::read_symlink(kept / "bin" / "sh") == "/etc/real.txt");
+        }
+    }
+
     // ---- store: save, load, digest, remove
     {
         const fs::path rootfs = home / "rootfs-a";

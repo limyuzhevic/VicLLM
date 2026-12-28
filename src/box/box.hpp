@@ -106,7 +106,10 @@ class Store {
     std::string home_;
 };
 
-// Recursive copy that keeps symlinks and modes; used by `save` and COPY.
+// Recursive copy that keeps symlinks and modes; used by `save` and COPY. Where
+// the host cannot create a symlink (Windows without developer mode, FAT, or
+// VIC_BOX_NO_SYMLINKS=1) the link is replaced by a copy of its in-tree target;
+// dangling links and links that leave the tree are dropped, never followed.
 bool copy_tree(const std::string& from, const std::string& to, std::string* error);
 // Size and file count of a tree (skips faults instead of failing).
 void tree_stats(const std::string& dir, std::size_t* bytes, std::size_t* files);
