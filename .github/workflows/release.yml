@@ -73,6 +73,10 @@ jobs:
 
   macos-arm64:
     runs-on: macos-latest
+    env:
+      # `brew update` is the slow part of a fresh runner, not the bottle.
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
       - uses: actions/checkout@v4
       - name: install libomp
@@ -100,6 +104,9 @@ jobs:
 
   macos-x86_64:
     runs-on: macos-15-intel
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
       - uses: actions/checkout@v4
       - name: install libomp
