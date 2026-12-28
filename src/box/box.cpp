@@ -610,6 +610,7 @@ struct Plan {
     bool network = true;
     bool seccomp = true;
     bool writable_root = false;
+    std::vector<std::pair<std::string, std::string>> mounts;
     int out_fd = -1;  // duplicated onto stdout and stderr when >= 0
 };
 
@@ -676,6 +677,14 @@ void bind_dir(const std::string& source, const std::string& target, int err_fd) 
     mkdir_p(plan.merged + "/dev/shm");
     mount_checked("tmpfs", plan.merged + "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, "size=67108864,mode=1777",
                   err_fd);
+
+    // Caller-provided binds, e.g. the agent workspace. They land after the
+    // overlay so they are the same files on every run.
+    for (const auto& mount : plan.mounts) {
+        const std::string target = plan.merged + mount.second;
+        if (fs::is_directory(mount.first)) bind_dir(mount.first, target, err_fd);
+        else bind_file(mount.first, target, err_fd);
+    }
 
     if (plan.network) {  // a private network only has loopback, so these stay as the image left them
         bind_file("/etc/resolv.conf", plan.merged + "/etc/resolv.conf", err_fd);
@@ -806,6 +815,17 @@ Result run(const Spec& spec, const std::function<void(const char*, std::size_t)>
     }
     result.id = id;
 
+    for (const auto& mount : spec.mounts) {
+        if (mount.second.empty() || mount.second.front() != '/') {
+            result.error = "mount target must be an absolute path: " + mount.second;
+            return result;
+        }
+        if (!fs::exists(mount.first)) {
+            result.error = "mount source does not exist: " + mount.first;
+            return result;
+        }
+    }
+
     std::string cg_warn;
     const std::string cgroup = cgroup_setup(id, spec.limits, &cg_warn);
     if (!cg_warn.empty()) std::cerr << "vic box: " << cg_warn << "\n";
@@ -823,6 +843,7 @@ Result run(const Spec& spec, const std::function<void(const char*, std::size_t)>
     plan.network = spec.network;
     plan.seccomp = spec.seccomp;
     plan.writable_root = spec.writable_root;
+    plan.mounts = spec.mounts;
 
     int errpipe[2] = {-1, -1};
     int outpipe[2] = {-1, -1};

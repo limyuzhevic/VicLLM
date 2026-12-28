@@ -1,4 +1,5 @@
 // VicLLM test suite: real code paths, no mocks.
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include "box/box.hpp"
+#include "agents.hpp"
 #include "apikeys.hpp"
 #include "arch_ref.hpp"
 #include "convert.hpp"
@@ -1309,7 +1311,9 @@ void test_studio() {
         arr.array.push_back(std::move(turn));
         return arr;
     }());
-    streamed.set("max_tokens", json::Value::number_of(3));
+    // enough tokens that the byte-level demo model prints something printable
+    // after the control characters are stripped
+    streamed.set("max_tokens", json::Value::number_of(24));
     streamed.set("stream", json::Value::boolean_of(true));
     const HttpReply sse = http_call(port, "POST", "/v1/chat/completions", json::dump(streamed), "localhost", auth);
     CHECK(sse.status == 200);
@@ -1332,7 +1336,7 @@ void test_studio() {
 
     json::Value legacy_stream = json::Value::object_of();
     legacy_stream.set("prompt", json::Value::string_of("hello"));
-    legacy_stream.set("max_tokens", json::Value::number_of(2));
+    legacy_stream.set("max_tokens", json::Value::number_of(24));
     legacy_stream.set("stream", json::Value::boolean_of(true));
     const HttpReply legacy_sse =
         http_call(port, "POST", "/v1/completions", json::dump(legacy_stream), "localhost", auth);
@@ -1384,6 +1388,215 @@ void test_studio() {
     CHECK(http_call(port, "GET", "/v1/models", "", "localhost", auth).status == 401);
     CHECK(http_call(port, "DELETE", "/api/keys/" + key_id).status == 404);
     CHECK(http_call(port, "GET", "/api/keys", "", "localhost", {}).body.find("\"keys\":[]") != std::string::npos);
+
+    // ---- the crew over HTTP: agents, chats, workspaces and the Mika room
+    const HttpReply crew_list = http_call(port, "GET", "/api/agents");
+    CHECK(crew_list.status == 200);
+    const json::Value crew = json::parse(crew_list.body);
+    CHECK(crew.find("agents")->array.size() == 5);
+    CHECK(crew.find("root") != nullptr);
+    const std::string first_id = crew.find("agents")->array[0].find("id")->str_or("");
+    const std::string first_name = crew.find("agents")->array[0].find("name")->str_or("");
+    CHECK(first_id.rfind("a_", 0) == 0);
+    CHECK(!crew.find("agents")->array[0].find("emoji")->str_or("").empty());
+    CHECK(!crew.find("agents")->array[0].find("workspace")->str_or("").empty());
+    CHECK(http_call(port, "GET", "/api/agents/a_nope").status == 404);
+
+    // create: a name is required, and a new agent starts with no container
+    CHECK(http_call(port, "POST", "/api/agents", R"({"emoji":"🫧"})").status == 400);
+    const HttpReply created_agent =
+        http_call(port, "POST", "/api/agents",
+                  R"({"name":"Testy","emoji":"🧪","tagline":"only in tests","persona":"You are Testy.","perms":{"cross_fetch":true}})");
+    CHECK(created_agent.status == 200);
+    const json::Value created_body = json::parse(created_agent.body);
+    const std::string testy = created_body.find("agent")->find("id")->str_or("");
+    CHECK(testy.rfind("a_", 0) == 0);
+    CHECK(created_body.find("agent")->find("perms")->find("container") != nullptr);
+    CHECK(!created_body.find("agent")->find("perms")->find("container")->bool_or(true));
+    CHECK(created_body.find("agent")->find("perms")->find("cross_fetch")->bool_or(false));
+    CHECK(http_call(port, "GET", "/api/agents").body.find("Testy") != std::string::npos);
+    CHECK(http_call(port, "POST", "/api/agents", "{bad").status == 400);
+
+    // patch: rename and grant a container, but never a silent permission gain
+    const HttpReply patched_agent =
+        http_call(port, "PATCH", "/api/agents/" + testy,
+                  R"({"tagline":"renamed","perms":{"container":true,"cross_fetch":true,"approval":true}})");
+    CHECK(patched_agent.status == 200);
+    CHECK(json::parse(patched_agent.body).find("agent")->find("tagline")->str_or("") == "renamed");
+    CHECK(json::parse(patched_agent.body).find("agent")->find("perms")->find("container")->bool_or(false));
+    CHECK(http_call(port, "PATCH", "/api/agents/a_nope", "{}").status == 404);
+
+    // workspaces: list, write, and refuse anything that leaves the directory
+    const HttpReply files_empty = http_call(port, "GET", "/api/agents/" + testy + "/files");
+    CHECK(files_empty.status == 200);
+    CHECK(json::parse(files_empty.body).find("entries")->array.empty());
+    const HttpReply wrote =
+        http_call(port, "PUT", "/api/agents/" + testy + "/files", R"({"path":"notes.md","content":"hello from testy"})");
+    CHECK(wrote.status == 200);
+    const HttpReply files = http_call(port, "GET", "/api/agents/" + testy + "/files");
+    CHECK(files.body.find("notes.md") != std::string::npos);
+    CHECK(http_call(port, "PUT", "/api/agents/" + testy + "/files", R"({"path":"../escape.txt","content":"x"})").status == 400);
+    CHECK(http_call(port, "PUT", "/api/agents/" + testy + "/files", R"({"path":"/etc/passwd","content":"x"})").status == 400);
+    CHECK(http_call(port, "PUT", "/api/agents/" + testy + "/files", R"({"path":"","content":"x"})").status == 400);
+
+    // a direct chat streams and is remembered
+    json::Value dm = json::Value::object_of();
+    dm.set("message", json::Value::string_of("hello testy"));
+    dm.set("max_tokens", json::Value::number_of(4));
+    const HttpReply dm_reply = http_call(port, "POST", "/api/agents/" + testy + "/chat", json::dump(dm));
+    CHECK(dm_reply.status == 200);
+    CHECK(dm_reply.headers.find("text/event-stream") != std::string::npos);
+    CHECK(dm_reply.body.find("\"type\":\"start\"") != std::string::npos);
+    CHECK(dm_reply.body.find("\"type\":\"token\"") != std::string::npos);
+    CHECK(valid_utf8(dm_reply.body));
+    const json::Value dm_done = last_event(dm_reply.body, "done");
+    CHECK(!dm_done.is_null());
+    CHECK(dm_done.find("reply") != nullptr);
+    CHECK(dm_done.find("tokens")->int_or(0) >= 1);
+    CHECK(http_call(port, "POST", "/api/agents/" + testy + "/chat", R"({"message":""})").status == 200);
+    CHECK(http_call(port, "POST", "/api/agents/a_nope/chat", json::dump(dm)).status == 404);
+
+    const HttpReply own_transcript = http_call(port, "GET", "/api/agents/" + testy + "/transcript");
+    CHECK(own_transcript.status == 200);
+    const json::Value own = json::parse(own_transcript.body);
+    CHECK(own.find("messages")->array.size() >= 2);
+    CHECK(own.find("messages")->array[0].find("role")->str_or("") == "user");
+    CHECK(own.find("messages")->array[0].find("content")->str_or("") == "hello testy");
+    bool saw_assistant = false;
+    for (const json::Value& message : own.find("messages")->array) {
+        if (message.find("role") != nullptr && message.find("role")->str_or("") == "assistant") {
+            saw_assistant = true;
+            CHECK(message.find("emoji")->str_or("") == "🧪");
+            CHECK(message.find("name")->str_or("") == "Testy");
+        }
+    }
+    CHECK(saw_assistant);
+
+    // running a command: refused without a container, and the refusal is audited
+    const HttpReply no_container =
+        http_call(port, "POST", "/api/agents/" + first_id + "/run", R"({"command":"echo hi"})");
+    CHECK(no_container.status == 200);
+    const json::Value refused = json::parse(no_container.body);
+    CHECK(!refused.find("ok")->bool_or(true));
+    CHECK(refused.find("error")->str_or("").find("container permission") != std::string::npos);
+    // an agent with a container still cannot run in this test process (not root)
+    if (::geteuid() != 0) {
+        const HttpReply not_root =
+            http_call(port, "POST", "/api/agents/" + testy + "/run", R"({"command":"echo hi"})");
+        CHECK(not_root.status == 200);
+        CHECK(json::parse(not_root.body).find("error")->str_or("").find("root") != std::string::npos);
+    }
+
+    // copying a file out of another agent's workspace
+    const HttpReply fetched = http_call(port, "POST", "/api/agents/" + testy + "/fetch",
+                                        json::dump([&] {
+                                            json::Value body = json::Value::object_of();
+                                            body.set("from", json::Value::string_of(first_id));
+                                            body.set("path", json::Value::string_of("nothing.txt"));
+                                            return body;
+                                        }()));
+    CHECK(fetched.status == 404);  // the file does not exist yet
+    // put a file in the first agent's workspace, then fetch it into Testy's
+    CHECK(http_call(port, "PUT", "/api/agents/" + first_id + "/files", R"({"path":"secret.txt","content":"from the fox"})")
+              .status == 200);
+    json::Value crew_fetch = json::Value::object_of();
+    crew_fetch.set("from", json::Value::string_of(first_id));
+    crew_fetch.set("path", json::Value::string_of("secret.txt"));
+    const HttpReply got = http_call(port, "POST", "/api/agents/" + testy + "/fetch", json::dump(crew_fetch));
+    CHECK(got.status == 200);
+    CHECK(got.body.find("from the fox") != std::string::npos);
+    CHECK(got.body.find("shared/secret.txt") != std::string::npos);
+    CHECK(http_call(port, "GET", "/api/agents/" + testy + "/files").body.find("shared") != std::string::npos);
+    // no reading back out of the workspace, and no reading your own
+    crew_fetch.set("path", json::Value::string_of("../agents.json"));
+    CHECK(http_call(port, "POST", "/api/agents/" + testy + "/fetch", json::dump(crew_fetch)).status == 400);
+    crew_fetch.set("from", json::Value::string_of(testy));
+    crew_fetch.set("path", json::Value::string_of("notes.md"));
+    CHECK(http_call(port, "POST", "/api/agents/" + testy + "/fetch", json::dump(crew_fetch)).status == 404);
+    crew_fetch.set("from", json::Value::string_of("a_nope"));
+    CHECK(http_call(port, "POST", "/api/agents/" + testy + "/fetch", json::dump(crew_fetch)).status == 404);
+    // an agent without cross_fetch cannot read anyone
+    const std::string bit_id = [&] {
+        for (const json::Value& agent : crew.find("agents")->array) {
+            if (!agent.find("perms")->find("cross_fetch")->bool_or(true)) return agent.find("id")->str_or("");
+        }
+        return std::string();
+    }();
+    if (!bit_id.empty()) {
+        crew_fetch.set("from", json::Value::string_of(first_id));
+        crew_fetch.set("path", json::Value::string_of("secret.txt"));
+        const HttpReply denied = http_call(port, "POST", "/api/agents/" + bit_id + "/fetch", json::dump(crew_fetch));
+        CHECK(denied.status == 403);
+    }
+
+    // Mika: every enabled agent takes a turn on one machine
+    json::Value room = json::Value::object_of();
+    room.set("message", json::Value::string_of("say hi, crew"));
+    room.set("max_tokens", json::Value::number_of(2));
+    const HttpReply room_reply = http_call(port, "POST", "/api/mika/chat", json::dump(room));
+    CHECK(room_reply.status == 200);
+    CHECK(room_reply.body.find("\"type\":\"agent_start\"") != std::string::npos);
+    CHECK(room_reply.body.find("\"type\":\"agent_done\"") != std::string::npos);
+    CHECK(room_reply.body.find("\"speakers\":6") != std::string::npos);  // five seeded plus Testy
+    CHECK(valid_utf8(room_reply.body));
+    const HttpReply room_log = http_call(port, "GET", "/api/mika");
+    CHECK(room_log.status == 200);
+    const json::Value room_json = json::parse(room_log.body);
+    CHECK(room_json.find("room")->str_or("") == "Mika");
+    CHECK(room_json.find("messages")->array.size() >= 7);  // the user turn plus one reply per agent
+    bool saw_emoji = false;
+    for (const json::Value& message : room_json.find("messages")->array) {
+        if (!message.find("emoji")->str_or("").empty()) saw_emoji = true;
+    }
+    CHECK(saw_emoji);
+    // filtering to one speaker still works
+    json::Value solo = json::Value::object_of();
+    solo.set("message", json::Value::string_of("just you"));
+    solo.set("max_tokens", json::Value::number_of(2));
+    json::Value only = json::Value::array_of();
+    only.array.push_back(json::Value::string_of(first_id));
+    solo.set("agents", std::move(only));
+    const HttpReply solo_reply = http_call(port, "POST", "/api/mika/chat", json::dump(solo));
+    CHECK(solo_reply.status == 200);
+    CHECK(solo_reply.body.find("\"speakers\":1") != std::string::npos);
+    CHECK(http_call(port, "POST", "/api/mika/chat", R"({"message":""})").status == 200);
+
+    // parallel run: one command, one result per agent, permissions respected
+    const HttpReply parallel = http_call(port, "POST", "/api/agents/parallel", R"({"command":"echo hi"})");
+    CHECK(parallel.status == 200);
+    const json::Value pr = json::parse(parallel.body);
+    CHECK(pr.find("results")->array.size() == 6);
+    for (const json::Value& result : pr.find("results")->array) {
+        CHECK(result.find("name") != nullptr);
+        CHECK(result.find("ok")->bool_or(true) == false);  // nothing can run as a non-root test process
+        CHECK(!result.find("error")->str_or("").empty());
+    }
+    CHECK(http_call(port, "POST", "/api/agents/parallel", R"({"command":""})").status == 400);
+
+    // the audit log recorded the refusals, and the panel can read them back
+    const HttpReply audit_reply = http_call(port, "GET", "/api/agents/audit");
+    CHECK(audit_reply.status == 200);
+    CHECK(audit_reply.body.find("\"action\":\"run\"") != std::string::npos);
+    CHECK(audit_reply.body.find("\"ok\":false") != std::string::npos);
+    CHECK(audit_reply.body.find("\"action\":\"fetch\"") != std::string::npos);
+    CHECK(audit_reply.body.find("\"path\"") != std::string::npos);
+
+    // clearing a transcript leaves the agent in place
+    CHECK(http_call(port, "DELETE", "/api/agents/" + testy + "/transcript").status == 200);
+    CHECK(json::parse(http_call(port, "GET", "/api/agents/" + testy + "/transcript").body)
+              .find("messages")
+              ->array.empty());
+    CHECK(http_call(port, "DELETE", "/api/mika").status == 200);
+    CHECK(http_call(port, "DELETE", "/api/agents/" + testy).status == 200);
+    CHECK(http_call(port, "DELETE", "/api/agents/" + testy).status == 404);
+    CHECK(http_call(port, "GET", "/api/agents").body.find("Testy") == std::string::npos);
+
+    // the launched page loads every asset it asks for
+    for (const char* asset : {"/crew.js", "/app.js", "/app.css"}) {
+        const HttpReply served = http_call(port, "GET", asset);
+        CHECK(served.status == 200);
+        CHECK(!served.body.empty());
+    }
 
     CHECK(http_call(port, "POST", "/api/models/" + served_id + "/remove", "{}").status == 200);
     state = json::parse(http_call(port, "GET", "/api/state").body);
@@ -1504,6 +1717,185 @@ double run_arch_case(const victest::ArchCase& c, const std::string& label, bool*
     fs::remove_all(dir);
     fs::remove(vic);
     return worst;
+}
+
+
+// ------------------------------------------------------------------ crew
+
+void test_agents() {
+    const std::filesystem::path home = std::filesystem::temp_directory_path() / "vic-agents-test";
+    std::filesystem::remove_all(home);
+    std::filesystem::create_directories(home);
+
+    // ---- the starter crew: five bots, each with an emoji and an id
+    const std::vector<Agent> defaults = AgentStore::defaults();
+    CHECK(defaults.size() == 5);
+    std::vector<std::string> ids;
+    for (const Agent& agent : defaults) {
+        CHECK(!agent.name.empty());
+        CHECK(!agent.emoji.empty());
+        CHECK(!agent.persona.empty());
+        CHECK(agent.id.rfind("a_", 0) == 0);
+        CHECK(agent.perms.approval);           // nobody runs anything unattended by default
+        CHECK(ids.end() == std::find(ids.begin(), ids.end(), agent.id));
+        ids.push_back(agent.id);
+    }
+
+    // ---- the store seeds on first read and survives a round trip
+    const std::string file = (home / "agents.json").string();
+    {
+        AgentStore store(file);
+        store.load();
+        CHECK(store.agents().size() == 5);
+        CHECK(store.find(store.agents()[0].id) != nullptr);
+        CHECK(store.find("a_nope") == nullptr);
+        CHECK(std::filesystem::exists(file));
+    }
+    {
+        AgentStore store(file);
+        store.load();
+        CHECK(store.agents().size() == 5);
+        Agent custom;
+        custom.name = "Mika";
+        custom.emoji = "🫧";
+        custom.persona = "You keep the room tidy.";
+        custom.perms.container = true;
+        std::string error;
+        CHECK(store.upsert(custom, &error));
+        CHECK(store.agents().size() == 6);
+        const Agent* created = store.find(store.agents().back().id);
+        CHECK(created != nullptr);
+        if (created != nullptr) {
+            CHECK(created->name == "Mika");
+            CHECK(created->perms.container);
+            CHECK(!created->perms.network);  // untouched permissions keep their default
+        }
+        Agent unnamed;
+        CHECK(!store.upsert(unnamed, &error));  // a name is mandatory
+        CHECK(!error.empty());
+        const std::string id = store.agents().back().id;
+        CHECK(store.workspace(id).find(id) != std::string::npos);
+        CHECK(store.remove(id));
+        CHECK(store.agents().size() == 5);
+        CHECK(!store.remove(id));
+    }
+
+    // ---- transcripts: append, reload, replace, clear, and no path tricks
+    {
+        TranscriptStore transcripts((home / "agents").string());
+        AgentTranscript transcript;
+        CHECK(transcripts.load("mika", &transcript));
+        CHECK(transcript.messages.empty());
+        AgentMessage hello;
+        hello.role = "user";
+        hello.content = "hi crew";
+        CHECK(transcripts.append("mika", hello));
+        AgentMessage reply;
+        reply.role = "assistant";
+        reply.agent = defaults[0].id;
+        reply.name = defaults[0].name;
+        reply.emoji = defaults[0].emoji;
+        reply.content = "hey";
+        CHECK(transcripts.append("mika", reply));
+        CHECK(transcripts.load("mika", &transcript));
+        CHECK(transcript.messages.size() == 2);
+        CHECK(transcript.messages[1].emoji == defaults[0].emoji);
+        CHECK(!transcript.updated.empty());
+
+        CHECK(!TranscriptStore::valid_key("../escape"));
+        CHECK(!TranscriptStore::valid_key("with space"));
+        CHECK(!TranscriptStore::valid_key(""));
+        CHECK(TranscriptStore::valid_key("a_1234ab"));
+        CHECK(!transcripts.load("../escape", &transcript));
+        CHECK(!transcripts.append("../escape", hello));
+
+        std::vector<AgentMessage> replaced{hello};
+        CHECK(transcripts.replace("mika", replaced));
+        CHECK(transcripts.load("mika", &transcript));
+        CHECK(transcript.messages.size() == 1);
+        CHECK(transcripts.clear("mika"));
+        CHECK(transcripts.load("mika", &transcript));
+        CHECK(transcript.messages.empty());
+    }
+
+    // ---- the tool protocol
+    const ToolCall plain = parse_tool_call("just talk to me");
+    CHECK(!plain.present);
+    const ToolCall marker = parse_tool_call("sure, looking\n<<run: ls -la /work>>");
+    CHECK(marker.present);
+    CHECK(marker.command == "ls -la /work");
+    const ToolCall xml = parse_tool_call("<run>echo hi</run> done");
+    CHECK(xml.present);
+    CHECK(xml.command == "echo hi");
+    const ToolCall fenced = parse_tool_call("```\n<<run: `whoami`>>\n```");
+    CHECK(fenced.present);
+    CHECK(fenced.command == "whoami");
+    const ToolCall empty = parse_tool_call("<<run: >>");
+    CHECK(!empty.present);
+    const ToolCall unclosed = parse_tool_call("<<run: ls");
+    CHECK(!unclosed.present);
+    // only the first call in a reply is honoured
+    const ToolCall twice = parse_tool_call("<<run: one>> then <<run: two>>");
+    CHECK(twice.present);
+    CHECK(twice.command == "one");
+    // the marker never reaches the user
+    CHECK(strip_tool_markers("sure, looking\n<<run: ls>>").find("<<run") == std::string::npos);
+    CHECK(strip_tool_markers("no markers here") == "no markers here");
+
+    // ---- the system prompt describes the real capabilities, not more
+    Agent talker = defaults[0];
+    talker.perms.container = false;
+    const std::string quiet = agent_system_prompt(talker, false);
+    CHECK(quiet.find(talker.name) != std::string::npos);
+    CHECK(quiet.find("<<run:") == std::string::npos);  // no tool syntax without a container
+    CHECK(quiet.find("cannot run commands") != std::string::npos);
+    talker.perms.container = true;
+    talker.perms.network = false;
+    const std::string can = agent_system_prompt(talker, true);
+    CHECK(can.find("<<run: COMMAND>>") != std::string::npos);
+    CHECK(can.find("no network access") != std::string::npos);
+    CHECK(can.find("one machine") != std::string::npos);  // the room shares a computer
+
+    // ---- path confinement: the workspace is a boundary, not a suggestion
+    const std::string root = (home / "confine").string();
+    std::filesystem::create_directories(root + "/inner");
+    {
+        std::ofstream(root + "/inner/notes.txt") << "hello";
+        std::ofstream(root + "/../outside.txt") << "secret";
+    }
+    CHECK(confine_path(root, "../outside.txt").empty());
+    CHECK(confine_path(root, "..").empty());
+    CHECK(confine_path(root, "/etc/passwd").empty());
+    CHECK(confine_path(root, "inner/../../outside.txt").empty());
+    CHECK(confine_path(root, "").empty());
+    CHECK(confine_path(root, "inner/notes.txt").size() > root.size());
+    CHECK(confine_path(root, "new/file.txt").find("new/file.txt") != std::string::npos);
+    std::error_code ec;
+    std::filesystem::create_symlink((home / "outside.txt").string(), root + "/inner/link", ec);
+    if (!ec) CHECK(confine_path(root, "inner/link").empty());  // a symlink must not lead out
+
+    // ---- rate limit and audit trail
+    RateLimiter limiter(3);
+    CHECK(limiter.allow("a_1"));
+    CHECK(limiter.allow("a_1"));
+    CHECK(limiter.allow("a_1"));
+    CHECK(!limiter.allow("a_1"));
+    CHECK(limiter.allow("a_2"));  // each agent has its own budget
+
+    const std::string audit_file = (home / "audit.jsonl").string();
+    AuditLog audit(audit_file);
+    audit.write("a_1", "run", "ls", true, "exit 0");
+    audit.write("a_2", "run", "rm -rf /", false, "no container permission");
+    CHECK(std::filesystem::exists(audit_file));
+    const std::vector<json::Value> entries = audit.tail(10);
+    CHECK(entries.size() == 2);
+    CHECK(entries[0].find("action")->str_or("") == "run");
+    CHECK(entries[0].find("ok")->bool_or(false));
+    CHECK(!entries[1].find("ok")->bool_or(true));
+    CHECK(audit.tail(1).size() == 1);  // the panel asks for the newest few
+    CHECK(!entries[0].find("at")->str_or("").empty());
+
+    std::filesystem::remove_all(home);
 }
 
 void test_architectures() {
@@ -2108,6 +2500,7 @@ int main(int argc, char** argv) {
         {"kv", test_kv_quant},
         {"npu", test_npu_backend},
         {"studio", test_studio},
+        {"agents", test_agents},
         {"box", test_box},
         {"architectures", test_architectures},
         {"devices", test_devices},

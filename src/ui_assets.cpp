@@ -71,6 +71,10 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><circle cx="12" cy="12" r="8" opacity=".45"/></svg>
       <span>Agent</span>
     </button>
+    <button class="nav-item" data-view="crew">
+      <svg viewBox="0 0 24 24"><circle cx="9" cy="9" r="3"/><circle cx="16.5" cy="10.5" r="2.4" opacity=".7"/><path d="M3.6 19c.6-3 2.9-4.6 5.4-4.6s4.8 1.6 5.4 4.6"/><path d="M14.6 15.2c2 .2 3.4 1.5 3.9 3.6" opacity=".7"/></svg>
+      <span>Crew</span>
+    </button>
     <button class="nav-item" data-view="models">
       <svg viewBox="0 0 24 24"><path d="M12 3 21 8v8l-9 5-9-5V8z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>
       <span>Models</span>
@@ -139,6 +143,57 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
         </div>
       </form>
       <div class="hint" id="hint">Enter to send &middot; Shift+Enter for a new line</div>
+    </div>
+  </section>
+
+  <section class="view view-crew" id="view-crew">
+    <header class="page-head">
+      <div>
+        <h2>Crew</h2>
+        <p>Agents with a personality, their own workspace and — with your say-so — their own container.</p>
+      </div>
+      <div class="head-actions">
+        <button class="ghost" id="crewAuditBtn">Audit log</button>
+        <button class="primary" id="crewAddBtn">
+          <svg viewBox="0 0 24 24" class="plus"><path d="M12 5v14M5 12h14"/></svg>
+          New agent
+        </button>
+      </div>
+    </header>
+
+    <div class="crew-grid">
+      <aside class="crew-list" id="crewList" aria-label="Agents"></aside>
+
+      <div class="crew-room">
+        <div class="room-head">
+          <div class="room-tabs" role="tablist">
+            <button class="room-tab is-active" data-room="mika" role="tab">🫧 Mika</button>
+            <span class="room-dm" id="roomDm" hidden></span>
+          </div>
+          <div class="room-tools">
+            <button class="ghost small" id="crewParallelBtn" title="Run one command on every agent's machine">Run on all</button>
+            <button class="ghost small" id="crewClearBtn" title="Clear this conversation">Clear</button>
+          </div>
+        </div>
+
+        <div class="room-note" id="roomNote">
+          Mika is the shared room: every agent answers in turn, and they all share one machine.
+        </div>
+
+        <div class="room-transcript" id="roomTranscript"></div>
+
+        <form class="composer crew-composer" id="crewComposer">
+          <textarea id="crewInput" rows="1" placeholder="Say something to the crew&hellip;" spellcheck="false"></textarea>
+          <div class="composer-bar">
+            <span class="crew-who" id="crewWho">🫧 Mika</span>
+            <div class="grow"></div>
+            <button type="button" class="stop" id="crewStop" hidden><span></span>Stop</button>
+            <button type="submit" class="send" aria-label="Send">
+              <svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
   </section>
 
@@ -325,9 +380,58 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
   </form>
 </dialog>
 
+<dialog class="sheet" id="crewDialog">
+  <form method="dialog" class="sheet-inner" id="crewForm">
+    <h3>New agent</h3>
+    <p class="sheet-sub">A name, an emoji and a personality. Permissions stay off until you grant them.</p>
+    <div class="crew-form-row">
+      <label class="field emoji-field">
+        <span>Emoji</span>
+        <input id="crewEmoji" value="🤖" maxlength="4" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>Name</span>
+        <input id="crewName" placeholder="Mika" spellcheck="false" required>
+      </label>
+    </div>
+    <label class="field">
+      <span>One line</span>
+      <input id="crewTagline" placeholder="keeps the room tidy" spellcheck="false">
+    </label>
+    <label class="field">
+      <span>Personality</span>
+      <textarea id="crewPersona" rows="4" placeholder="You are&hellip; answer in two sentences." spellcheck="false"></textarea>
+    </label>
+    <div class="perm-row">
+      <label class="check"><input type="checkbox" id="permContainer"> own container</label>
+      <label class="check"><input type="checkbox" id="permNetwork"> network</label>
+      <label class="check"><input type="checkbox" id="permFetch"> read other workspaces</label>
+      <label class="check"><input type="checkbox" id="permApproval" checked> ask before running</label>
+    </div>
+    <p class="sheet-error" id="crewError" hidden></p>
+    <div class="sheet-actions">
+      <button type="button" class="ghost" id="crewCancel">Cancel</button>
+      <button type="submit" class="primary" id="crewConfirm">Create agent</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="sheet wide" id="auditDialog">
+  <div class="sheet-inner">
+    <h3>Audit log</h3>
+    <p class="sheet-sub">Every command, refusal and file copy, newest last.</p>
+    <div class="audit-list" id="auditList"></div>
+    <p class="field-note" id="auditPath"></p>
+    <div class="sheet-actions">
+      <button type="button" class="ghost" id="auditClose">Close</button>
+    </div>
+  </div>
+</dialog>
+
 <div class="toasts" id="toasts"></div>
 
 <script src="/app.js" defer></script>
+<script src="/crew.js" defer></script>
 </body>
 </html>
 )VIC_INDEX";
@@ -1620,6 +1724,249 @@ html[data-theme="light"] .field input { background: rgba(255, 255, 255, .6); }
   .key-row { grid-template-columns: 10px 1fr auto; grid-auto-rows: auto; }
   .key-row .key-prefix, .key-row .key-meta { grid-column: 2 / -1; }
 }
+
+/* ------------------------------------------------------------------- crew */
+
+.view-crew {
+  display: flex;
+  flex-direction: column;
+  padding: 34px clamp(18px, 3vw, 40px) 22px;
+  min-height: 0;
+  overflow: hidden;
+}
+.view-crew .page-head { width: 100%; margin-bottom: 18px; }
+.head-actions { display: flex; gap: 10px; align-items: center; }
+
+.crew-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 268px) minmax(0, 1fr);
+  gap: 18px;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: 1240px;
+  margin: 0 auto;
+}
+
+.crew-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  padding-right: 4px;
+  padding-bottom: 12px;
+}
+
+.crew-card {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  text-align: left;
+  padding: 12px 13px;
+  border-radius: 18px;
+  border: 1px solid var(--glass-line);
+  background: linear-gradient(150deg, rgba(255, 255, 255, .08), rgba(255, 255, 255, .025));
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: transform .16s ease, border-color .16s ease, background .16s ease;
+}
+.crew-card:hover { transform: translateY(-1px); border-color: rgba(255, 255, 255, .28); }
+.crew-card.is-active {
+  border-color: color-mix(in oklab, var(--accent) 62%, transparent);
+  background: linear-gradient(150deg, color-mix(in oklab, var(--accent) 20%, transparent), rgba(255, 255, 255, .04));
+  box-shadow: 0 12px 30px rgba(0, 0, 0, .22);
+}
+.crew-card.is-off { opacity: .5; }
+.crew-emoji {
+  font-size: 24px;
+  line-height: 1;
+  filter: drop-shadow(0 4px 10px rgba(0, 0, 0, .35));
+}
+.crew-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.crew-name { font-weight: 650; font-size: 14px; letter-spacing: .01em; }
+.crew-tag { font-size: 12px; color: var(--ink-faint); }
+.crew-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.badge {
+  font-size: 10px;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, .16);
+  color: var(--ink-faint);
+}
+.badge.net { color: #7bd7ff; border-color: rgba(123, 215, 255, .35); }
+.badge.ask { color: #ffd479; border-color: rgba(255, 212, 121, .35); }
+
+.crew-room {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-radius: 24px;
+  border: 1px solid var(--glass-line);
+  background: linear-gradient(160deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, .02));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .14), 0 24px 60px rgba(0, 0, 0, .22);
+  backdrop-filter: blur(22px) saturate(150%);
+  -webkit-backdrop-filter: blur(22px) saturate(150%);
+  overflow: hidden;
+}
+.room-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, .08);
+}
+.room-tabs { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.room-tab {
+  border: 1px solid rgba(255, 255, 255, .14);
+  background: rgba(255, 255, 255, .04);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.room-tab.is-active {
+  background: linear-gradient(150deg, rgba(255, 143, 99, .3), rgba(138, 123, 255, .22));
+  border-color: rgba(255, 255, 255, .3);
+}
+.room-dm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklab, var(--accent) 55%, transparent);
+  background: color-mix(in oklab, var(--accent) 18%, transparent);
+}
+.room-emoji { font-size: 15px; }
+.room-tools { display: flex; gap: 8px; }
+.room-note {
+  padding: 9px 18px;
+  font-size: 12px;
+  color: var(--ink-faint);
+  border-bottom: 1px solid rgba(255, 255, 255, .06);
+}
+.room-note code { font-size: 11px; }
+
+.room-transcript {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.crew-turn { display: flex; gap: 10px; align-items: flex-start; }
+.crew-turn .avatar {
+  width: 30px; height: 30px;
+  display: grid; place-items: center;
+  border-radius: 10px;
+  font-size: 16px;
+  background: color-mix(in oklab, var(--accent) 22%, transparent);
+  border: 1px solid color-mix(in oklab, var(--accent) 40%, transparent);
+  flex: none;
+}
+.crew-turn .bubble {
+  max-width: min(680px, 82%);
+  padding: 10px 14px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, .05);
+  border: 1px solid rgba(255, 255, 255, .08);
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.crew-turn .bubble.tool { background: rgba(10, 12, 20, .55); border-color: rgba(255, 255, 255, .12); }
+.turn-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; font-size: 12px; }
+.turn-head .who { color: var(--ink-faint); letter-spacing: .02em; }
+.tool-exit.ok { color: #7bf1a8; }
+.tool-exit.bad { color: #ff8f9a; }
+.crew-turn pre {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, .35);
+  font-size: 12px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+
+.tool-card {
+  align-self: stretch;
+  border-radius: 16px;
+  border: 1px dashed rgba(255, 212, 121, .45);
+  background: rgba(255, 212, 121, .07);
+  padding: 10px 14px;
+  font-size: 13px;
+}
+.tool-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tool-emoji { font-size: 16px; }
+.tool-title { color: var(--ink-faint); }
+.tool-cmd { font-size: 12px; }
+.tool-body { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.tool-wait { color: var(--ink-faint); font-size: 12px; }
+.tool-body pre {
+  width: 100%;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, .35);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+.crew-composer { margin: 0 14px 14px; }
+.crew-who { font-size: 12px; color: var(--ink-faint); }
+
+.crew-form-row { display: flex; gap: 10px; }
+.emoji-field { width: 74px; flex: none; }
+.emoji-field input { text-align: center; font-size: 18px; }
+.perm-row { display: flex; flex-wrap: wrap; gap: 14px; margin: 4px 0 2px; }
+.check { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-soft); }
+
+.sheet.wide { max-width: 760px; width: min(760px, 92vw); }
+.audit-list {
+  max-height: 52vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0 8px;
+}
+.audit-row {
+  display: grid;
+  grid-template-columns: 130px 22px 82px 110px minmax(0, 1fr) minmax(0, 150px);
+  gap: 8px;
+  align-items: center;
+  padding: 6px 9px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, .04);
+  font-size: 12px;
+}
+.audit-row.bad { background: rgba(255, 120, 130, .08); }
+.audit-time { color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+.audit-agent { font-weight: 600; }
+.audit-action { color: var(--ink-faint); }
+.audit-detail, .audit-note {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.audit-note { color: var(--ink-faint); }
+
+@media (max-width: 900px) {
+  .crew-grid { grid-template-columns: 1fr; }
+  .crew-list { flex-direction: row; overflow-x: auto; overflow-y: hidden; }
+  .crew-card { min-width: 210px; }
+  .audit-row { grid-template-columns: 1fr; }
+}
 )VIC_CSS";
 const char kui_app_js[] = R"VIC_JS(/* Vic Studio - UI logic. Vanilla JS, no framework, no build step.
    Talks to the local Vic Studio server: /api/state, /api/models, /api/chats and
@@ -1974,7 +2321,8 @@ function wireApi() {
 
 function syncUrl() {
   const params = new URLSearchParams(location.search);
-  if (state.view === 'models') params.set('view', 'models');
+  if (state.view === 'crew') params.set('view', 'crew');
+  else if (state.view === 'models') params.set('view', 'models');
   else if (state.view === 'sandbox') params.set('view', 'sandbox');
   else if (state.view === 'api') params.set('view', 'api');
   else params.delete('view');
@@ -1993,6 +2341,7 @@ function setView(view) {
   if (view === 'models') refresh();
   if (view === 'sandbox') refreshBox();
   if (view === 'api') refreshKeys();
+  if (view === 'crew' && typeof crewRefresh === 'function') crewRefresh();
 }
 
 function setCollapsed(collapsed) {
@@ -2692,7 +3041,8 @@ async function boot() {
   await refresh();
   const params = new URLSearchParams(location.search);
   const linkedChat = params.get('chat');
-  if (params.get('view') === 'models') setView('models');
+  if (params.get('view') === 'crew') setView('crew');
+  else if (params.get('view') === 'models') setView('models');
   else if (params.get('view') === 'sandbox') setView('sandbox');
   else if (params.get('view') === 'api') setView('api');
   if (linkedChat) openChat(linkedChat);
@@ -2705,6 +3055,485 @@ async function boot() {
 
 document.addEventListener('DOMContentLoaded', boot);
 )VIC_JS";
+const char kui_crew_js[] = R"VIC_CREW_JS(/* Vic Studio - the Crew page: agents, the Mika room, containers and workspaces.
+   Loaded after app.js and uses its helpers (esc, markdown, toast, api, setView). */
+
+'use strict';
+
+const crew = {
+  agents: [],
+  root: false,
+  room: 'mika', // 'mika' or an agent id
+  messages: [],
+  busy: false,
+  controller: null,
+  pending: null, // {agent, command} waiting for approval
+  who: [], // agents that answered the last Mika message
+};
+
+const crewEls = {
+  list: () => $('#crewList'),
+  transcript: () => $('#roomTranscript'),
+  input: () => $('#crewInput'),
+  form: () => $('#crewComposer'),
+  who: () => $('#crewWho'),
+  note: () => $('#roomNote'),
+  dm: () => $('#roomDm'),
+  stop: () => $('#crewStop'),
+  dialog: () => $('#crewDialog'),
+  audit: () => $('#auditDialog'),
+};
+
+/* ---------------------------------------------------------------- helpers */
+
+function crewAgent(id) {
+  return crew.agents.find((a) => a.id === id) || null;
+}
+
+function crewTurn(message) {
+  const node = document.createElement('div');
+  node.className = 'turn crew-turn';
+  const who = message.role === 'user' ? { name: 'you', emoji: '', color: '' } : message;
+  const agent = message.agent ? crewAgent(message.agent) : null;
+  const color = (agent && agent.color) || '#ff8a4c';
+  const tool = message.role === 'tool';
+  node.innerHTML = `
+    <div class="avatar" style="--accent:${esc(color)}">${esc(who.emoji || '🙂')}</div>
+    <div class="bubble${tool ? ' tool' : ''}">
+      <div class="turn-head">
+        <span class="who">${esc(who.name || 'agent')}</span>
+        ${tool ? `<span class="tool-cmd"><code>${esc(message.command || '')}</code></span>` : ''}
+        ${tool ? `<span class="tool-exit ${message.ok ? 'ok' : 'bad'}">exit ${esc(String(message.exit_code))}</span>` : ''}
+      </div>
+      <div class="content">${tool ? `<pre>${esc(message.content || '')}</pre>` : markdown(message.content || '')}</div>
+    </div>`;
+  return node;
+}
+
+function crewRender() {
+  const box = crewEls.transcript();
+  box.innerHTML = '';
+  if (!crew.messages.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-inline crew-empty';
+    empty.textContent =
+      crew.room === 'mika'
+        ? 'Nobody has said anything yet. Ask the crew something.'
+        : 'This is a direct line to ' + (crewAgent(crew.room)?.name || 'the agent') + '.';
+    box.appendChild(empty);
+  }
+  for (const message of crew.messages) box.appendChild(crewTurn(message));
+  box.scrollTop = box.scrollHeight;
+}
+
+function crewRenderList() {
+  const list = crewEls.list();
+  list.innerHTML = '';
+  for (const agent of crew.agents) {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = `crew-card${crew.room === agent.id ? ' is-active' : ''}${agent.enabled ? '' : ' is-off'}`;
+    card.style.setProperty('--accent', agent.color || '#ff8a4c');
+    card.innerHTML = `
+      <span class="crew-emoji">${esc(agent.emoji)}</span>
+      <span class="crew-body">
+        <span class="crew-name">${esc(agent.name)}</span>
+        <span class="crew-tag">${esc(agent.tagline || 'no tagline')}</span>
+        <span class="crew-badges">
+          ${agent.perms.container ? '<span class="badge">container</span>' : ''}
+          ${agent.perms.network ? '<span class="badge net">net</span>' : ''}
+          ${agent.perms.cross_fetch ? '<span class="badge">reads others</span>' : ''}
+          ${agent.perms.approval ? '<span class="badge ask">asks first</span>' : ''}
+        </span>
+      </span>`;
+    card.addEventListener('click', () => crewOpen(agent.id));
+    list.appendChild(card);
+  }
+  if (!crew.agents.length) {
+    list.innerHTML = '<div class="empty-inline">No agents yet.</div>';
+  }
+}
+
+function crewSetRoom(room) {
+  crew.room = room;
+  crew.pending = null;
+  document.querySelectorAll('.room-tab').forEach((tab) => {
+    tab.classList.toggle('is-active', room === 'mika');
+  });
+  const dm = crewEls.dm();
+  const agent = crewAgent(room);
+  if (agent) {
+    dm.hidden = false;
+    dm.innerHTML = `<span class="room-emoji">${esc(agent.emoji)}</span> ${esc(agent.name)}`;
+    dm.style.setProperty('--accent', agent.color || '#ff8a4c');
+    crewEls.note().innerHTML = agent.perms.container
+      ? `Direct line. ${esc(agent.name)} can run commands in its own container${
+          agent.perms.approval ? ' — you approve each one' : ''
+        }. Workspace: <code>${esc(agent.workspace || '')}</code>`
+      : `Direct line. ${esc(agent.name)} has no container; it can still write in its own workspace.`;
+    crewEls.who().textContent = `${agent.emoji} ${agent.name}`;
+    crewEls.input().placeholder = `Message ${agent.name}…`;
+  } else {
+    dm.hidden = true;
+    crewEls.note().textContent =
+      'Mika is the shared room: every agent answers in turn, and they all share one machine.';
+    crewEls.who().textContent = '🫧 Mika';
+    crewEls.input().placeholder = 'Say something to the crew…';
+  }
+  crewRenderList();
+  crewLoadTranscript();
+}
+
+async function crewRefresh() {
+  try {
+    const data = await api('/api/agents');
+    crew.agents = data.agents || [];
+    crew.root = !!data.root;
+  } catch (err) {
+    toast(err.message, 'err');
+    return;
+  }
+  crewRenderList();
+  crewSetRoom(crew.room === 'mika' || crewAgent(crew.room) ? crew.room : 'mika');
+}
+
+async function crewLoadTranscript() {
+  try {
+    if (crew.room === 'mika') {
+      const data = await api('/api/mika');
+      crew.messages = data.messages || [];
+    } else {
+      const data = await api(`/api/agents/${crew.room}/transcript`);
+      crew.messages = data.messages || [];
+    }
+  } catch (err) {
+    crew.messages = [];
+    toast(err.message, 'err');
+  }
+  crewRender();
+}
+
+async function crewOpen(agentId) {
+  crewSetRoom(agentId);
+  setTimeout(() => crewEls.input().focus(), 40);
+}
+
+/* --------------------------------------------------------------- streaming */
+
+function crewAppendTurn(message) {
+  crew.messages.push(message);
+  const box = crewEls.transcript();
+  const empty = box.querySelector('.crew-empty');
+  if (empty) empty.remove();
+  box.appendChild(crewTurn(message));
+  box.scrollTop = box.scrollHeight;
+}
+
+function crewBubble(agent, role) {
+  const node = crewTurn({ role, agent: agent.id, name: agent.name, emoji: agent.emoji, content: '' });
+  const box = crewEls.transcript();
+  const empty = box.querySelector('.crew-empty');
+  if (empty) empty.remove();
+  box.appendChild(node);
+  box.scrollTop = box.scrollHeight;
+  return node;
+}
+
+async function crewSend(event) {
+  if (event) event.preventDefault();
+  const input = crewEls.input();
+  const text = input.value.trim();
+  if (!text || crew.busy) return;
+  if (!state.ready) {
+    toast('Load a model first: Models → Run', 'err');
+    setView('models');
+    return;
+  }
+
+  crew.busy = true;
+  crewEls.stop().hidden = false;
+  input.value = '';
+  input.style.height = 'auto';
+  crewAppendTurn({ role: 'user', content: text });
+
+  const endpoint = crew.room === 'mika' ? '/api/mika/chat' : `/api/agents/${crew.room}/chat`;
+  const body = { message: text, max_tokens: crew.room === 'mika' ? 160 : 256 };
+  crew.controller = new AbortController();
+
+  let current = null; // {agent, node, text}
+  let pending = null;
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: crew.controller.signal,
+    });
+    if (!res.ok || !res.body) throw new Error(`the crew endpoint said ${res.status}`);
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    const startSpeaker = (agent) => {
+      current = { agent, node: crewBubble(agent, 'assistant'), text: '' };
+    };
+
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let cut;
+      while ((cut = buffer.indexOf('\n\n')) >= 0) {
+        const frame = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 2);
+        const line = frame.split('\n').find((l) => l.startsWith('data: '));
+        if (!line) continue;
+        let ev;
+        try {
+          ev = JSON.parse(line.slice(6));
+        } catch (_) {
+          continue;
+        }
+
+        if (ev.type === 'start' || ev.type === 'agent_start') {
+          startSpeaker({ id: ev.agent, name: ev.name, emoji: ev.emoji, color: ev.color });
+        } else if (ev.type === 'token') {
+          if (!current || current.agent.id !== ev.agent) {
+            startSpeaker(crewAgent(ev.agent) || { id: ev.agent, name: ev.name || 'agent', emoji: ev.emoji || '🤖' });
+          }
+          current.text += ev.text;
+          current.node.querySelector('.content').innerHTML = markdown(current.text);
+          crewEls.transcript().scrollTop = crewEls.transcript().scrollHeight;
+        } else if (ev.type === 'tool') {
+          const agent = crewAgent(ev.agent) || current?.agent;
+          const card = document.createElement('div');
+          card.className = 'tool-card';
+          const pendingNow = ev.status === 'pending';
+          card.innerHTML = `
+            <div class="tool-head">
+              <span class="tool-emoji">${esc(agent?.emoji || '🖥️')}</span>
+              <span class="tool-title">${esc(agent?.name || 'agent')} wants to run</span>
+              <code class="tool-cmd">${esc(ev.command)}</code>
+            </div>
+            <div class="tool-body">
+              ${
+                pendingNow
+                  ? `<span class="tool-wait">${esc(ev.reason || 'waiting for you')}</span>
+                     <button class="ghost small allow" type="button">Allow</button>
+                     <button class="ghost small deny" type="button">Deny</button>`
+                  : `<span class="tool-wait">${esc(ev.reason || ev.status)}</span>`
+              }
+            </div>`;
+          crewEls.transcript().appendChild(card);
+          if (pendingNow && agent) {
+            pending = { agent, command: ev.command, card };
+            card.querySelector('.allow').addEventListener('click', () => crewApprove(pending));
+            card.querySelector('.deny').addEventListener('click', () => {
+              card.querySelector('.tool-body').innerHTML = '<span class="tool-wait">denied — not run</span>';
+              crew.pending = null;
+            });
+          }
+        } else if (ev.type === 'tool_result') {
+          if (pending && pending.card && pending.command === ev.command) {
+            pending.card.querySelector('.tool-body').innerHTML = `<pre>${esc(
+              ev.output || ev.error || '(no output)'
+            )}</pre><span class="tool-wait">exit ${esc(String(ev.exit_code))}</span>`;
+            pending = null;
+          }
+        } else if (ev.type === 'agent_done') {
+          if (current) current.node.querySelector('.content').innerHTML = markdown(ev.reply || current.text);
+          crew.messages.push({ role: 'assistant', agent: ev.agent, name: ev.name, content: ev.reply || '' });
+          current = null;
+        } else if (ev.type === 'done') {
+          if (current) {
+            const content = ev.reply || current.text;
+            current.node.querySelector('.content').innerHTML = markdown(content);
+            crew.messages.push({
+              role: 'assistant',
+              agent: current.agent.id,
+              name: current.agent.name,
+              content,
+            });
+            current = null;
+          }
+          if (ev.pending_tool) {
+            crew.pending = { agent: crewAgent(ev.agent), command: ev.command };
+          }
+        } else if (ev.type === 'error') {
+          throw new Error(ev.error || 'the crew failed');
+        }
+      }
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      toast('Stopped', 'ok', 2000);
+    } else {
+      toast(err.message, 'err', 7000);
+    }
+  } finally {
+    crew.busy = false;
+    crew.controller = null;
+    crewEls.stop().hidden = true;
+    crewEls.transcript().scrollTop = crewEls.transcript().scrollHeight;
+  }
+}
+
+async function crewApprove(pending) {
+  if (!pending || !pending.agent) return;
+  const { agent, command, card } = pending;
+  if (card) card.querySelector('.tool-body').innerHTML = '<span class="tool-wait">running…</span>';
+  try {
+    const result = await api(`/api/agents/${agent.id}/run`, { method: 'POST', body: { command } });
+    if (card) {
+      card.querySelector('.tool-body').innerHTML = `<pre>${esc(
+        result.output || result.error || '(no output)'
+      )}</pre><span class="tool-wait">exit ${esc(String(result.exit_code))}</span>`;
+    }
+    crew.messages.push(result.message);
+    crew.pending = null;
+    if (!result.ok) toast(result.error || 'the command failed', 'err', 6000);
+  } catch (err) {
+    if (card) card.querySelector('.tool-body').innerHTML = `<span class="tool-wait">${esc(err.message)}</span>`;
+    toast(err.message, 'err');
+  }
+}
+
+async function crewClear() {
+  try {
+    if (crew.room === 'mika') await api('/api/mika', { method: 'DELETE' });
+    else await api(`/api/agents/${crew.room}/transcript`, { method: 'DELETE' });
+    crew.messages = [];
+    crewRender();
+    toast('Cleared');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+/* -------------------------------------------------------------- the extras */
+
+async function crewParallel() {
+  const command = window.prompt('Run on every agent\'s machine:', 'echo hello from $(hostname)');
+  if (!command) return;
+  try {
+    const data = await api('/api/agents/parallel', { method: 'POST', body: { command } });
+    const lines = (data.results || [])
+      .map((r) => `${r.emoji} ${r.name}: ${r.ok ? 'ok' : 'failed'}${r.output ? ` — ${r.output.trim().split('\n')[0]}` : r.error ? ` — ${r.error}` : ''}`)
+      .join('\n');
+    window.alert(`Ran on ${data.results.length} machines in parallel:\n\n${lines}`);
+  } catch (err) {
+    toast(err.message, 'err', 7000);
+  }
+}
+
+async function crewAudit() {
+  try {
+    const data = await api('/api/agents/audit');
+    const list = $('#auditList');
+    list.innerHTML = '';
+    for (const entry of (data.entries || []).slice().reverse()) {
+      const agent = crewAgent(entry.agent);
+      const row = document.createElement('div');
+      row.className = `audit-row ${entry.ok ? 'ok' : 'bad'}`;
+      row.innerHTML = `
+        <span class="audit-time">${esc((entry.at || '').replace('T', ' ').replace('Z', ''))}</span>
+        <span class="audit-emoji">${esc(agent ? agent.emoji : '🖥️')}</span>
+        <span class="audit-agent">${esc(agent ? agent.name : entry.agent)}</span>
+        <span class="audit-action">${esc(entry.action)}</span>
+        <code class="audit-detail">${esc(entry.detail)}</code>
+        <span class="audit-note">${esc(entry.note || '')}</span>`;
+      list.appendChild(row);
+    }
+    if (!(data.entries || []).length) list.innerHTML = '<div class="empty-inline">Nothing recorded yet.</div>';
+    $('#auditPath').textContent = data.path || '';
+    crewEls.audit().showModal();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+function crewNewAgent() {
+  $('#crewName').value = '';
+  $('#crewEmoji').value = '🤖';
+  $('#crewTagline').value = '';
+  $('#crewPersona').value = '';
+  $('#permContainer').checked = false;
+  $('#permNetwork').checked = false;
+  $('#permFetch').checked = false;
+  $('#permApproval').checked = true;
+  $('#crewError').hidden = true;
+  crewEls.dialog().showModal();
+}
+
+async function crewCreate(event) {
+  event.preventDefault();
+  const body = {
+    name: $('#crewName').value.trim(),
+    emoji: $('#crewEmoji').value.trim() || '🤖',
+    tagline: $('#crewTagline').value.trim(),
+    persona: $('#crewPersona').value.trim() || `You are ${$('#crewName').value.trim()}. Answer briefly.`,
+    perms: {
+      container: $('#permContainer').checked,
+      network: $('#permNetwork').checked,
+      cross_fetch: $('#permFetch').checked,
+      approval: $('#permApproval').checked,
+      workspace: true,
+    },
+  };
+  if (!body.name) return;
+  try {
+    await api('/api/agents', { method: 'POST', body });
+    crewEls.dialog().close();
+    toast(`${body.emoji} ${body.name} joined the crew`);
+    await crewRefresh();
+  } catch (err) {
+    const box = $('#crewError');
+    box.hidden = false;
+    box.textContent = err.message;
+  }
+}
+
+/* ------------------------------------------------------------------ wiring */
+
+function crewAutoGrow() {
+  const input = crewEls.input();
+  input.style.height = 'auto';
+  input.style.height = `${Math.min(input.scrollHeight, 200)}px`;
+}
+
+function wireCrew() {
+  crewEls.form().addEventListener('submit', crewSend);
+  crewEls.input().addEventListener('input', crewAutoGrow);
+  crewEls.input().addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault();
+      crewSend(ev);
+    }
+  });
+  crewEls.stop().addEventListener('click', () => {
+    if (crew.controller) crew.controller.abort();
+  });
+  document.querySelectorAll('.room-tab').forEach((tab) => {
+    tab.addEventListener('click', () => crewSetRoom('mika'));
+  });
+  $('#crewAddBtn').addEventListener('click', crewNewAgent);
+  $('#crewForm').addEventListener('submit', crewCreate);
+  $('#crewCancel').addEventListener('click', () => crewEls.dialog().close());
+  $('#crewClearBtn').addEventListener('click', crewClear);
+  $('#crewParallelBtn').addEventListener('click', crewParallel);
+  $('#crewAuditBtn').addEventListener('click', crewAudit);
+  $('#auditClose').addEventListener('click', () => crewEls.audit().close());
+  window.crewOpenView = () => crewRefresh();
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', wireCrew);
+} else {
+  wireCrew();
+}
+)VIC_CREW_JS";
 const char kui_logo_svg[] = R"VIC_LOGO(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
   <defs>
     <linearGradient id="v" x1="0" y1="0" x2="1" y2="1">
@@ -2735,5 +3564,6 @@ const char kui_logo_svg[] = R"VIC_LOGO(<svg xmlns="http://www.w3.org/2000/svg" v
 const char* ui_index_html() { return kui_index_html; }
 const char* ui_app_css() { return kui_app_css; }
 const char* ui_app_js() { return kui_app_js; }
+const char* ui_crew_js() { return kui_crew_js; }
 const char* ui_logo_svg() { return kui_logo_svg; }
 }  // namespace vic

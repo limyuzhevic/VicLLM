@@ -65,6 +65,10 @@
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><circle cx="12" cy="12" r="8" opacity=".45"/></svg>
       <span>Agent</span>
     </button>
+    <button class="nav-item" data-view="crew">
+      <svg viewBox="0 0 24 24"><circle cx="9" cy="9" r="3"/><circle cx="16.5" cy="10.5" r="2.4" opacity=".7"/><path d="M3.6 19c.6-3 2.9-4.6 5.4-4.6s4.8 1.6 5.4 4.6"/><path d="M14.6 15.2c2 .2 3.4 1.5 3.9 3.6" opacity=".7"/></svg>
+      <span>Crew</span>
+    </button>
     <button class="nav-item" data-view="models">
       <svg viewBox="0 0 24 24"><path d="M12 3 21 8v8l-9 5-9-5V8z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>
       <span>Models</span>
@@ -133,6 +137,57 @@
         </div>
       </form>
       <div class="hint" id="hint">Enter to send &middot; Shift+Enter for a new line</div>
+    </div>
+  </section>
+
+  <section class="view view-crew" id="view-crew">
+    <header class="page-head">
+      <div>
+        <h2>Crew</h2>
+        <p>Agents with a personality, their own workspace and — with your say-so — their own container.</p>
+      </div>
+      <div class="head-actions">
+        <button class="ghost" id="crewAuditBtn">Audit log</button>
+        <button class="primary" id="crewAddBtn">
+          <svg viewBox="0 0 24 24" class="plus"><path d="M12 5v14M5 12h14"/></svg>
+          New agent
+        </button>
+      </div>
+    </header>
+
+    <div class="crew-grid">
+      <aside class="crew-list" id="crewList" aria-label="Agents"></aside>
+
+      <div class="crew-room">
+        <div class="room-head">
+          <div class="room-tabs" role="tablist">
+            <button class="room-tab is-active" data-room="mika" role="tab">🫧 Mika</button>
+            <span class="room-dm" id="roomDm" hidden></span>
+          </div>
+          <div class="room-tools">
+            <button class="ghost small" id="crewParallelBtn" title="Run one command on every agent's machine">Run on all</button>
+            <button class="ghost small" id="crewClearBtn" title="Clear this conversation">Clear</button>
+          </div>
+        </div>
+
+        <div class="room-note" id="roomNote">
+          Mika is the shared room: every agent answers in turn, and they all share one machine.
+        </div>
+
+        <div class="room-transcript" id="roomTranscript"></div>
+
+        <form class="composer crew-composer" id="crewComposer">
+          <textarea id="crewInput" rows="1" placeholder="Say something to the crew&hellip;" spellcheck="false"></textarea>
+          <div class="composer-bar">
+            <span class="crew-who" id="crewWho">🫧 Mika</span>
+            <div class="grow"></div>
+            <button type="button" class="stop" id="crewStop" hidden><span></span>Stop</button>
+            <button type="submit" class="send" aria-label="Send">
+              <svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
   </section>
 
@@ -319,8 +374,57 @@
   </form>
 </dialog>
 
+<dialog class="sheet" id="crewDialog">
+  <form method="dialog" class="sheet-inner" id="crewForm">
+    <h3>New agent</h3>
+    <p class="sheet-sub">A name, an emoji and a personality. Permissions stay off until you grant them.</p>
+    <div class="crew-form-row">
+      <label class="field emoji-field">
+        <span>Emoji</span>
+        <input id="crewEmoji" value="🤖" maxlength="4" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>Name</span>
+        <input id="crewName" placeholder="Mika" spellcheck="false" required>
+      </label>
+    </div>
+    <label class="field">
+      <span>One line</span>
+      <input id="crewTagline" placeholder="keeps the room tidy" spellcheck="false">
+    </label>
+    <label class="field">
+      <span>Personality</span>
+      <textarea id="crewPersona" rows="4" placeholder="You are&hellip; answer in two sentences." spellcheck="false"></textarea>
+    </label>
+    <div class="perm-row">
+      <label class="check"><input type="checkbox" id="permContainer"> own container</label>
+      <label class="check"><input type="checkbox" id="permNetwork"> network</label>
+      <label class="check"><input type="checkbox" id="permFetch"> read other workspaces</label>
+      <label class="check"><input type="checkbox" id="permApproval" checked> ask before running</label>
+    </div>
+    <p class="sheet-error" id="crewError" hidden></p>
+    <div class="sheet-actions">
+      <button type="button" class="ghost" id="crewCancel">Cancel</button>
+      <button type="submit" class="primary" id="crewConfirm">Create agent</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="sheet wide" id="auditDialog">
+  <div class="sheet-inner">
+    <h3>Audit log</h3>
+    <p class="sheet-sub">Every command, refusal and file copy, newest last.</p>
+    <div class="audit-list" id="auditList"></div>
+    <p class="field-note" id="auditPath"></p>
+    <div class="sheet-actions">
+      <button type="button" class="ghost" id="auditClose">Close</button>
+    </div>
+  </div>
+</dialog>
+
 <div class="toasts" id="toasts"></div>
 
 <script src="/app.js" defer></script>
+<script src="/crew.js" defer></script>
 </body>
 </html>

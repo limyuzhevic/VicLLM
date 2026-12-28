@@ -164,6 +164,16 @@ std::string utf8_sanitize(const std::string& s) {
             ++i;
             continue;
         }
+        // C0 controls carry no text: a byte-level model emits them, and they
+        // render as boxes or worse. Keep the whitespace the UI understands.
+        if (need == 1 && (c < 0x20) && c != '\n' && c != '\t' && c != '\r') {
+            ++i;
+            continue;
+        }
+        if (need == 1 && c == 0x7F) {
+            ++i;
+            continue;
+        }
         out.append(s, i, need);
         i += need;
     }
@@ -538,9 +548,17 @@ Studio::Studio(StudioOptions options)
     : options_(std::move(options)),
       chats_(home_dir_for(options_.home) + "/chats"),
       models_(home_dir_for(options_.home) + "/models.json"),
-      keys_(home_dir_for(options_.home) + "/keys.json") {
+      keys_(home_dir_for(options_.home) + "/keys.json"),
+      agents_(home_dir_for(options_.home) + "/agents.json"),
+      transcripts_(home_dir_for(options_.home) + "/agents"),
+      audit_(home_dir_for(options_.home) + "/audit.jsonl") {
     if (options_.models_dir.empty()) options_.models_dir = "models";
     models_.refresh();
+    agents_.load();
+    std::error_code ec;
+    for (const Agent& agent : agents_.agents()) {
+        std::filesystem::create_directories(agents_.workspace(agent.id), ec);
+    }
 }
 
 std::string Studio::home_dir_for(const std::string& configured) {
@@ -1651,6 +1669,170 @@ void Studio::api_keys(const http::Request& req, http::Response& res) {
     send_error(res, 405, "use PATCH or DELETE");
 }
 
+bool Studio::generate(const std::vector<ChatMessage>& messages, const SampleOptions& sample,
+                      const std::function<bool(const std::string&)>& on_text, GenerationStats* stats,
+                      std::string* error) {
+    const std::shared_ptr<LoadedModel> loaded = active_model();
+    if (loaded == nullptr) {
+        if (error != nullptr) *error = "no model loaded - open Models and press Run on a .vic file";
+        return false;
+    }
+    const int ctx = options_.ctx > 0 ? options_.ctx : loaded->config.max_ctx;
+    bool chatml = false;
+    std::string prompt;
+    std::vector<std::int32_t> ids;
+    try {
+        prompt = format_chat_prompt(loaded->tokenizer, messages, &chatml);
+        ids = loaded->tokenizer.encode(prompt);
+    } catch (const std::exception& e) {
+        if (error != nullptr) *error = e.what();
+        return false;
+    }
+    if (ids.empty()) {
+        if (error != nullptr) *error = "prompt tokenised to nothing";
+        return false;
+    }
+    if (ctx - static_cast<int>(ids.size()) <= 0) {
+        if (error != nullptr) {
+            *error = "conversation is longer than the " + std::to_string(ctx) + "-token context window";
+        }
+        return false;
+    }
+    SampleOptions sample_used = sample;
+    sample_used.max_new_tokens = std::max(1, std::min(sample_used.max_new_tokens, ctx - static_cast<int>(ids.size())));
+
+    KvOptions kv;
+    if (options_.kv_quant == "f16") kv.bits = 16;
+    else if (options_.kv_quant == "q8") kv.bits = 8;
+    else if (options_.kv_quant == "q4") kv.bits = 4;
+    kv.group = options_.kv_group;
+    if (kv.bits != 32 && loaded->config.head_dim > 0 && loaded->config.head_dim % kv.group != 0) {
+        int group = std::min(kv.group, loaded->config.head_dim);
+        while (group > 1 && loaded->config.head_dim % group != 0) --group;
+        if (loaded->config.head_dim % group == 0) kv.group = group;
+        else kv.bits = 32;
+    }
+
+    GenerationStats local;
+    std::string pending;
+    const auto on_token = [&](std::int32_t token, const std::string&) {
+        if (stop_requested_) return false;
+        if (loaded->tokenizer.is_special(token)) return true;
+        pending += loaded->tokenizer.decode_token(token);
+        const std::size_t cut = utf8_prefix(pending);
+        if (cut == 0) return true;
+        const std::string text = utf8_sanitize(pending.substr(0, cut));
+        pending.erase(0, cut);
+        return on_text == nullptr || on_text(text);
+    };
+    try {
+        std::lock_guard<std::mutex> generation(gen_mu_);
+        LlamaRuntime runtime(loaded->model.get(), ctx, kv);
+        runtime.generate(ids, sample_used, on_token, &local);
+    } catch (const std::exception& e) {
+        if (error != nullptr) *error = e.what();
+        return false;
+    }
+    if (!pending.empty() && on_text != nullptr) on_text(utf8_sanitize(pending));
+    local.prompt_tokens = static_cast<int>(ids.size());
+    if (stats != nullptr) *stats = local;
+    return true;
+}
+
+std::mutex& Studio::container_mutex(const std::string& key) {
+    std::lock_guard<std::mutex> lock(container_mu_guard_);
+    std::shared_ptr<std::mutex>& slot = container_mu_[key];
+    if (slot == nullptr) slot = std::make_shared<std::mutex>();
+    return *slot;
+}
+
+Studio::ToolRun Studio::run_in_container(const Agent& agent, const std::string& command, const std::string& room) {
+    ToolRun out;
+    const std::string action = room.empty() ? "run" : "run(" + room + ")";
+    if (!agent.perms.container) {
+        out.error = agent.name + " has no container permission";
+        audit_.write(agent.id, action, command, false, "no container permission");
+        return out;
+    }
+    if (command.empty() || command.size() > 2000) {
+        out.error = "command must be 1-2000 bytes";
+        audit_.write(agent.id, action, command, false, "bad command length");
+        return out;
+    }
+    if (!limiter_.allow(agent.id)) {
+        out.error = "rate limit: more than " + std::to_string(40) + " commands in a minute";
+        audit_.write(agent.id, action, command, false, "rate limited");
+        return out;
+    }
+    if (::geteuid() != 0) {
+        out.error = "containers need root: start `sudo vic ui`";
+        audit_.write(agent.id, action, command, false, "not root");
+        return out;
+    }
+    const box::Store store;
+    std::string rootfs;
+    box::ImageInfo meta;
+    std::string error;
+    std::string image = agent.image;
+    if (image.empty()) {
+        const std::vector<box::ImageInfo> images = store.images();
+        if (images.empty()) {
+            out.error = "no container image: build one with `vic box build -t vic-agent .`";
+            audit_.write(agent.id, action, command, false, "no image");
+            return out;
+        }
+        image = images.front().name;
+    }
+    if (!store.resolve(image, &rootfs, &meta, &error)) {
+        out.error = error;
+        audit_.write(agent.id, action, command, false, error);
+        return out;
+    }
+    std::error_code ec;
+    const std::string workspace = agents_.workspace(agent.id);
+    std::filesystem::create_directories(workspace, ec);
+
+    box::Spec spec;
+    spec.image = rootfs;
+    spec.cmd = {"/bin/sh", "-c", command};
+    spec.workdir = "/work";
+    spec.hostname = "vic-agent";
+    spec.network = agent.perms.network;
+    spec.seccomp = true;
+    spec.limits.memory_bytes = 256ll << 20;
+    spec.limits.cpus = 1.0;
+    spec.limits.pids = 128;
+    spec.limits.file_bytes = 16ll << 20;
+    spec.mounts.emplace_back(workspace, "/work");
+    spec.env.push_back("VIC_AGENT=" + agent.id);
+    spec.env.push_back("VIC_AGENT_NAME=" + agent.name);
+    spec.env.push_back("HOME=/work");
+
+    std::string captured;
+    box::Result result;
+    {
+        std::lock_guard<std::mutex> lock(container_mutex(room.empty() ? agent.id : room));
+        result = box::run(
+            spec,
+            [&](const char* data, std::size_t n) {
+                if (captured.size() >= 8192) return;
+                captured.append(data, std::min<std::size_t>(n, 8192 - captured.size()));
+            },
+            20000);
+    }
+    if (!result.ok()) {
+        out.error = result.error;
+        audit_.write(agent.id, action, command, false, result.error);
+        return out;
+    }
+    out.ok = result.exit_code == 0;
+    out.exit_code = result.exit_code;
+    out.output = utf8_sanitize(captured);
+    audit_.write(agent.id, action, command, out.ok,
+                 "exit " + std::to_string(result.exit_code) + ", " + std::to_string(captured.size()) + " bytes");
+    return out;
+}
+
 void Studio::api_chat(const http::Request& req, http::Response& res) {
     bool open = false;
     try {
@@ -1846,6 +2028,7 @@ void Studio::static_asset(const http::Request& req, http::Response& res) {
         {"/index.html", "text/html; charset=utf-8", &ui_index_html},
         {"/app.css", "text/css; charset=utf-8", &ui_app_css},
         {"/app.js", "application/javascript; charset=utf-8", &ui_app_js},
+        {"/crew.js", "application/javascript; charset=utf-8", &ui_crew_js},
         {"/logo.svg", "image/svg+xml", &ui_logo_svg},
     };
     for (const Asset& asset : assets) {
@@ -1877,6 +2060,14 @@ void Studio::handle(const http::Request& req, http::Response& res) {
     }
     if (path.rfind("/api/box", 0) == 0) {
         api_box(req, res);
+        return;
+    }
+    if (path.rfind("/api/agents", 0) == 0) {
+        api_agents(req, res);
+        return;
+    }
+    if (path.rfind("/api/mika", 0) == 0) {
+        api_mika(req, res);
         return;
     }
     if (path.rfind("/api/tools", 0) == 0) {

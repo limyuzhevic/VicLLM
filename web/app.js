@@ -351,7 +351,8 @@ function wireApi() {
 
 function syncUrl() {
   const params = new URLSearchParams(location.search);
-  if (state.view === 'models') params.set('view', 'models');
+  if (state.view === 'crew') params.set('view', 'crew');
+  else if (state.view === 'models') params.set('view', 'models');
   else if (state.view === 'sandbox') params.set('view', 'sandbox');
   else if (state.view === 'api') params.set('view', 'api');
   else params.delete('view');
@@ -370,6 +371,7 @@ function setView(view) {
   if (view === 'models') refresh();
   if (view === 'sandbox') refreshBox();
   if (view === 'api') refreshKeys();
+  if (view === 'crew' && typeof crewRefresh === 'function') crewRefresh();
 }
 
 function setCollapsed(collapsed) {
@@ -1069,7 +1071,8 @@ async function boot() {
   await refresh();
   const params = new URLSearchParams(location.search);
   const linkedChat = params.get('chat');
-  if (params.get('view') === 'models') setView('models');
+  if (params.get('view') === 'crew') setView('crew');
+  else if (params.get('view') === 'models') setView('models');
   else if (params.get('view') === 'sandbox') setView('sandbox');
   else if (params.get('view') === 'api') setView('api');
   if (linkedChat) openChat(linkedChat);

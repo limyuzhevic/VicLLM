@@ -7,14 +7,18 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "agents.hpp"
 #include "apikeys.hpp"
 #include "http.hpp"
 #include "json.hpp"
+#include "model.hpp"
 
 namespace vic {
 
@@ -149,6 +153,28 @@ class Studio {
     void api_openai(const http::Request& req, http::Response& res);
     void api_keys(const http::Request& req, http::Response& res);
     const ApiKey* authorize(const http::Request& req);
+    // The crew: agents with a persona, a private workspace and a container.
+    // See docs/AGENTS.md for the capability model.
+    void api_agents(const http::Request& req, http::Response& res);
+    void api_mika(const http::Request& req, http::Response& res);
+    void agent_chat(const http::Request& req, http::Response& res, const Agent& agent);
+    void mika_chat(const http::Request& req, http::Response& res);
+    struct ToolRun {
+        bool ok = false;
+        int exit_code = -1;
+        std::string output;
+        std::string error;
+    };
+    // Enforces the agent's permissions, the approval gate and the rate limit,
+    // runs the command in its container and records the decision.
+    ToolRun run_in_container(const Agent& agent, const std::string& command, const std::string& room);
+    // One completion over a chat transcript; false (with `error`) when the
+    // prompt cannot be built or generation throws.
+    bool generate(const std::vector<ChatMessage>& messages, const SampleOptions& sample,
+                  const std::function<bool(const std::string&)>& on_text, GenerationStats* stats,
+                  std::string* error);
+    std::mutex& container_mutex(const std::string& key);
+
     // Sandbox + tools: the surface agents call (see docs/BOX.md).
     void api_box(const http::Request& req, http::Response& res);
     void api_tools(const http::Request& req, http::Response& res);
@@ -170,6 +196,10 @@ class Studio {
     ChatStore chats_;
     ModelRegistry models_;
     ApiKeyStore keys_;
+    AgentStore agents_;
+    TranscriptStore transcripts_;
+    AuditLog audit_;
+    RateLimiter limiter_;
 
     mutable std::mutex mu_;
     std::vector<JobState> jobs_;
@@ -179,6 +209,10 @@ class Studio {
 
     // Generation is serialised: one model, one GPU-less CPU pipeline.
     mutable std::mutex gen_mu_;
+    // One lock per container: agents run in parallel, but two commands in the
+    // same container would fight over the same workspace.
+    std::mutex container_mu_guard_;
+    std::map<std::string, std::shared_ptr<std::mutex>> container_mu_;
     // One container at a time: a sandbox per request would fight over limits.
     mutable std::mutex box_mu_;
     std::atomic<bool> stop_requested_{false};

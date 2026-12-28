@@ -32,6 +32,9 @@ struct Spec {
     bool network = true;       // false: private net namespace, loopback only
     bool seccomp = true;
     bool keep = false;         // keep the container directory after it exits
+    // Host directory -> absolute path inside the container, bind-mounted after
+    // the root is assembled. This is how an agent keeps its files across runs.
+    std::vector<std::pair<std::string, std::string>> mounts;
     // The container writes straight into the image rootfs instead of a tmpfs
     // layer. Only the builder wants this: it commits each RUN step to the image.
     bool writable_root = false;
