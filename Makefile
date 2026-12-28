@@ -6,8 +6,20 @@ OPENMP ?= 1
 # EXTRA_CXXFLAGS / EXTRA_LDFLAGS carry toolchain-specific flags (libomp paths,
 # static linking) without replacing the defaults.
 OMPFLAGS := $(if $(filter 0,$(OPENMP)),,-fopenmp)
+OMP_LIBS :=
+# Apple clang has no -fopenmp; Homebrew's libomp is the drop-in and wants the
+# flag passed to the preprocessor plus an include path of its own.
+ifeq ($(shell uname -s),Darwin)
+LIBOMP := $(shell brew --prefix libomp 2>/dev/null)
+ifneq (,$(LIBOMP))
+ifneq (0,$(OPENMP))
+OMPFLAGS := -Xpreprocessor -fopenmp -I$(LIBOMP)/include
+OMP_LIBS := -L$(LIBOMP)/lib -lomp
+endif
+endif
+endif
 CXXFLAGS ?= -std=c++17 -O3 $(ARCH) -Wall -Wextra -Isrc
-LDFLAGS ?= $(OMPFLAGS) -ldl
+LDFLAGS ?= $(OMPFLAGS) $(OMP_LIBS) -ldl
 VIC_ARCH ?= $(ARCH)
 CXXFLAGS += $(OMPFLAGS) -MMD -MP -DVIC_ARCH="\"$(VIC_ARCH)\""
 CXXFLAGS += $(EXTRA_CXXFLAGS)

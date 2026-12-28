@@ -78,21 +78,10 @@ jobs:
       - name: install libomp
         run: brew install libomp
       - name: build
-        # Apple clang ships no OpenMP; Homebrew's libomp is the drop-in.
-        run: |
-          set -euo pipefail
-          omp="$(brew --prefix libomp)"
-          make -j"$(sysctl -n hw.ncpu)" ARCH= BUILD=build \
-            EXTRA_CXXFLAGS="-Xpreprocessor -fopenmp -I${omp}/include -mmacosx-version-min=11.0" \
-            EXTRA_LDFLAGS="-L${omp}/lib -lomp -mmacosx-version-min=11.0"
+        # Homebrew's libomp is picked up by the Makefile (see the Darwin block).
+        run: make -j"$(sysctl -n hw.ncpu)" ARCH= BUILD=build EXTRA_CXXFLAGS="-mmacosx-version-min=11.0" EXTRA_LDFLAGS="-mmacosx-version-min=11.0"
       - name: test
-        run: |
-          set -euo pipefail
-          omp="$(brew --prefix libomp)"
-          make -j"$(sysctl -n hw.ncpu)" ARCH= BUILD=build build/tests \
-            EXTRA_CXXFLAGS="-Xpreprocessor -fopenmp -I${omp}/include" \
-            EXTRA_LDFLAGS="-L${omp}/lib -lomp"
-          ./build/tests
+        run: make -j"$(sysctl -n hw.ncpu)" ARCH= BUILD=build build/tests && ./build/tests
       - name: package
         run: |
           set -euo pipefail
@@ -116,20 +105,10 @@ jobs:
       - name: install libomp
         run: brew install libomp
       - name: build
-        run: |
-          set -euo pipefail
-          omp="$(brew --prefix libomp)"
-          make -j"$(sysctl -n hw.ncpu)" ARCH= BUILD=build \
-            EXTRA_CXXFLAGS="-Xpreprocessor -fopenmp -I${omp}/include -mmacosx-version-min=11.0" \
-            EXTRA_LDFLAGS="-L${omp}/lib -lomp -mmacosx-version-min=11.0"
+        # Homebrew's libomp is picked up by the Makefile (see the Darwin block).
+        run: make -j"$(sysctl -n hw.ncpu)" ARCH= BUILD=build EXTRA_CXXFLAGS="-mmacosx-version-min=11.0" EXTRA_LDFLAGS="-mmacosx-version-min=11.0"
       - name: test
-        run: |
-          set -euo pipefail
-          omp="$(brew --prefix libomp)"
-          make -j"$(sysctl -n hw.ncpu)" ARCH= BUILD=build build/tests \
-            EXTRA_CXXFLAGS="-Xpreprocessor -fopenmp -I${omp}/include" \
-            EXTRA_LDFLAGS="-L${omp}/lib -lomp"
-          ./build/tests
+        run: make -j"$(sysctl -n hw.ncpu)" ARCH= BUILD=build build/tests && ./build/tests
       - name: package
         run: |
           set -euo pipefail
