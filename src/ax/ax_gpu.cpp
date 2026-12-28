@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "ax/ax.hpp"
+#include "ax/gpu_cache.hpp"
 #include "vic.hpp"
 
 #if defined(VIC_AX_METAL)
@@ -42,6 +43,7 @@ struct GpuBackend {
     bool (*gemv_f32)(const float*, const float*, float*, int, int);
     bool (*gemm_q4)(const std::uint8_t*, const std::uint16_t*, const float*, float*, int, int, int, int, int);
     bool (*gemm_q8)(const std::int8_t*, const std::uint16_t*, const float*, float*, int, int, int, int, int);
+    void (*forget)(const void*, std::size_t);
 };
 
 GpuBackend g_backend = {};
@@ -57,7 +59,7 @@ bool init_metal() {
         return false;
     }
     g_backend = GpuBackend{"metal", metal::gemv_q4, metal::gemv_q8, metal::gemv_f32, metal::gemm_q4,
-                            metal::gemm_q8};
+                            metal::gemm_q8, metal::forget};
     g_status.api = "metal";
     g_status.device = device;
     return true;
@@ -72,7 +74,9 @@ struct OpenClApi {
     void* lib = nullptr;
     int (*GetPlatformIDs)(unsigned, void**, unsigned*) = nullptr;
     int (*GetDeviceIDs)(void*, unsigned, unsigned, void**, unsigned*) = nullptr;
-    void* (*CreateContext)(const std::intptr_t*, unsigned, void**, void*, void*) = nullptr;
+    // clCreateContext takes six arguments; dropping errcode_ret let the driver
+    // write the error code through whatever was left in the sixth register.
+    void* (*CreateContext)(const std::intptr_t*, unsigned, void**, void*, void*, int*) = nullptr;
     void* (*CreateCommandQueue)(void*, void*, unsigned long, int*) = nullptr;
     void* (*CreateProgramWithSource)(void*, unsigned, const char**, const std::size_t*, int*) = nullptr;
     int (*BuildProgram)(void*, unsigned, void**, const char*, void*, void*) = nullptr;
@@ -95,7 +99,7 @@ struct OpenClApi {
 
 constexpr unsigned CL_DEVICE_TYPE_ALL = 0xFFFFFFFF;
 constexpr unsigned CL_MEM_READ_ONLY = 1 << 2;
-constexpr unsigned CL_MEM_WRITE_ONLY = 1 << 3;
+constexpr unsigned CL_MEM_WRITE_ONLY = 1 << 1;  // 1 << 3 is CL_MEM_USE_HOST_PTR
 constexpr unsigned CL_TRUE = 1;
 constexpr int CL_SUCCESS = 0;
 constexpr unsigned CL_PROGRAM_BUILD_LOG = 0x1183;
@@ -207,14 +211,21 @@ struct OpenClState {
     void* kernel_f32 = nullptr;
     void* kernel_gemm_q4 = nullptr;
     void* kernel_gemm_q8 = nullptr;
-    std::unordered_map<const void*, void*> buffers;
+    struct Resident {
+        void* buffer = nullptr;
+        std::size_t bytes = 0;
+        std::uint64_t fingerprint = 0;
+    };
+    std::unordered_map<const void*, Resident> buffers;
     std::size_t buffer_bytes = 0;
     std::mutex mu;
 };
 
+// Leaked on purpose, like the Metal state: forget() may run from a model's
+// destructor during static destruction.
 OpenClState& cl() {
-    static OpenClState s;
-    return s;
+    static OpenClState* s = new OpenClState;
+    return *s;
 }
 
 template <typename T>
@@ -268,8 +279,9 @@ bool init_opencl() {
     }
     char name[256] = {0};
     s.api.GetDeviceInfo(s.device, CL_DEVICE_NAME, sizeof(name), name, nullptr);
-    s.context = s.api.CreateContext(nullptr, 1, &s.device, nullptr, nullptr);
-    if (s.context == nullptr) {
+    int ctx_err = 0;
+    s.context = s.api.CreateContext(nullptr, 1, &s.device, nullptr, nullptr, &ctx_err);
+    if (s.context == nullptr || ctx_err != CL_SUCCESS) {
         g_status.reason = "context creation failed";
         return false;
     }
@@ -304,8 +316,16 @@ bool init_opencl() {
 }
 
 void* device_buffer(OpenClState& s, const void* host, std::size_t bytes, unsigned flags) {
+    // Same contract as the Metal cache: a reused host address with different
+    // bytes behind it is stale and gets re-uploaded (see gpu_cache.hpp).
+    const std::uint64_t fp = gpu_cache::fingerprint(host, bytes);
     auto it = s.buffers.find(host);
-    if (it != s.buffers.end()) return it->second;
+    if (it != s.buffers.end()) {
+        if (it->second.bytes == bytes && it->second.fingerprint == fp) return it->second.buffer;
+        s.api.ReleaseMemObject(it->second.buffer);
+        s.buffer_bytes -= it->second.bytes;
+        s.buffers.erase(it);
+    }
     int err = 0;
     void* buf = s.api.CreateBuffer(s.context, flags, bytes, nullptr, &err);
     if (buf == nullptr || err != CL_SUCCESS) return nullptr;
@@ -315,7 +335,7 @@ void* device_buffer(OpenClState& s, const void* host, std::size_t bytes, unsigne
             return nullptr;
         }
     }
-    s.buffers.emplace(host, buf);
+    s.buffers.emplace(host, OpenClState::Resident{buf, bytes, fp});
     s.buffer_bytes += bytes;
     return buf;
 }
@@ -416,6 +436,20 @@ bool opencl_gemv_f32(const float* w, const float* x, float* y, int out_dim, int 
     return good;
 }
 
+void opencl_forget(const void* begin, std::size_t bytes) {
+    OpenClState& s = cl();
+    std::lock_guard<std::mutex> lock(s.mu);
+    for (auto it = s.buffers.begin(); it != s.buffers.end();) {
+        if (gpu_cache::overlaps(it->first, it->second.bytes, begin, bytes)) {
+            s.api.ReleaseMemObject(it->second.buffer);
+            s.buffer_bytes -= it->second.bytes;
+            it = s.buffers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 #endif  // VIC_AX_OPENCL
 
 // --------------------------------------------------------------- validation
@@ -440,6 +474,20 @@ bool verify_backend(const GpuBackend& be) {
     for (std::size_t i = 0; i < scales.size(); ++i) scales[i] = float_to_half(0.01f + 0.001f * float(i % 7));
     for (std::size_t i = 0; i < w.size(); ++i) w[i] = 0.01f * float(static_cast<int>(i % 23) - 11);
     for (std::size_t i = 0; i < x.size(); ++i) x[i] = float(static_cast<int>(i % 11) - 5);
+
+    // The self-test's vectors are freed when it returns; evict what it uploaded
+    // so their addresses cannot alias a model's weights later.
+    struct Evict {
+        const GpuBackend& be;
+        std::vector<std::pair<const void*, std::size_t>> ranges;
+        ~Evict() {
+            if (be.forget == nullptr) return;
+            for (const auto& r : ranges) be.forget(r.first, r.second);
+        }
+    } evict{be, {{q4.data(), q4.size()},
+                 {q8.data(), q8.size()},
+                 {scales.data(), scales.size() * sizeof(std::uint16_t)},
+                 {w.data(), w.size() * sizeof(float)}}};
 
     const Kernels& ref = scalar_kernels();
     std::vector<float> want(static_cast<std::size_t>(tokens) * out_dim, 0.0f);
@@ -528,7 +576,8 @@ void init() {
 
 #if defined(VIC_AX_OPENCL)
     if (!init_opencl()) return;
-    g_backend = GpuBackend{"opencl", opencl_gemv_q4, opencl_gemv_q8, opencl_gemv_f32, opencl_gemm_q4, opencl_gemm_q8};
+    g_backend = GpuBackend{"opencl", opencl_gemv_q4, opencl_gemv_q8, opencl_gemv_f32, opencl_gemm_q4, opencl_gemm_q8,
+                           opencl_forget};
     if (!verify_backend(g_backend)) {
         g_status.reason = "self-test failed (GPU output != CPU reference)";
         g_backend = GpuBackend{};
@@ -561,6 +610,13 @@ void init_once() {
 const GpuStatus& gpu_status() {
     init_once();
     return g_status;
+}
+
+void gpu_forget(const void* begin, std::size_t bytes) {
+    // Never initialises the GPU just to forget: nothing can be resident before
+    // the first upload, and init_once() has run by then.
+    if (begin == nullptr || bytes == 0 || !g_inited.load(std::memory_order_acquire)) return;
+    if (g_backend_set && g_backend.forget != nullptr) g_backend.forget(begin, bytes);
 }
 
 bool gpu_gemv_q4(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y, int out_dim,

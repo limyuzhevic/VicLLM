@@ -124,6 +124,14 @@ determinism, context overflow.
   gate. On macOS the Metal provider is compiled in by `uname -s`, on Linux it
   needs `AX_GPU=1`. `src/ax/ax_metal.mm` is compiled without ARC (its `id`
   members live in plain C++ structs), so it releases objects by hand.
+* **GPU-resident weights are keyed by host address, and addresses get reused.**
+  Before freeing, unmapping or refilling memory that may have reached a `gpu_*`
+  call, call `ax::gpu_forget(ptr, bytes)` (`~VicModel`, the f32 cache, the
+  chunked-dequant scratch do). Lookups also re-check size + a sampled
+  fingerprint (`src/ax/gpu_cache.hpp`) and re-upload on mismatch. Without this a
+  later model multiplies by a freed model's weights: that was the O(1)
+  chunked-vs-one-shot prefill failure on the macOS (Metal) release jobs, and it
+  reproduces on Linux with `make AX_GPU=1` + pocl.
 * **int8 kernels assume `group == 32`** and `in_dim % 32 == 0`. `VicModel::linear`
   checks this and falls back to the scalar kernel for other group sizes. The
   512-bit VNNI path also assumes two groups per iteration (the tail uses 256-bit).

@@ -6,9 +6,11 @@
 // 8-bit weights as q * scale - so the runtime self-test in ax_gpu.cpp can
 // compare them against the CPU before Metal is offered to the scheduler.
 //
-// Objects live for the whole process: a model keeps its weights resident in
-// MTLBuffers keyed by host pointer, which is what makes the per-layer GEMV
-// cheap enough to be worth the trip to the GPU.
+// A model keeps its weights resident in MTLBuffers keyed by host pointer, which
+// is what makes the per-layer GEMV cheap enough to be worth the trip to the
+// GPU. A host pointer is reused once its memory is freed, so every entry also
+// records the size and a fingerprint of what was uploaded (see gpu_cache.hpp),
+// and owners evict their ranges with forget() before freeing them.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -20,6 +22,7 @@
 #include <vector>
 
 #include "ax/ax_metal.hpp"
+#include "ax/gpu_cache.hpp"
 
 namespace vic::ax::metal {
 namespace {
@@ -152,14 +155,21 @@ struct State {
     id<MTLComputePipelineState> p_gemv_f32 = nil;
     id<MTLComputePipelineState> p_gemm_q4 = nil;
     id<MTLComputePipelineState> p_gemm_q8 = nil;
-    std::unordered_map<const void*, id<MTLBuffer>> weights;
+    struct Resident {
+        id<MTLBuffer> buffer = nil;
+        std::size_t bytes = 0;
+        std::uint64_t fingerprint = 0;
+    };
+    std::unordered_map<const void*, Resident> weights;
     std::mutex mu;
     bool failed = false;
 };
 
+// Leaked on purpose: models can be destroyed during static destruction and
+// still call forget(), which must find the state alive.
 State& st() {
-    static State s;
-    return s;
+    static State* s = new State;
+    return *s;
 }
 
 id<MTLComputePipelineState> pipeline(id<MTLDevice> device, id<MTLLibrary> library, NSString* name) {
@@ -172,21 +182,27 @@ id<MTLComputePipelineState> pipeline(id<MTLDevice> device, id<MTLLibrary> librar
     return state;
 }
 
-// Weights are uploaded once and kept for the life of the process.
+// Weights are uploaded once and kept until their owner forgets them. An entry
+// whose size or fingerprint no longer matches the host bytes is stale (the
+// address was freed and reused) and is replaced. Caller holds s.mu.
 id<MTLBuffer> weight_buffer(State& s, const void* host, std::size_t bytes) {
+    const std::uint64_t fp = gpu_cache::fingerprint(host, bytes);
     auto it = s.weights.find(host);
-    if (it != s.weights.end()) return it->second;
+    if (it != s.weights.end()) {
+        if (it->second.bytes == bytes && it->second.fingerprint == fp) return it->second.buffer;
+        [it->second.buffer release];
+        s.weights.erase(it);
+    }
     id<MTLBuffer> buf = [s.device newBufferWithBytes:host length:bytes options:MTLResourceStorageModeShared];
     if (buf == nil) return nil;
-    s.weights.emplace(host, buf);
+    s.weights.emplace(host, State::Resident{buf, bytes, fp});
     return buf;
 }
 
 // Runs one 2D kernel over (out_dim, tokens) and copies the result back.
 bool run_quantised(id<MTLComputePipelineState> pipe, id<MTLBuffer> wbuf, id<MTLBuffer> sbuf, const float* x,
                    float* y, int out_dim, int in_dim, int tokens, int group, int ldy, bool tiled) {
-    State& s = st();
-    std::lock_guard<std::mutex> lock(s.mu);
+    State& s = st();  // caller holds s.mu
     id<MTLBuffer> xbuf =
         [s.device newBufferWithBytes:x length:static_cast<NSUInteger>(tokens) * in_dim * sizeof(float)
                              options:MTLResourceStorageModeShared];
@@ -318,6 +334,7 @@ bool gemv_q4(const std::uint8_t* q, const std::uint16_t* scales, const float* x,
              int in_dim, int group) {
     State& s = st();
     if (!ready()) return false;
+    std::lock_guard<std::mutex> lock(s.mu);
     id<MTLBuffer> wbuf = weight_buffer(s, q, static_cast<std::size_t>(out_dim) * (in_dim / 2));
     id<MTLBuffer> sbuf = scales_buffer(s, scales, out_dim, in_dim, group);
     if (wbuf == nil || sbuf == nil) return false;
@@ -328,6 +345,7 @@ bool gemv_q8(const std::int8_t* q, const std::uint16_t* scales, const float* x, 
              int in_dim, int group) {
     State& s = st();
     if (!ready()) return false;
+    std::lock_guard<std::mutex> lock(s.mu);
     id<MTLBuffer> wbuf = weight_buffer(s, q, static_cast<std::size_t>(out_dim) * in_dim);
     id<MTLBuffer> sbuf = scales_buffer(s, scales, out_dim, in_dim, group);
     if (wbuf == nil || sbuf == nil) return false;
@@ -343,6 +361,7 @@ bool gemm_q4(const std::uint8_t* q, const std::uint16_t* scales, const float* x,
              int in_dim, int tokens, int group, int ldy) {
     State& s = st();
     if (!ready() || tokens < 1) return false;
+    std::lock_guard<std::mutex> lock(s.mu);
     id<MTLBuffer> wbuf = weight_buffer(s, q, static_cast<std::size_t>(out_dim) * (in_dim / 2));
     id<MTLBuffer> sbuf = scales_buffer(s, scales, out_dim, in_dim, group);
     if (wbuf == nil || sbuf == nil) return false;
@@ -353,10 +372,24 @@ bool gemm_q8(const std::int8_t* q, const std::uint16_t* scales, const float* x, 
              int in_dim, int tokens, int group, int ldy) {
     State& s = st();
     if (!ready() || tokens < 1) return false;
+    std::lock_guard<std::mutex> lock(s.mu);
     id<MTLBuffer> wbuf = weight_buffer(s, q, static_cast<std::size_t>(out_dim) * in_dim);
     id<MTLBuffer> sbuf = scales_buffer(s, scales, out_dim, in_dim, group);
     if (wbuf == nil || sbuf == nil) return false;
     return run_quantised(s.p_gemm_q8, wbuf, sbuf, x, y, out_dim, in_dim, tokens, group, ldy, true);
+}
+
+void forget(const void* begin, std::size_t bytes) {
+    State& s = st();
+    std::lock_guard<std::mutex> lock(s.mu);
+    for (auto it = s.weights.begin(); it != s.weights.end();) {
+        if (gpu_cache::overlaps(it->first, it->second.bytes, begin, bytes)) {
+            [it->second.buffer release];
+            it = s.weights.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 }  // namespace vic::ax::metal

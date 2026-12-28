@@ -821,8 +821,11 @@ void test_kv_quant() {
     // two chunks (forcing a capacity grow) equals one 14-token pass. This is
     // not a bit-exact comparison: the two runs land on different kernels (14
     // tokens clears the GPU prefill threshold, 7 does not, and the int8
-    // activation blocks differ), so the bound only has to be far below the
-    // O(1) error a real cache fault produces. The direction must still match.
+    // activation blocks differ), which measures 3e-3..6e-3 with a GPU provider
+    // and less without one. The 0.9 the macOS jobs reported was not kernel
+    // drift: the GPU multiplied by a freed model's weights still resident at a
+    // reused host address (see ax/gpu_cache.hpp). One quantisation step (1e-2)
+    // catches that by two orders of magnitude; the direction must also match.
     {
         const std::vector<std::int32_t> longer = {11, 22, 33, 44, 55, 66, 77, 88, 99, 111, 122, 133, 144, 155};
         for (int bits : {32, 8, 4}) {
@@ -840,7 +843,7 @@ void test_kv_quant() {
             const float* b = second.data() + std::size_t(6) * vocab;
             double max_diff = 0.0;
             for (int v = 0; v < vocab; ++v) max_diff = std::max(max_diff, std::fabs(double(b[v] - a[v])));
-            CHECK_NEAR(max_diff, 0.0, 5e-2);
+            CHECK_NEAR(max_diff, 0.0, 1e-2);
             double dot = 0.0, na = 0.0, nb = 0.0;
             for (int v = 0; v < vocab; ++v) {
                 dot += double(a[v]) * b[v];
@@ -1127,6 +1130,31 @@ void test_gpu_backend() {
             CHECK(std::fabs(got_v - float(want_v)) <= 1e-4f * (1.0f + std::fabs(float(want_v))));
         }
     }
+
+    // Resident weights are keyed by host address, and addresses are reused: a
+    // freed model's mapping or f32 cache comes back as the next model's. New
+    // bytes at an address the GPU has already seen must never be multiplied as
+    // the old weights - first with no notice (the fingerprint has to catch it),
+    // then after gpu_forget() (the owner's eviction).
+    auto expect_gemv_q8 = [&]() {
+        std::fill(got.begin(), got.end(), 0.0f);
+        CHECK(ax::gpu_gemv_q8(q8.data(), scales.data(), x.data(), got.data(), out_dim, in_dim, group));
+        ax::scalar_kernels().gemv_q8_f32(q8.data(), scales.data(), x.data(), want.data(), out_dim, in_dim, group);
+        for (int i = 0; i < out_dim; ++i) CHECK(std::fabs(got[i] - want[i]) <= 1e-4f * (1.0f + std::fabs(want[i])));
+    };
+    for (std::size_t i = 0; i < q8.size(); ++i) q8[i] = static_cast<std::int8_t>(-q8[i] / 2);
+    for (std::size_t i = 0; i < scales.size(); ++i) scales[i] = float_to_half(0.03f - 0.002f * float(i % 5));
+    expect_gemv_q8();
+    ax::gpu_forget(q8.data(), q8.size());
+    ax::gpu_forget(scales.data(), scales.size() * sizeof(std::uint16_t));
+    for (std::size_t i = 0; i < q8.size(); ++i) q8[i] = static_cast<std::int8_t>((static_cast<int>(i * 29) % 200) - 100);
+    expect_gemv_q8();
+    CHECK(ax::gpu_gemv_f32(w.data(), x.data(), got.data(), out_dim, in_dim));  // makes w resident
+    std::fill(got.begin(), got.end(), 0.0f);
+    for (std::size_t i = 0; i < w.size(); ++i) w[i] = 0.02f * float(static_cast<int>(i % 17) - 8);
+    CHECK(ax::gpu_gemv_f32(w.data(), x.data(), got.data(), out_dim, in_dim));
+    ax::scalar_kernels().gemv_f32(w.data(), x.data(), want.data(), out_dim, in_dim);
+    for (int i = 0; i < out_dim; ++i) CHECK(std::fabs(got[i] - want[i]) <= 1e-4f * (1.0f + std::fabs(want[i])));
 }
 
 void test_studio() {
@@ -3015,6 +3043,9 @@ void test_gallery() {
 
 
 int main(int argc, char** argv) {
+    // Group headers go to stdout and FAIL lines to stderr; unbuffered stdout
+    // keeps each FAIL under the group that produced it in CI logs.
+    std::cout << std::unitbuf;
 #ifdef _WIN32
     if (test_socket_init() != 0) {
         std::cout << "winsock did not start\n";

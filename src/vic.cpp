@@ -691,6 +691,11 @@ std::unique_ptr<VicModel> VicModel::open(const std::string& path, const OpenOpti
 }
 
 VicModel::~VicModel() {
+    // The GPU keeps weights resident by host address; the mapping and the f32
+    // cache are about to be released, and the next model may land on the same
+    // addresses.
+    for (const auto& kv : cache_) ax::gpu_forget(kv.second.data(), kv.second.size() * sizeof(float));
+    if (map_ != nullptr) ax::gpu_forget(map_, map_size_);
     if (map_ != nullptr) {
         plat::Mapping mapping{map_, map_size_, map_handle_};
         plat::unmap(mapping);
@@ -734,12 +739,27 @@ const std::vector<float>* VicModel::cache_get(const std::string& name) const {
 
 void VicModel::cache_put(const std::string& name, std::vector<float>&& weights) const {
     const std::uint64_t bytes = weights.size() * sizeof(float);
-    if (bytes > cache_budget_) return;
+    if (bytes > cache_budget_) {
+        ax::gpu_forget(weights.data(), bytes);  // freed on return
+        return;
+    }
+    if (auto old = cache_.find(name); old != cache_.end()) {
+        ax::gpu_forget(old->second.data(), old->second.size() * sizeof(float));
+        cache_bytes_used_ -= old->second.size() * sizeof(float);
+        cache_.erase(old);
+        for (auto o = cache_order_.begin(); o != cache_order_.end(); ++o) {
+            if (*o == name) {
+                cache_order_.erase(o);
+                break;
+            }
+        }
+    }
     while (cache_bytes_used_ + bytes > cache_budget_ && !cache_order_.empty()) {
         const std::string victim = cache_order_.front();
         cache_order_.pop_front();
         auto it = cache_.find(victim);
         if (it != cache_.end()) {
+            ax::gpu_forget(it->second.data(), it->second.size() * sizeof(float));
             cache_bytes_used_ -= it->second.size() * sizeof(float);
             cache_.erase(it);
         }
@@ -750,6 +770,7 @@ void VicModel::cache_put(const std::string& name, std::vector<float>&& weights) 
 }
 
 void VicModel::clear_cache() {
+    for (const auto& kv : cache_) ax::gpu_forget(kv.second.data(), kv.second.size() * sizeof(float));
     cache_.clear();
     cache_order_.clear();
     cache_bytes_used_ = 0;
@@ -858,6 +879,8 @@ void VicModel::linear(const std::string& name, const float* x, int tokens, float
         const std::uint32_t r1 = std::min<std::uint32_t>(entry->rows(), r0 + rows_per_chunk);
         dequantize_rows(*entry, payload(*entry), r0, r1, buffer.data());
         matmul(buffer.data(), x, y + r0, static_cast<int>(r1 - r0), in_dim, tokens, out_dim);
+        // The scratch buffer is refilled with the next rows at the same address.
+        ax::gpu_forget(buffer.data(), buffer.size() * sizeof(float));
     }
 }
 

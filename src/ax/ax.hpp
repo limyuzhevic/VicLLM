@@ -6,6 +6,7 @@
 // it is selected, so a mis-detected CPU can never produce wrong numbers.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -112,6 +113,11 @@ bool gpu_gemm_q4(const std::uint8_t* q, const std::uint16_t* scales, const float
                  int in_dim, int tokens, int group, int ldy);
 bool gpu_gemm_q8(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y, int out_dim,
                  int in_dim, int tokens, int group, int ldy);
+// GPU providers keep weights resident, keyed by host address. Call this before
+// memory that may have been passed to a gpu_* entry point is freed, unmapped or
+// overwritten, so a later allocation at the same address is never mistaken for
+// the old weights. Cheap no-op when no GPU provider is active.
+void gpu_forget(const void* begin, std::size_t bytes);
 
 // Capability bits a backend may advertise (ABI v2). A backend that claims a
 // capability must implement the matching entry point, and the entry point is
