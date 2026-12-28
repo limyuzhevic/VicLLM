@@ -104,6 +104,10 @@ determinism, context overflow.
   `ax_rows(rows, row_fn, args...)` driver in `kernels.cpp`; `AX_PAR` is only for
   functions without a target attribute (scalar, NEON) and `AX_PAR_ISA` degrades
   to serial under clang. Do not move a `#pragma omp` back into an AVX kernel.
+* **`g_act` is `thread_local`: never read it inside a parallel region.** GCC
+  re-materialises the TLS access inside the outlined function, so a worker reads
+  its own empty vectors and faults. Pass `g_act.q/scale/sum.data()` as arguments
+  (the `ax_rows` row kernels already take them) and quantise on the caller.
 * **SIMD tiers are selected by architecture macro, not by unguarding includes**:
   `VIC_AX_X86` guards `<immintrin.h>` and the AVX2/AVX-512/VNNI tiers,
   `VIC_AX_NEON` guards `<arm_neon.h>` and the `neon` tier. On x86 `all_kernels()`

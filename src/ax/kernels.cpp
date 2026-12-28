@@ -1621,41 +1621,47 @@ std::int32_t dot_q4_int8_neon(const std::uint8_t* qb, const std::int8_t* xb, int
     return sum;
 }
 
+void gemv_q8_int8_row_neon(int o, const std::int8_t* q, const std::uint16_t* scales, float* y, int in_dim,
+                           int group, const std::int8_t* xq, const float* sx) {
+    const int groups = in_dim / group;
+    const std::int8_t* qrow = q + static_cast<std::size_t>(o) * in_dim;
+    const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
+    float total = 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        const std::int32_t acc = dot_q8_int8_neon(qrow + g * group, xq + g * group, group);
+        total += float(acc) * (half_to_float(srow[g]) * sx[std::size_t(g)]);
+    }
+    y[o] = total;
+}
+
+// g_act is thread_local and the worker threads' copies are empty, so the
+// quantised activation goes in as an argument: a load of g_act.* written here
+// is re-materialised inside the outlined region and faults on a worker.
 void gemv_q8_int8_neon(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y,
                        int out_dim, int in_dim, int group) {
     quantize_activations(x, 1, in_dim, group, g_act);
+    ax_rows(out_dim, gemv_q8_int8_row_neon, q, scales, y, in_dim, group, g_act.q.data(), g_act.scale.data());
+}
+
+void gemv_q4_int8_row_neon(int o, const std::uint8_t* q, const std::uint16_t* scales, float* y, int in_dim,
+                           int group, const std::int8_t* xq, const float* sx, const std::int32_t* sq) {
     const int groups = in_dim / group;
-    const std::int8_t* xq = g_act.q.data();
-    AX_PAR
-    for (int o = 0; o < out_dim; ++o) {
-        const std::int8_t* qrow = q + static_cast<std::size_t>(o) * in_dim;
-        const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
-        float total = 0.0f;
-        for (int g = 0; g < groups; ++g) {
-            const std::int32_t acc = dot_q8_int8_neon(qrow + g * group, xq + g * group, group);
-            total += float(acc) * (half_to_float(srow[g]) * g_act.scale[std::size_t(g)]);
-        }
-        y[o] = total;
+    const std::uint8_t* qrow = q + static_cast<std::size_t>(o) * (in_dim / 2);
+    const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
+    float total = 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        std::int32_t acc = dot_q4_int8_neon(qrow + g * (group / 2), xq + g * group, group);
+        acc -= 8 * sq[std::size_t(g)];
+        total += float(acc) * (half_to_float(srow[g]) * sx[std::size_t(g)]);
     }
+    y[o] = total;
 }
 
 void gemv_q4_int8_neon(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y,
                        int out_dim, int in_dim, int group) {
     quantize_activations(x, 1, in_dim, group, g_act);
-    const int groups = in_dim / group;
-    const std::int8_t* xq = g_act.q.data();
-    AX_PAR
-    for (int o = 0; o < out_dim; ++o) {
-        const std::uint8_t* qrow = q + static_cast<std::size_t>(o) * (in_dim / 2);
-        const std::uint16_t* srow = scales + static_cast<std::size_t>(o) * groups;
-        float total = 0.0f;
-        for (int g = 0; g < groups; ++g) {
-            std::int32_t acc = dot_q4_int8_neon(qrow + g * (group / 2), xq + g * group, group);
-            acc -= 8 * g_act.sum[std::size_t(g)];
-            total += float(acc) * (half_to_float(srow[g]) * g_act.scale[std::size_t(g)]);
-        }
-        y[o] = total;
-    }
+    ax_rows(out_dim, gemv_q4_int8_row_neon, q, scales, y, in_dim, group, g_act.q.data(), g_act.scale.data(),
+            g_act.sum.data());
 }
 
 void gemm_q4_int8_neon(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y,

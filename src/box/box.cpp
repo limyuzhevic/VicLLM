@@ -1,9 +1,3 @@
-// Darwin hides POSIX declarations such as kill(2) in a strict -std=c++17 build
-// unless the extended namespace is requested before any system header.
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE 1
-#endif
-
 #include "box/box.hpp"
 
 #include <algorithm>
@@ -43,6 +37,13 @@
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#elif !defined(_WIN32)
+// The engine needs Linux at run time, but the CLI still builds elsewhere and
+// must report that: keep the POSIX calls it makes (kill(2)) declared.
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace vic::box {
