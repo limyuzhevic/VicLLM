@@ -110,10 +110,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: install libomp
-        # Homebrew ships no Intel bottles any more, so libomp builds from source
-        # and would first rebuild its cmake dependency (~25 min). The image
-        # already has a cmake that builds libomp fine.
-        run: brew install --ignore-dependencies libomp || brew install libomp
+        run: brew install libomp
       - name: build
         # Homebrew's libomp is picked up by the Makefile (see the Darwin block).
         run: make -j"$(sysctl -n hw.ncpu)" ARCH= BUILD=build EXTRA_CXXFLAGS="-mmacosx-version-min=11.0" EXTRA_LDFLAGS="-mmacosx-version-min=11.0"
