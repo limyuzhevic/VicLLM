@@ -1952,7 +1952,8 @@ void test_agents() {
     CHECK(confine_path(root, "inner/../../outside.txt").empty());
     CHECK(confine_path(root, "").empty());
     CHECK(confine_path(root, "inner/notes.txt").size() > root.size());
-    CHECK(confine_path(root, "new/file.txt").find("new/file.txt") != std::string::npos);
+    CHECK(confine_path(root, "new/file.txt").find((std::filesystem::path("new") / "file.txt").string()) !=
+          std::string::npos);
     std::error_code ec;
     std::filesystem::create_symlink((home / "outside.txt").string(), root + "/inner/link", ec);
     if (!ec) CHECK(confine_path(root, "inner/link").empty());  // a symlink must not lead out
