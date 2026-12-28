@@ -16,6 +16,7 @@
 #include <random>
 #include <sstream>
 
+#include "arch.hpp"
 #include "tokenizer.hpp"
 #include "vic.hpp"
 
@@ -136,6 +137,51 @@ class SafeTensors {
     std::vector<Tensor> tensors_;
 };
 
+std::array<std::uint32_t, 4> shape_array(const std::vector<std::uint32_t>& shape);
+
+int head_dim_of(const json::Value& config) {
+    if (const json::Value* hd = config.find("head_dim"); hd != nullptr && hd->is_number()) {
+        return static_cast<int>(hd->number);
+    }
+    const int hidden = config.find("hidden_size") != nullptr ? static_cast<int>(config.find("hidden_size")->number) : 0;
+    const int heads = config.find("num_attention_heads") != nullptr
+                          ? static_cast<int>(config.find("num_attention_heads")->number)
+                          : 1;
+    return hidden / std::max(1, heads);
+}
+
+int kv_heads_of(const json::Value& config) {
+    if (const json::Value* kv = config.find("num_key_value_heads"); kv != nullptr && kv->is_number()) {
+        return static_cast<int>(kv->number);
+    }
+    return config.find("num_attention_heads") != nullptr
+               ? static_cast<int>(config.find("num_attention_heads")->number)
+               : 1;
+}
+
+std::string matrix_scheme(int cols, const ConvertOptions& options) {
+    if (options.group == 0 || cols % options.group != 0) return "f16";
+    return options.quant;
+}
+
+// One packed matrix -> one matrix per target name, sliced on the row axis.
+void emit_slices(const std::string& fused, const std::string& suffix, const std::vector<float>& data,
+                 const std::vector<int>& row_counts, const std::vector<std::string>& targets, int cols,
+                 VicWriter* writer, std::map<std::string, std::size_t>* counts, const ConvertOptions& options) {
+    const std::string base = fused.substr(0, fused.size() - suffix.size());
+    std::size_t offset = 0;
+    const std::string scheme = matrix_scheme(cols, options);
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        const int rows = row_counts[i];
+        const std::string name = base + targets[i] + ".weight";
+        writer->add(quantize_tensor(name, data.data() + offset * std::size_t(cols),
+                                    shape_array({std::uint32_t(rows), std::uint32_t(cols)}), 2, scheme,
+                                    options.group));
+        offset += std::size_t(rows);
+        ++(*counts)[scheme];
+    }
+}
+
 std::array<std::uint32_t, 4> shape_array(const std::vector<std::uint32_t>& shape) {
     if (shape.size() > 4) throw UnsupportedModelError("tensors with more than 4 dimensions are not supported");
     std::array<std::uint32_t, 4> out{1, 1, 1, 1};
@@ -218,10 +264,18 @@ ConvertStats convert_hf_model(const std::string& model_dir, const std::string& o
         }
     }
 
+    ArchFeatures features;
+    std::string arch_error;
+    if (!arch_from_config(config, &features, &arch_error)) {
+        throw VicError("cannot convert '" + model_dir + "': " + arch_error);
+    }
+    if (options.verbose) std::cerr << "vic: arch " << features.arch << " (" << act_name(features.act) << ")\n";
+
     json::Value header = json::Value::object_of();
     header.set("name", json::Value::string_of(options.name.empty() ? default_model_name(model_dir)
                                                                    : options.name));
-    header.set("arch", json::Value::string_of("llama"));
+    header.set("arch", json::Value::string_of(features.arch));
+    header.set("features", features_to_json(features));
     header.set("config", config);
     header.set("tokenizer", tokenizer_header);
     json::Value quant = json::Value::object_of();
@@ -233,13 +287,6 @@ ConvertStats convert_hf_model(const std::string& model_dir, const std::string& o
     json::Value source = json::Value::object_of();
     source.set("format", json::Value::string_of("safetensors"));
     header.set("source", source);
-
-    std::string warn;
-    if (const json::Value* mt = config.find("model_type"); mt != nullptr && mt->is_string()) {
-        if (mt->string != "llama" && mt->string != "mistral") {
-            warn = "model_type '" + mt->string + "' is being treated as llama";
-        }
-    }
 
     const std::string* sign_key = options.sign_key.empty() ? nullptr : &options.sign_key;
     VicWriter writer(out_path, header, sign_key);
@@ -265,20 +312,36 @@ ConvertStats convert_hf_model(const std::string& model_dir, const std::string& o
         if (options.verbose) std::cerr << "vic: " << std::filesystem::path(shard).filename().string() << ": "
                                        << st.tensors().size() << " tensors\n";
         for (const auto& t : st.tensors()) {
-            if (t.name.find("rotary_emb") != std::string::npos) {
-                ++skipped;
-                continue;
-            }
-            if (t.name.rfind("model.", 0) != 0 && t.name.rfind("lm_head.", 0) != 0) {
+            std::string name;
+            if (!canonical_tensor_name(t.name, features, &name)) {
                 ++skipped;
                 continue;
             }
             std::vector<float> data = st.get_f32(t);
+            // Phi-3 packs q|k|v and gate|up into one matrix per layer; the
+            // runtime wants them apart, so split on the row axis here.
+            if (name.find(".self_attn.qkv_proj.weight") != std::string::npos) {
+                const int hd = head_dim_of(config);
+                emit_slices(name, ".self_attn.qkv_proj.weight", data,
+                            {int(config.find("num_attention_heads")->number) * hd, kv_heads_of(config) * hd,
+                             kv_heads_of(config) * hd},
+                            {".self_attn.q_proj", ".self_attn.k_proj", ".self_attn.v_proj"}, int(t.shape[1]),
+                            &writer, &scheme_counts, options);
+                ++done_tensors;
+                continue;
+            }
+            if (name.find(".mlp.gate_up_proj.weight") != std::string::npos) {
+                const int ff = int(t.shape[0]) / 2;
+                emit_slices(name, ".mlp.gate_up_proj.weight", data, {ff, ff}, {".mlp.gate_proj", ".mlp.up_proj"},
+                            int(t.shape[1]), &writer, &scheme_counts, options);
+                ++done_tensors;
+                continue;
+            }
 
             std::string scheme = options.norm_quant;
             if (t.shape.size() == 2) {
-                const bool embed = t.name.find("embed_tokens") != std::string::npos ||
-                                   t.name.find("lm_head") != std::string::npos;
+                const bool embed = name.find("embed_tokens") != std::string::npos ||
+                                   name.find("lm_head") != std::string::npos;
                 scheme = embed ? options.embed_quant : options.quant;
                 if (options.group == 0 || t.shape[1] % options.group != 0) scheme = "f16";
             } else if (t.shape.size() > 2) {
@@ -286,10 +349,10 @@ ConvertStats convert_hf_model(const std::string& model_dir, const std::string& o
             }
             const auto shape = shape_array(t.shape);
             const std::uint8_t ndim = static_cast<std::uint8_t>(t.shape.size());
-            writer.add(quantize_tensor(t.name, data.data(), shape, ndim, scheme, options.group));
+            writer.add(quantize_tensor(name, data.data(), shape, ndim, scheme, options.group));
             ++scheme_counts[scheme];
             ++done_tensors;
-            if (options.on_progress) options.on_progress(done_tensors, total_tensors, t.name);
+            if (options.on_progress) options.on_progress(done_tensors, total_tensors, name);
         }
     }
 
@@ -298,8 +361,6 @@ ConvertStats convert_hf_model(const std::string& model_dir, const std::string& o
         std::cerr << "vic: wrote " << out_path << " (" << human_bytes(result.file_size) << ", "
                   << result.tensor_count << " tensors, " << skipped << " skipped)\n";
     }
-    if (!warn.empty()) std::cerr << "vic: warning: " << warn << "\n";
-
     ConvertStats stats;
     stats.tensor_count = result.tensor_count;
     stats.params = result.param_count;

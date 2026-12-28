@@ -1,4 +1,5 @@
 #include "ax/ax.hpp"
+#include "ax/devices.hpp"
 #include "vic.hpp"
 
 #include <fcntl.h>
@@ -567,7 +568,9 @@ std::unique_ptr<VicModel> VicModel::open(const std::string& path, const OpenOpti
     if (header_len > (64u << 20) || dir_len != n_tensors * kDirEntrySize) {
         throw CorruptModelError("invalid header/directory sizes");
     }
-    if (model->data_offset_ % 64 != 0 || model->data_offset_ + std::max<std::uint64_t>(dir_len, 0) > model->file_size_ ||
+    // The directory sits between the header and the data, so what has to fit
+    // is preamble + header + directory; the payload then runs to file_size_.
+    if (model->data_offset_ % 64 != 0 || model->data_offset_ > model->file_size_ ||
         kPreambleSize + std::uint64_t(header_len) + dir_len > model->data_offset_) {
         throw CorruptModelError("invalid data offset");
     }
@@ -805,12 +808,26 @@ void VicModel::linear(const std::string& name, const float* x, int tokens, float
         }
     }
     if (const std::vector<float>* cached = cache_get(name)) {
+        if (ax::active_device() != nullptr) {
+            if (tokens == 1 && ax::device_gemv_f32(cached->data(), x, y, out_dim, in_dim)) return;
+            if (tokens > 1 && ax::device_gemm_f32(cached->data(), x, y, out_dim, in_dim, tokens, out_dim)) return;
+        }
         matmul(cached->data(), x, y, out_dim, in_dim, tokens);
         return;
     }
     const std::uint64_t bytes = entry->n_elements() * sizeof(float);
     if (bytes <= cache_budget_) {
         std::vector<float> weights = dequantize_tensor(*entry, payload(*entry));
+        if (ax::active_device() != nullptr) {
+            if (tokens == 1 && ax::device_gemv_f32(weights.data(), x, y, out_dim, in_dim)) {
+                cache_put(name, std::move(weights));
+                return;
+            }
+            if (tokens > 1 && ax::device_gemm_f32(weights.data(), x, y, out_dim, in_dim, tokens, out_dim)) {
+                cache_put(name, std::move(weights));
+                return;
+            }
+        }
         matmul(weights.data(), x, y, out_dim, in_dim, tokens);
         cache_put(name, std::move(weights));
         return;

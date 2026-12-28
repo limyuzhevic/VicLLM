@@ -13,7 +13,6 @@
 namespace vic {
 namespace {
 
-float silu(float x) { return x / (1.0f + std::exp(-x)); }
 
 std::int32_t argmax(const float* v, int n) {
     int best = 0;
@@ -55,8 +54,18 @@ ModelConfig config_from_header(const json::Value& header) {
     if (const json::Value* arch = header.find("arch"); arch != nullptr && arch->is_string()) {
         cfg.arch = arch->string;
     }
-    if (cfg.arch != "llama") {
-        throw UnsupportedModelError("architecture '" + cfg.arch + "' is not supported by VicLLM v1 (only 'llama')");
+    // New files carry the derived feature set; a file without it is the
+    // original LLaMA layout, which is exactly what the defaults describe.
+    cfg.features = ArchFeatures{};
+    if (const json::Value* features = header.find("features"); features != nullptr) {
+        cfg.features = features_from_json(*features);
+    } else {
+        cfg.features.arch = cfg.arch;
+    }
+    if (cfg.features.arch.empty()) cfg.features.arch = cfg.arch;
+    if (cfg.arch.empty()) cfg.arch = cfg.features.arch;
+    if (!arch_supported(cfg.arch) && cfg.arch != "llama") {
+        throw UnsupportedModelError("architecture '" + cfg.arch + "' is not supported by this runtime");
     }
     auto need = [&](const char* key) -> const json::Value& {
         const json::Value* v = config->find(key);
@@ -88,14 +97,18 @@ ModelConfig config_from_header(const json::Value& header) {
     cfg.head_dim = (hd != nullptr && hd->is_number()) ? static_cast<int>(hd->number)
                                                      : cfg.hidden_size / std::max(1, cfg.num_heads);
     cfg.eos_ids = eos_from(header);
+    if (cfg.features.local_layer(0) && cfg.features.sliding_window > 0) {
+        // Keep the window honest: it may not exceed the context we serve.
+        cfg.features.sliding_window = std::min(cfg.features.sliding_window, std::max(1, cfg.max_ctx));
+    }
 
     if (cfg.hidden_size <= 0 || cfg.num_layers <= 0 || cfg.num_heads <= 0 || cfg.intermediate_size <= 0 ||
         cfg.vocab_size <= 0) {
         throw UnsupportedModelError("model config contains non-positive sizes");
     }
-    if (cfg.head_dim * cfg.num_heads != cfg.hidden_size) {
-        throw UnsupportedModelError("head_dim * num_attention_heads must equal hidden_size");
-    }
+    // Qwen3 and Gemma3 project heads wider than hidden_size, so the old
+    // equality does not hold; what must hold is that the o_proj maps back.
+    if (cfg.head_dim <= 0) throw UnsupportedModelError("head_dim must be positive");
     if (cfg.num_heads % cfg.num_kv_heads != 0) {
         throw UnsupportedModelError("num_attention_heads must be a multiple of num_key_value_heads");
     }
@@ -281,13 +294,39 @@ LlamaRuntime::LlamaRuntime(VicModel* model, int ctx, const KvOptions& kv) : mode
     kv_capacity_ = std::min(ctx_, 64);
     kv_.reset(cfg_.num_layers, cfg_.num_kv_heads, kv_capacity_);
 
+    attn_scale_ = cfg_.features.attn_scale > 0.0f ? cfg_.features.attn_scale
+                                                  : 1.0f / std::sqrt(static_cast<float>(hd));
+
+    // RoPE frequencies, including the scaled variants (llama3 splits low and
+    // high frequencies around the original window, linear divides them all).
+    const ArchFeatures& features = cfg_.features;
     const int half = hd / 2;
     rope_cos_.resize(std::size_t(ctx_) * half);
     rope_sin_.resize(std::size_t(ctx_) * half);
+    std::vector<double> freq(static_cast<std::size_t>(half), 0.0);
+    for (int i = 0; i < half; ++i) {
+        double f = std::pow(double(cfg_.rope_theta), -2.0 * i / double(hd));
+        if (features.rope_type == "linear" && features.rope_factor > 1.0f) {
+            f /= double(features.rope_factor);
+        } else if (features.rope_type == "llama3" && features.rope_factor > 1.0f) {
+            const double orig = double(features.rope_orig_ctx > 0 ? features.rope_orig_ctx : cfg_.max_ctx);
+            const double low = features.rope_low > 0.0f ? features.rope_low : 1.0;
+            const double high = features.rope_high > 1.0f ? features.rope_high : 4.0;
+            const double wavelen = 2.0 * 3.14159265358979323846 / f;
+            const double low_wavelen = orig / low;
+            const double high_wavelen = orig / high;
+            if (wavelen > low_wavelen) {
+                f /= double(features.rope_factor);
+            } else if (wavelen >= high_wavelen) {
+                const double smooth = (orig / wavelen - low) / (high - low);
+                f = (1.0 - smooth) * f / double(features.rope_factor) + smooth * f;
+            }
+        }
+        freq[std::size_t(i)] = f;
+    }
     for (int p = 0; p < ctx_; ++p) {
         for (int i = 0; i < half; ++i) {
-            const double freq = std::pow(double(cfg_.rope_theta), -2.0 * i / double(hd));
-            const double angle = double(p) * freq;
+            const double angle = double(p) * freq[std::size_t(i)];
             rope_cos_[std::size_t(p) * half + i] = static_cast<float>(std::cos(angle));
             rope_sin_[std::size_t(p) * half + i] = static_cast<float>(std::sin(angle));
         }
@@ -302,9 +341,27 @@ LlamaRuntime::LlamaRuntime(VicModel* model, int ctx, const KvOptions& kv) : mode
         required.push_back(b + ".self_attn.k_proj.weight");
         required.push_back(b + ".self_attn.v_proj.weight");
         required.push_back(b + ".self_attn.o_proj.weight");
-        required.push_back(b + ".mlp.gate_proj.weight");
-        required.push_back(b + ".mlp.up_proj.weight");
-        required.push_back(b + ".mlp.down_proj.weight");
+        if (features.sandwich_norms) {
+            required.push_back(b + ".pre_feedforward_layernorm.weight");
+            required.push_back(b + ".post_feedforward_layernorm.weight");
+        }
+        if (features.qk_norm) {
+            required.push_back(b + ".self_attn.q_norm.weight");
+            required.push_back(b + ".self_attn.k_norm.weight");
+        }
+        if (features.moe()) {
+            required.push_back(b + ".mlp.router.weight");
+            for (int e = 0; e < features.num_experts; ++e) {
+                const std::string ex = b + ".mlp.experts." + std::to_string(e);
+                required.push_back(ex + ".gate_proj.weight");
+                required.push_back(ex + ".up_proj.weight");
+                required.push_back(ex + ".down_proj.weight");
+            }
+        } else {
+            required.push_back(b + ".mlp.gate_proj.weight");
+            required.push_back(b + ".mlp.up_proj.weight");
+            required.push_back(b + ".mlp.down_proj.weight");
+        }
     }
     required.push_back("model.norm.weight");
     std::string missing;
@@ -325,6 +382,16 @@ LlamaRuntime::LlamaRuntime(VicModel* model, int ctx, const KvOptions& kv) : mode
         norm_cache_[b + ".input_layernorm.weight"] = model_->tensor_f32(b + ".input_layernorm.weight");
         norm_cache_[b + ".post_attention_layernorm.weight"] =
             model_->tensor_f32(b + ".post_attention_layernorm.weight");
+        if (features.sandwich_norms) {
+            norm_cache_[b + ".pre_feedforward_layernorm.weight"] =
+                model_->tensor_f32(b + ".pre_feedforward_layernorm.weight");
+            norm_cache_[b + ".post_feedforward_layernorm.weight"] =
+                model_->tensor_f32(b + ".post_feedforward_layernorm.weight");
+        }
+        if (features.qk_norm) {
+            norm_cache_[b + ".self_attn.q_norm.weight"] = model_->tensor_f32(b + ".self_attn.q_norm.weight");
+            norm_cache_[b + ".self_attn.k_norm.weight"] = model_->tensor_f32(b + ".self_attn.k_norm.weight");
+        }
     }
     norm_cache_["model.norm.weight"] = model_->tensor_f32("model.norm.weight");
 }
@@ -349,7 +416,20 @@ void LlamaRuntime::ensure_kv_capacity(int needed) {
 }
 
 void LlamaRuntime::rms_norm(const float* x, int n, const float* weight, float* out) const {
-    ax::kernels().rmsnorm(x, n, cfg_.hidden_size, cfg_.rms_eps, weight, out);
+    if (!cfg_.features.norm_offset) {
+        ax::kernels().rmsnorm(x, n, cfg_.hidden_size, cfg_.rms_eps, weight, out);
+        return;
+    }
+    // Gemma normalises with (1 + w); folding the offset into the weight would
+    // mutate the cached vector, so the fallback is an explicit pass.
+    for (int t = 0; t < n; ++t) {
+        const float* row = x + std::size_t(t) * cfg_.hidden_size;
+        float* dst = out + std::size_t(t) * cfg_.hidden_size;
+        float sum = 0.0f;
+        for (int i = 0; i < cfg_.hidden_size; ++i) sum += row[i] * row[i];
+        const float inv = 1.0f / std::sqrt(sum / float(cfg_.hidden_size) + cfg_.rms_eps);
+        for (int i = 0; i < cfg_.hidden_size; ++i) dst[i] = row[i] * inv * (1.0f + weight[i]);
+    }
 }
 
 void LlamaRuntime::rope(float* data, int n, int heads, int head_dim, int start_pos) const {
@@ -375,9 +455,14 @@ void LlamaRuntime::attention(int layer, const float* q, int n, float* out) const
     const int hd = cfg_.head_dim;
     const int group = nh / nkv;
     const int total = pos_ + n;
-    const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(hd));
+    const float scale = attn_scale_;
     const bool kvq = kv_.quantized();
     const ax::Kernels& axk = ax::kernels();
+    // Gemma2/3 alternate local and global layers; a local layer only sees the
+    // last `window` positions. Gemma2 caps attention logits as well.
+    const bool windowed = cfg_.features.sliding_window > 0 && cfg_.features.local_layer(layer);
+    const int window = windowed ? cfg_.features.sliding_window : 0;
+    const float cap = cfg_.features.attn_softcap;
 
     VIC_PARALLEL
     {
@@ -388,11 +473,13 @@ void LlamaRuntime::attention(int layer, const float* q, int n, float* out) const
     VIC_OMP_FOR
     for (int t = 0; t < n; ++t) {
         const int limit = pos_ + t + 1;
+        const int begin = window > 0 ? std::max(0, limit - window) : 0;
+        const int width = limit - begin;
         for (int kvh = 0; kvh < nkv; ++kvh) {
             float* s = sc.data();
             // A KV row is dequantised once per position and reused by every
             // query head in the group instead of once per head.
-            for (int j = 0; j < limit; ++j) {
+            for (int j = begin; j < limit; ++j) {
                 const float* kj;
                 if (kvq) {
                     kv_.read_k(layer, kvh, j, kbuf.data());
@@ -402,25 +489,27 @@ void LlamaRuntime::attention(int layer, const float* q, int n, float* out) const
                 }
                 for (int g = 0; g < group; ++g) {
                     const float* qv = q + (std::size_t(t) * nh + kvh * group + g) * hd;
-                    s[std::size_t(g) * limit + j] = axk.dot_f32(qv, kj, hd) * inv_sqrt;
+                    float score = axk.dot_f32(qv, kj, hd) * scale;
+                    if (cap > 0.0f) score = cap * std::tanh(score / cap);
+                    s[std::size_t(g) * width + (j - begin)] = score;
                 }
             }
             for (int g = 0; g < group; ++g) {
-                float* sg = s + std::size_t(g) * limit;
+                float* sg = s + std::size_t(g) * width;
                 float max_score = -std::numeric_limits<float>::infinity();
-                for (int j = 0; j < limit; ++j) max_score = std::max(max_score, sg[j]);
+                for (int j = 0; j < width; ++j) max_score = std::max(max_score, sg[j]);
                 float sum = 0.0f;
-                for (int j = 0; j < limit; ++j) {
+                for (int j = 0; j < width; ++j) {
                     const float e = std::exp(sg[j] - max_score);
                     sg[j] = e;
                     sum += e;
                 }
                 const float inv_sum = 1.0f / sum;
-                for (int j = 0; j < limit; ++j) sg[j] *= inv_sum;
+                for (int j = 0; j < width; ++j) sg[j] *= inv_sum;
                 float* o = out + (std::size_t(t) * nh + kvh * group + g) * hd;
                 std::fill(o, o + hd, 0.0f);
             }
-            for (int j = 0; j < limit; ++j) {
+            for (int j = begin; j < limit; ++j) {
                 const float* vj;
                 if (kvq) {
                     kv_.read_v(layer, kvh, j, vbuf.data());
@@ -430,11 +519,74 @@ void LlamaRuntime::attention(int layer, const float* q, int n, float* out) const
                 }
                 for (int g = 0; g < group; ++g) {
                     float* o = out + (std::size_t(t) * nh + kvh * group + g) * hd;
-                    axk.axpy_f32(o, vj, s[std::size_t(g) * limit + j], hd);
+                    axk.axpy_f32(o, vj, s[std::size_t(g) * width + (j - begin)], hd);
                 }
             }
         }
     }
+    }
+}
+
+// Sparse mixture of experts: a linear router picks `experts_per_tok` experts
+// per token and their gated MLPs are combined with the router weights.
+void LlamaRuntime::moe_mlp(int layer, const float* h, int n, float* out) {
+    const ArchFeatures& f = cfg_.features;
+    const int H = cfg_.hidden_size;
+    const int E = f.num_experts;
+    const int k = std::min(f.experts_per_tok, E);
+    const int width = cfg_.moe_width();
+    const std::string base = "model.layers." + std::to_string(layer) + ".mlp.";
+    router_.assign(std::size_t(n) * std::size_t(E), 0.0f);
+    model_->linear(base + "router.weight", h, n, router_.data());
+    expert_gate_.resize(std::size_t(width));
+    expert_up_.resize(std::size_t(width));
+    expert_out_.resize(std::size_t(H));
+    std::vector<std::pair<float, int>> scores(static_cast<std::size_t>(E), {0.0f, 0});
+    for (int t = 0; t < n; ++t) {
+        const float* r = router_.data() + std::size_t(t) * E;
+        float max_logit = -std::numeric_limits<float>::infinity();
+        for (int e = 0; e < E; ++e) max_logit = std::max(max_logit, r[e]);
+        float sum = 0.0f;
+        for (int e = 0; e < E; ++e) {
+            const float p = std::exp(r[e] - max_logit);
+            scores[std::size_t(e)] = {p, e};
+            sum += p;
+        }
+        for (int e = 0; e < E; ++e) scores[std::size_t(e)].first /= sum;
+        std::partial_sort(scores.begin(), scores.begin() + k, scores.end(),
+                          [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+                              return a.first > b.first;
+                          });
+        float weight_sum = 0.0f;
+        for (int i = 0; i < k; ++i) weight_sum += scores[std::size_t(i)].first;
+        float* dst = out + std::size_t(t) * H;
+        std::fill(dst, dst + H, 0.0f);
+        const float* xt = h + std::size_t(t) * H;
+        for (int i = 0; i < k; ++i) {
+            const int expert = scores[std::size_t(i)].second;
+            float weight = scores[std::size_t(i)].first;
+            if (f.moe_norm_topk && weight_sum > 0.0f) weight /= weight_sum;
+            const std::string ex = base + "experts." + std::to_string(expert) + ".";
+            model_->linear(ex + "gate_proj.weight", xt, 1, expert_gate_.data());
+            model_->linear(ex + "up_proj.weight", xt, 1, expert_up_.data());
+            for (int j = 0; j < width; ++j) {
+                const float g = expert_gate_[std::size_t(j)];
+                float a;
+                switch (f.act) {
+                    case Act::Gelu: a = 0.5f * g * (1.0f + std::erf(g * 0.70710678f)); break;
+                    case Act::GeluTanh: {
+                        const float c = 0.7978845608f * (g + 0.044715f * g * g * g);
+                        a = 0.5f * g * (1.0f + std::tanh(c));
+                        break;
+                    }
+                    case Act::ReluSqr: a = g > 0.0f ? g * g : 0.0f; break;
+                    default: a = g / (1.0f + std::exp(-g)); break;
+                }
+                expert_up_[std::size_t(j)] = a * expert_up_[std::size_t(j)];
+            }
+            model_->linear(ex + "down_proj.weight", expert_up_.data(), 1, expert_out_.data());
+            for (int j = 0; j < H; ++j) dst[j] += weight * expert_out_[std::size_t(j)];
+        }
     }
 }
 
@@ -443,13 +595,16 @@ void LlamaRuntime::forward(const std::int32_t* ids, int n, float* logits, bool a
     if (pos_ + n > ctx_) {
         throw VicError("context length exceeded: " + std::to_string(pos_ + n) + " > " + std::to_string(ctx_));
     }
+    const ArchFeatures& f = cfg_.features;
     const int H = cfg_.hidden_size;
     const int nh = cfg_.num_heads;
     const int nkv = cfg_.num_kv_heads;
     const int hd = cfg_.head_dim;
     const int ff = cfg_.intermediate_size;
-    const int q_dim = nh * hd;
-    const int kv_dim = nkv * hd;
+    const int q_dim = cfg_.q_dim();
+    const int kv_dim = cfg_.kv_dim();
+    const bool moe = f.moe();
+    const int mlp_width = moe ? cfg_.moe_width() : ff;
 
     ensure_kv_capacity(pos_ + n);
     const std::size_t nsz = static_cast<std::size_t>(n);
@@ -458,17 +613,61 @@ void LlamaRuntime::forward(const std::int32_t* ids, int n, float* logits, bool a
     q_.resize(nsz * q_dim);
     k_.resize(nsz * kv_dim);
     v_.resize(nsz * kv_dim);
-    attn_.resize(nsz * H);
-    proj_.resize(nsz * std::max(q_dim, H));
-    gate_.resize(nsz * ff);
-    up_.resize(nsz * ff);
-    act_.resize(nsz * ff);
+    attn_.resize(nsz * q_dim);
+    proj_.resize(nsz * std::max(std::max(q_dim, H), mlp_width));
+    gate_.resize(nsz * mlp_width);
+    up_.resize(nsz * mlp_width);
+    act_.resize(nsz * mlp_width);
     scratch_bytes_ = (x_.size() + h_.size() + q_.size() + k_.size() + v_.size() + attn_.size() + proj_.size() +
                       gate_.size() + up_.size() + act_.size()) *
                          sizeof(float) +
-                     kv_.bytes() + rope_cos_.size() * sizeof(float) * 2;
+                     kv_.bytes() + rope_cos_.size() * sizeof(float) * 2 +
+                     router_.size() * sizeof(float) + (expert_gate_.size() + expert_up_.size() + expert_out_.size()) *
+                                                         sizeof(float);
 
     model_->embedding_rows("model.embed_tokens.weight", ids, n, x_.data());
+    if (f.embed_scale != 0.0f) {
+        for (std::size_t i = 0; i < nsz * H; ++i) x_[i] *= f.embed_scale;
+    }
+
+    const auto add_bias = [&](const std::string& name, float* dst, int rows, int width) {
+        if (!model_->has(name)) return;
+        const std::vector<float>& b = norm_weight(name);
+        for (int t = 0; t < rows; ++t) {
+            float* row = dst + std::size_t(t) * width;
+            for (int i = 0; i < width; ++i) row[i] += b[std::size_t(i)];
+        }
+    };
+    // Per-head RMSNorm (Qwen3, Gemma3) runs before RoPE, on each head vector.
+    const auto head_norm = [&](float* data, int rows, int heads, const std::string& name) {
+        const std::vector<float>& w = norm_weight(name);
+        const float offset = f.norm_offset ? 1.0f : 0.0f;
+        for (int t = 0; t < rows; ++t) {
+            for (int h = 0; h < heads; ++h) {
+                float* head = data + (std::size_t(t) * heads + h) * hd;
+                float sum = 0.0f;
+                for (int i = 0; i < hd; ++i) sum += head[i] * head[i];
+                const float inv = 1.0f / std::sqrt(sum / float(hd) + cfg_.rms_eps);
+                for (int i = 0; i < hd; ++i) head[i] = head[i] * inv * (offset + w[std::size_t(i)]);
+            }
+        }
+    };
+    const auto apply_act = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            const float g = gate_[std::size_t(i)];
+            switch (f.act) {
+                case Act::Gelu: act_[std::size_t(i)] = 0.5f * g * (1.0f + std::erf(g * 0.70710678f)); break;
+                case Act::GeluTanh: {
+                    const float c = 0.7978845608f * (g + 0.044715f * g * g * g);
+                    act_[std::size_t(i)] = 0.5f * g * (1.0f + std::tanh(c));
+                    break;
+                }
+                case Act::ReluSqr: act_[std::size_t(i)] = g > 0.0f ? g * g : 0.0f; break;
+                default: act_[std::size_t(i)] = g / (1.0f + std::exp(-g)); break;
+            }
+            act_[std::size_t(i)] *= up_[std::size_t(i)];
+        }
+    };
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const std::string b = "model.layers." + std::to_string(l);
@@ -478,6 +677,15 @@ void LlamaRuntime::forward(const std::int32_t* ids, int n, float* logits, bool a
         model_->linear(b + ".self_attn.q_proj.weight", h_.data(), n, q_.data());
         model_->linear(b + ".self_attn.k_proj.weight", h_.data(), n, k_.data());
         model_->linear(b + ".self_attn.v_proj.weight", h_.data(), n, v_.data());
+        if (f.bias_attn) {
+            add_bias(b + ".self_attn.q_proj.bias", q_.data(), n, q_dim);
+            add_bias(b + ".self_attn.k_proj.bias", k_.data(), n, kv_dim);
+            add_bias(b + ".self_attn.v_proj.bias", v_.data(), n, kv_dim);
+        }
+        if (f.qk_norm) {
+            head_norm(q_.data(), n, nh, b + ".self_attn.q_norm.weight");
+            head_norm(k_.data(), n, nkv, b + ".self_attn.k_norm.weight");
+        }
 
         rope(q_.data(), n, nh, hd, pos_);
         rope(k_.data(), n, nkv, hd, pos_);
@@ -492,14 +700,32 @@ void LlamaRuntime::forward(const std::int32_t* ids, int n, float* logits, bool a
 
         attention(l, q_.data(), n, attn_.data());
         model_->linear(b + ".self_attn.o_proj.weight", attn_.data(), n, proj_.data());
+        if (f.bias_o) add_bias(b + ".self_attn.o_proj.bias", proj_.data(), n, H);
+        if (f.sandwich_norms) {
+            // Gemma normalises each sublayer output before the residual add.
+            rms_norm(proj_.data(), n, norm_weight(b + ".post_attention_layernorm.weight").data(), proj_.data());
+        }
         for (std::size_t i = 0; i < nsz * H; ++i) x_[i] += proj_[i];
 
-        const auto& post_norm = norm_weight(b + ".post_attention_layernorm.weight");
-        rms_norm(x_.data(), n, post_norm.data(), h_.data());
-        model_->linear(b + ".mlp.gate_proj.weight", h_.data(), n, gate_.data());
-        model_->linear(b + ".mlp.up_proj.weight", h_.data(), n, up_.data());
-        for (std::size_t i = 0; i < nsz * ff; ++i) act_[i] = silu(gate_[i]) * up_[i];
-        model_->linear(b + ".mlp.down_proj.weight", act_.data(), n, proj_.data());
+        const std::string ff_norm =
+            f.sandwich_norms ? b + ".pre_feedforward_layernorm.weight" : b + ".post_attention_layernorm.weight";
+        rms_norm(x_.data(), n, norm_weight(ff_norm).data(), h_.data());
+        if (moe) {
+            moe_mlp(l, h_.data(), n, proj_.data());
+        } else {
+            model_->linear(b + ".mlp.gate_proj.weight", h_.data(), n, gate_.data());
+            model_->linear(b + ".mlp.up_proj.weight", h_.data(), n, up_.data());
+            if (f.bias_mlp) {
+                add_bias(b + ".mlp.gate_proj.bias", gate_.data(), n, ff);
+                add_bias(b + ".mlp.up_proj.bias", up_.data(), n, ff);
+            }
+            apply_act(n * ff);
+            model_->linear(b + ".mlp.down_proj.weight", act_.data(), n, proj_.data());
+            if (f.bias_mlp) add_bias(b + ".mlp.down_proj.bias", proj_.data(), n, H);
+        }
+        if (f.sandwich_norms) {
+            rms_norm(proj_.data(), n, norm_weight(b + ".post_feedforward_layernorm.weight").data(), proj_.data());
+        }
         for (std::size_t i = 0; i < nsz * H; ++i) x_[i] += proj_[i];
     }
 
@@ -509,6 +735,12 @@ void LlamaRuntime::forward(const std::int32_t* ids, int n, float* logits, bool a
     const int rows = all_positions ? n : 1;
     const float* src = all_positions ? h_.data() : h_.data() + std::size_t(n - 1) * H;
     model_->linear(lm_head_name_, src, rows, logits);
+    if (f.final_softcap > 0.0f) {
+        const float cap = f.final_softcap;
+        for (std::size_t i = 0; i < std::size_t(rows) * std::size_t(cfg_.vocab_size); ++i) {
+            logits[i] = cap * std::tanh(logits[i] / cap);
+        }
+    }
 
     pos_ += n;
 }

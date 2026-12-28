@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "ax/ax.hpp"
+#include "ax/devices.hpp"
 #include "box/box.hpp"
 #include "convert.hpp"
 #include "studio.hpp"
@@ -115,6 +116,7 @@ void usage() {
         "  --precision NAME          int8|fp32|auto (int8 = W8A8 decode)\n"
         "  --threads N               worker threads (default: physical cores)\n"
         "  --npu NAME                use a validated NPU backend (cpu-vector, cpu-reference, plugin)\n"
+        "  --device NAME             offload fp32 matmuls: auto|cpu|blas|cuda|rocm|metal|vulkan|opencl|hexagon\n"
         "  --kv-quant f32|f16|q8|q4  KV-cache precision (default f32)\n"
         "  --kv-group N              KV group size for q8/q4 (default 32)\n"
         "  --key K / --key-env VAR   signing key (default $VIC_SIGNING_KEY)\n"
@@ -489,6 +491,23 @@ int cmd_ax(const Args& args) {
                       << b.device << (b.validated ? "validated" : "rejected: " + b.reason) << "\n";
         }
     }
+    const auto& device_list = ax::devices();
+    std::cout << "\ndevices:\n";
+    for (const auto& device : device_list) {
+        std::cout << "  " << std::left << std::setw(9) << ax::device_kind_name(device.kind) << std::setw(30)
+                  << (device.name.size() > 29 ? device.name.substr(0, 28) + "~" : device.name) << std::setw(24)
+                  << (device.driver.size() > 23 ? device.driver.substr(0, 22) + "~" : device.driver);
+        if (!device.present) {
+            std::cout << "absent: " << device.reason;
+        } else if (device.compute) {
+            std::cout << "ready" << (device.memory_bytes ? "  " + human_bytes(device.memory_bytes) : "");
+        } else {
+            std::cout << device.reason;
+        }
+        std::cout << "\n";
+    }
+    std::cout << "active: " << ax::device_status() << "\n";
+
     if (args.has("bench")) {
         const int out_dim = static_cast<int>(args.get_int("out", 1024));
         const int in_dim = static_cast<int>(args.get_int("in", 1024));
@@ -1137,6 +1156,12 @@ int main(int argc, char** argv) {
             if (!ax::npu_select(args.get("npu"))) {
                 throw VicError("no validated NPU backend named '" + args.get("npu") +
                                "' (try `vic ax` for the list, or the built-in cpu-vector)");
+            }
+        }
+        if (!args.get("device").empty()) {
+            if (!ax::select_device(args.get("device"))) {
+                throw VicError("no usable device '" + args.get("device") +
+                               "' (try `vic ax --devices` for what this machine reports)");
             }
         }
         if (command == "help" || command == "--help" || command == "-h" || args.has("help")) {

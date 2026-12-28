@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "box/box.hpp"
+#include "arch_ref.hpp"
 #include "convert.hpp"
 #include "http.hpp"
 #include "json.hpp"
@@ -19,6 +20,7 @@
 #include "tokenizer.hpp"
 #include "ui_assets.hpp"
 #include "ax/ax.hpp"
+#include "ax/devices.hpp"
 #include "vic.hpp"
 
 #ifndef _WIN32
@@ -818,7 +820,7 @@ struct HttpReply {
 // Blocking request against the local server; de-chunks streaming replies so one
 // helper covers both JSON and server-sent events.
 HttpReply http_call(int port, const std::string& method, const std::string& path, const std::string& body = {},
-                    const std::string& host = "localhost") {
+                    const std::string& host = "localhost", const std::vector<std::string>& headers = {}) {
     HttpReply reply;
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return reply;
@@ -834,6 +836,7 @@ HttpReply http_call(int port, const std::string& method, const std::string& path
     if (!body.empty()) {
         request += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
     }
+    for (const std::string& line : headers) request += line + "\r\n";
     request += "\r\n" + body;
     ::send(fd, request.data(), request.size(), 0);
 
@@ -1188,6 +1191,334 @@ std::string write_text_file(const std::string& path, const std::string& text) {
     return path;
 }
 
+
+// ------------------------------------------------------------- architectures
+
+// Minimal safetensors writer: the converter reads the same layout Hugging Face
+// produces, so the tests exercise the real read path.
+void write_safetensors(const std::string& path, const victest::ArchCase& c) {
+    std::string header = "{";
+    std::string blob;
+    std::uint64_t offset = 0;
+    bool first = true;
+    for (const auto& kv : c.tensors) {
+        const auto it = c.shapes.find(kv.first);
+        if (it == c.shapes.end()) throw std::runtime_error("test: no shape for " + kv.first);
+        if (!first) header += ",";
+        first = false;
+        header += "\"" + kv.first + "\":{\"dtype\":\"F32\",\"shape\":[";
+        for (std::size_t i = 0; i < it->second.size(); ++i) {
+            if (i != 0) header += ",";
+            header += std::to_string(it->second[i]);
+        }
+        const std::uint64_t bytes = kv.second.size() * sizeof(float);
+        header += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + bytes) + "]}";
+        blob.append(reinterpret_cast<const char*>(kv.second.data()), kv.second.size() * sizeof(float));
+        offset += bytes;
+    }
+    header += "}";
+    while (header.size() % 8 != 0) header += ' ';
+    std::string out;
+    const std::uint64_t len = header.size();
+    out.append(reinterpret_cast<const char*>(&len), 8);
+    out += header;
+    out += blob;
+    write_file(path, out);
+}
+
+const char* kTinyTokenizer = R"({
+  "model": {"type": "BPE",
+            "vocab": {"a": 0, "b": 1, "ab": 2, "\u0120": 3, "c": 4, "\u0120c": 5, "\u0120ab": 6},
+            "merges": ["a b", "\u0120 ab", "\u0120 c"]},
+  "pre_tokenizer": {"type": "ByteLevel", "use_regex": true}
+})";
+
+// Converts one synthetic checkpoint, loads it and compares the logits with the
+// double-precision reference. Returns the max absolute difference.
+double run_arch_case(const victest::ArchCase& c, const std::string& label, bool* converted) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(temp_path("vic_arch_" + label));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    write_file((dir / "config.json").string(), json::dump(c.config, 2));
+    write_file((dir / "tokenizer.json").string(), kTinyTokenizer);
+    write_safetensors((dir / "model.safetensors").string(), c);
+
+    const fs::path vic = fs::path(temp_path("vic_arch_" + label + ".vic"));
+    ConvertOptions options;
+    options.quant = "f16";
+    options.embed_quant = "f16";
+    options.norm_quant = "f16";
+    options.name = "arch-" + label;
+    options.verbose = false;
+    convert_hf_model(dir.string(), vic.string(), options);
+    *converted = true;
+
+    std::unique_ptr<VicModel> model = VicModel::open(vic.string());
+    LlamaRuntime runtime(model.get(), 32);
+    const std::vector<std::int32_t> ids = {1, 2, 3, 0, 4, 2};
+    const int V = c.dims.V;
+    std::vector<float> logits(ids.size() * std::size_t(V));
+    runtime.forward(ids.data(), int(ids.size()), logits.data(), true);
+    const std::vector<double> ref = victest::ref_logits(c, {1, 2, 3, 0, 4, 2}, true);
+    if (ref.size() != logits.size()) throw std::runtime_error("reference logit count mismatch");
+
+    double worst = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        worst = std::max(worst, std::fabs(ref[i] - double(logits[i])));
+    }
+
+    // The config the runtime derived must match the family it was converted for.
+    CHECK(runtime.config().arch == c.model_type);
+    CHECK(int(runtime.config().features.num_experts) == c.dims.E);
+    CHECK(runtime.config().head_dim == c.dims.HD);
+
+    fs::remove_all(dir);
+    fs::remove(vic);
+    return worst;
+}
+
+void test_architectures() {
+    namespace fs = std::filesystem;
+    std::cout << "architectures\n";
+
+    // Detection: features per family, and a clear refusal for what we cannot run.
+    {
+        victest::Dims d;
+        auto check = [&](const char* type, victest::Dims dims, auto verify) {
+            victest::ArchCase c = victest::make_case(type, dims, 7);
+            ArchFeatures f;
+            std::string err;
+            CHECK(arch_from_config(c.config, &f, &err));
+            verify(f);
+        };
+        check("llama", d, [](const ArchFeatures& f) {
+            CHECK(f.act == Act::Silu);
+            CHECK(!f.norm_offset);
+            CHECK(f.rope_type == "llama3");
+        });
+        check("qwen2", d, [](const ArchFeatures& f) {
+            CHECK(f.bias_attn);
+            CHECK(!f.qk_norm);
+        });
+        check("qwen3", d, [](const ArchFeatures& f) {
+            CHECK(f.qk_norm);
+            CHECK(!f.bias_attn);
+        });
+        check("gemma", d, [](const ArchFeatures& f) {
+            CHECK(f.norm_offset);
+            CHECK(f.act == Act::GeluTanh);
+            CHECK(f.sandwich_norms);
+            CHECK(f.embed_scale > 0.0f);
+        });
+        check("gemma2", d, [](const ArchFeatures& f) {
+            CHECK(f.attn_softcap == 50.0f);
+            CHECK(f.final_softcap == 30.0f);
+            CHECK(f.attn_scale > 0.0f);
+            CHECK(f.window_pattern == 2);
+            CHECK(f.local_layer(0) && !f.local_layer(1));
+        });
+        check("gemma3_text", d, [](const ArchFeatures& f) {
+            CHECK(f.qk_norm);
+            CHECK(f.window_pattern == 6);
+        });
+        victest::Dims moe_dims = d;
+        moe_dims.E = 3;
+        check("mixtral", moe_dims, [](const ArchFeatures& f) {
+            CHECK(f.num_experts == 3);
+            CHECK(f.experts_per_tok == 2);
+            CHECK(!f.moe_norm_topk);
+        });
+
+        json::Value gpt2 = json::Value::object_of();
+        gpt2.set("model_type", json::Value::string_of("gpt2"));
+        ArchFeatures f;
+        std::string err;
+        CHECK(!arch_from_config(gpt2, &f, &err));
+        CHECK(err.find("LayerNorm") != std::string::npos);
+    }
+
+    // Tensor mapping: the names each checkpoint uses must land on the ones the
+    // runtime looks up.
+    {
+        victest::Dims d;
+        d.E = 3;
+        victest::ArchCase mx = victest::make_case("mixtral", d, 3);
+        ArchFeatures f;
+        std::string err;
+        CHECK(arch_from_config(mx.config, &f, &err));
+        std::string out;
+        CHECK(canonical_tensor_name("model.layers.0.block_sparse_moe.experts.5.w2.weight", f, &out));
+        CHECK(out == "model.layers.0.mlp.experts.5.down_proj.weight");
+        CHECK(canonical_tensor_name("model.layers.0.block_sparse_moe.gate.weight", f, &out));
+        CHECK(out == "model.layers.0.mlp.router.weight");
+        CHECK(canonical_tensor_name("model.layers.0.self_attn.q_proj.bias", f, &out));
+        CHECK(out == "model.layers.0.self_attn.q_proj.bias");
+        CHECK(!canonical_tensor_name("model.layers.0.self_attn.rotary_emb.inv_freq", f, &out));
+        CHECK(!canonical_tensor_name("transformer.h.0.attn.c_attn.weight", f, &out));
+    }
+
+    // One checkpoint per family, each compared against the reference stack.
+    struct CaseDef {
+        const char* type;
+        victest::Dims dims;
+        std::uint64_t seed;
+    };
+    std::vector<CaseDef> cases = {
+        {"llama", {8, 2, 2, 1, 4, 12, 24, 0}, 11},
+        {"qwen2", {8, 2, 2, 1, 4, 12, 24, 0}, 12},
+        {"qwen3", {8, 2, 2, 1, 6, 12, 24, 0}, 13},  // head_dim*heads != hidden
+        {"gemma", {8, 2, 2, 1, 4, 12, 24, 0}, 14},
+        {"gemma2", {8, 2, 2, 1, 4, 12, 24, 0}, 15},
+        {"gemma3_text", {8, 2, 2, 1, 4, 12, 24, 0}, 16},
+        {"phi3", {8, 2, 2, 2, 4, 12, 24, 0}, 17},  // fused qkv + gate_up
+        {"mixtral", {8, 2, 2, 1, 4, 12, 24, 3}, 18},
+        {"qwen3_moe", {8, 2, 2, 1, 6, 12, 24, 3}, 19},
+    };
+    for (const CaseDef& def : cases) {
+        victest::ArchCase c = victest::make_case(def.type, def.dims, def.seed);
+        bool converted = false;
+        double worst = 0.0;
+        std::string error;
+        try {
+            worst = run_arch_case(c, def.type, &converted);
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        if (!error.empty()) std::cerr << "  " << def.type << ": " << error << "\n";
+        CHECK(error.empty());
+        CHECK(worst < 0.02);
+        if (worst >= 0.02) std::cerr << "  " << def.type << " max logit error " << worst << "\n";
+    }
+
+    // A checkpoint we cannot run must be refused with a reason, not a crash.
+    {
+        const fs::path dir = fs::path(temp_path("vic_arch_gpt2"));
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        json::Value cfg = json::Value::object_of();
+        cfg.set("model_type", json::Value::string_of("gpt2"));
+        write_file((dir / "config.json").string(), json::dump(cfg, 2));
+        write_file((dir / "tokenizer.json").string(), kTinyTokenizer);
+        check_throws<VicError>(
+            [&] {
+                ConvertOptions options;
+                options.verbose = false;
+                convert_hf_model(dir.string(), temp_path("nope.vic").c_str(), options);
+            },
+            "conversion of an unsupported architecture");
+    }
+}
+
+
+// ---------------------------------------------------------------- devices
+
+void test_devices() {
+    std::cout << "devices\n";
+    namespace fs = std::filesystem;
+
+    // VIC_BLAS_LIB is set in main() before any probe, so the blas entry point
+    // below is the shim built by `make build/blas_probe.so`.
+    const auto& list = ax::devices();
+    CHECK(!list.empty());
+    bool has_cpu = false;
+    for (ax::DeviceKind kind : {ax::DeviceKind::Cuda, ax::DeviceKind::Rocm, ax::DeviceKind::Metal,
+                                ax::DeviceKind::Vulkan, ax::DeviceKind::OpenCl, ax::DeviceKind::Hexagon,
+                                ax::DeviceKind::Sycl, ax::DeviceKind::Nnapi, ax::DeviceKind::Blas}) {
+        bool found = false;
+        for (const auto& device : list) {
+            if (device.kind != kind) continue;
+            found = true;
+            // Every backend reports either "ready" or a reason it cannot be used.
+            CHECK(device.present || !device.reason.empty());
+            if (device.compute) CHECK(device.present);
+        }
+        CHECK(found);
+    }
+    for (const auto& device : list) {
+        if (device.kind == ax::DeviceKind::Cpu) {
+            has_cpu = true;
+            CHECK(device.present && device.compute);
+        }
+    }
+    CHECK(has_cpu);
+
+    // The CPU tier keeps everything on the compiled kernels.
+    CHECK(ax::select_device("cpu"));
+    CHECK(ax::active_device() == nullptr);
+    CHECK(!ax::device_gemm_f32(nullptr, nullptr, nullptr, 0, 0, 0, 0));
+    CHECK(ax::device_status().find("cpu") != std::string::npos);
+
+    // Devices that are not there must be refused, and must not disturb the
+    // current selection.
+    const ax::Device* cuda = ax::find_device("cuda");
+    CHECK(cuda != nullptr);
+    if (cuda != nullptr && !cuda->compute) {
+        CHECK(!ax::select_device("cuda"));
+        CHECK(ax::active_device() == nullptr);
+    }
+    CHECK(!ax::select_device("definitely-not-a-device"));
+
+    // A vendor runtime that only enumerates (Metal, Vulkan, OpenCL, SYCL,
+    // NNAPI) must not be selected even when a device is present.
+    for (const char* name : {"metal", "vulkan", "opencl", "sycl", "nnapi"}) {
+        const ax::Device* device = ax::find_device(name);
+        if (device != nullptr && !device->compute) CHECK(!ax::select_device(name));
+    }
+
+    // A wrong BLAS must fail the self-test and leave the CPU tier selected.
+    if (::setenv("BLAS_SHIM_WRONG", "1", 1) == 0) {
+        ax::clear_device();
+        CHECK(!ax::select_device("blas"));
+        CHECK(ax::active_device() == nullptr);
+        ::unsetenv("BLAS_SHIM_WRONG");
+    }
+
+    // The shim built by the Makefile has no such problem: it becomes the active
+    // device and produces the same numbers as the scalar kernels.
+    if (ax::select_device("blas")) {
+        CHECK(ax::active_device() != nullptr);
+        CHECK(ax::device_self_test());
+        constexpr int kOut = 23, kIn = 41, kTokens = 4;
+        std::vector<float> w(std::size_t(kOut) * kIn), x(std::size_t(kIn) * kTokens);
+        std::uint32_t seed = 99;
+        for (auto& v : w) {
+            seed = seed * 1103515245u + 12345u;
+            v = float((seed >> 9) & 0xFFFF) / 32768.0f - 1.0f;
+        }
+        for (auto& v : x) {
+            seed = seed * 1103515245u + 12345u;
+            v = float((seed >> 9) & 0xFFFF) / 32768.0f - 1.0f;
+        }
+        std::vector<float> expected(std::size_t(kOut) * kTokens, 0.0f);
+        ax::scalar_kernels().gemm_f32(w.data(), x.data(), expected.data(), kOut, kIn, kTokens, kOut);
+        std::vector<float> got(std::size_t(kOut) * kTokens, 0.0f);
+        CHECK(ax::device_gemm_f32(w.data(), x.data(), got.data(), kOut, kIn, kTokens, kOut));
+        double worst = 0.0;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            worst = std::max(worst, std::fabs(double(got[i]) - double(expected[i])));
+        }
+        CHECK(worst < 1e-4);
+
+        std::vector<float> expected1(std::size_t(kOut), 0.0f);
+        ax::scalar_kernels().gemv_f32(w.data(), x.data(), expected1.data(), kOut, kIn);
+        std::vector<float> got1(std::size_t(kOut), 0.0f);
+        CHECK(ax::device_gemv_f32(w.data(), x.data(), got1.data(), kOut, kIn));
+        double worst1 = 0.0;
+        for (std::size_t i = 0; i < got1.size(); ++i) {
+            worst1 = std::max(worst1, std::fabs(double(got1[i]) - double(expected1[i])));
+        }
+        CHECK(worst1 < 1e-4);
+
+        // A layout the provider cannot express stays on the CPU kernels.
+        CHECK(!ax::device_gemm_f32(w.data(), x.data(), got.data(), kOut, kIn, kTokens, kOut + 1));
+        ax::clear_device();
+        CHECK(ax::active_device() == nullptr);
+    } else {
+        std::cerr << "  note: the blas shim is not usable; the offload path was not exercised\n";
+    }
+}
+
 void test_box() {
     std::cout << "vic box\n";
     namespace fs = std::filesystem;
@@ -1526,6 +1857,11 @@ void test_box() {
 }
 
 int main(int argc, char** argv) {
+    // The device tests drive the real dlopen path with a local cblas shim.
+    {
+        const std::string shim = "build/blas_probe.so";
+        if (std::filesystem::exists(shim)) ::setenv("VIC_BLAS_LIB", shim.c_str(), 1);
+    }
     // An optional argument runs just the groups whose name contains it, which
     // is how the container tests run as root: `sudo ./build/tests box`.
     const std::string filter = argc > 1 ? argv[1] : "";
@@ -1545,6 +1881,8 @@ int main(int argc, char** argv) {
         {"npu", test_npu_backend},
         {"studio", test_studio},
         {"box", test_box},
+        {"architectures", test_architectures},
+        {"devices", test_devices},
     };
     try {
         for (const auto& group : groups) {

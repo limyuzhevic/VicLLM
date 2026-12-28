@@ -15,7 +15,7 @@ endif
 
 BUILD ?= build
 LIB_SRC := src/json.cpp src/sha256.cpp src/vic.cpp src/tokenizer.cpp src/model.cpp src/convert.cpp \
-           src/ax/ax.cpp src/ax/kernels.cpp src/ax/ax_gpu.cpp src/ax/ax_npu.cpp \
+           src/ax/ax.cpp src/ax/kernels.cpp src/ax/ax_gpu.cpp src/ax/ax_npu.cpp src/ax/devices.cpp \
            src/http.cpp src/studio.cpp src/ui_assets.cpp src/box/box.cpp
 LIB_OBJ := $(LIB_SRC:src/%.cpp=$(BUILD)/%.o)
 
@@ -45,7 +45,11 @@ $(BUILD)/tests: $(LIB_OBJ) $(BUILD)/tests.o
 $(BUILD)/box_probe: tests/box_probe.c | $(BUILD)
 	-$(CC) -O2 -static -w $< -o $@ 2>/dev/null
 
-test: $(BUILD)/tests $(BUILD)/box_probe
+# A tiny cblas provider used by the device tests (see tests/blas_probe.c).
+$(BUILD)/blas_probe.so: tests/blas_probe.c | $(BUILD)
+	$(CC) -O2 -shared -fPIC -w $< -o $@
+
+test: $(BUILD)/tests $(BUILD)/box_probe $(BUILD)/blas_probe.so
 	./$(BUILD)/tests
 
 # Re-embeds web/* into src/ui_assets.cpp (committed; make test catches staleness).

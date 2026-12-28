@@ -7,11 +7,15 @@
 #include <unordered_map>
 #include <vector>
 
+#include "arch.hpp"
 #include "vic.hpp"
 
 namespace vic {
 
 struct ModelConfig {
+    // Everything the forward pass needs to know about the family. Defaults are
+    // the LLaMA layout, so old .vic files keep loading unchanged.
+    ArchFeatures features;
     std::string arch = "llama";
     int hidden_size = 0;
     int num_layers = 0;
@@ -25,6 +29,12 @@ struct ModelConfig {
     float rope_theta = 10000.0f;
     bool tie_embeddings = false;
     std::vector<std::int32_t> eos_ids;
+
+    int q_dim() const { return num_heads * head_dim; }        // attention projection width
+    int kv_dim() const { return num_kv_heads * head_dim; }
+    int moe_width() const {
+        return features.moe_intermediate > 0 ? features.moe_intermediate : intermediate_size;
+    }
 };
 
 ModelConfig config_from_header(const json::Value& header);
@@ -124,6 +134,7 @@ class LlamaRuntime {
     void rms_norm(const float* x, int n, const float* weight, float* out) const;
     void rope(float* data, int n, int heads, int head_dim, int start_pos) const;
     void attention(int layer, const float* q, int n, float* out) const;
+    void moe_mlp(int layer, const float* h, int n, float* out);
     const std::vector<float>& norm_weight(const std::string& name);
     void ensure_kv_capacity(int needed);
 
@@ -137,9 +148,14 @@ class LlamaRuntime {
     std::vector<float> rope_sin_;
     std::unordered_map<std::string, std::vector<float>> norm_cache_;
     std::string lm_head_name_;
+    float attn_scale_ = 0.0f;  // precomputed 1/sqrt(head_dim) or the family's own scalar
 
     std::vector<float> x_, h_, q_, k_, v_, attn_, proj_, gate_, up_, act_;
     std::vector<float> scores_;
+    // MoE routing and expert scratch.
+    std::vector<float> router_;
+    std::vector<float> expert_gate_, expert_up_, expert_out_;
+    std::vector<int> chosen_;
     std::uint64_t scratch_bytes_ = 0;
 };
 
