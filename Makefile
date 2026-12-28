@@ -11,11 +11,13 @@ OMP_LIBS :=
 # flag passed to the preprocessor plus an include path of its own.
 ifeq ($(shell uname -s),Darwin)
 LIBOMP := $(shell brew --prefix libomp 2>/dev/null)
-ifneq (,$(LIBOMP))
-ifneq (0,$(OPENMP))
+ifeq ($(OPENMP),0)
+else ifneq (,$(LIBOMP))
 OMPFLAGS := -Xpreprocessor -fopenmp -I$(LIBOMP)/include
 OMP_LIBS := -L$(LIBOMP)/lib -lomp
-endif
+else
+$(warning libomp not found: brew install libomp, or make OPENMP=0 - building without OpenMP)
+OMPFLAGS :=
 endif
 endif
 CXXFLAGS ?= -std=c++17 -O3 $(ARCH) -Wall -Wextra -Isrc
