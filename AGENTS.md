@@ -157,6 +157,19 @@ in `~/.vic/studio` (`VIC_STUDIO_HOME` overrides it).
   message. Keep `docs/UI.md`'s table and the handler names in sync.
 * **Zero-dep rule still applies**: the UI is hand-written HTML/CSS/JS plus the
   in-tree JSON writer. No bundler, no framework, no npm.
+* **OpenAI-compatible `/v1` routes** (`src/studio.cpp`, keys in `src/apikeys.*`)
+  are what external clients use: `/v1/models`, `/v1/chat/completions` (JSON and
+  SSE), `/v1/completions`, behind `Authorization: Bearer sk-vic-...` or
+  `x-api-key`. Keys are shown once and stored as SHA-256 in `<home>/keys.json`,
+  so never log or echo a secret after creation. Keep the response shapes
+  OpenAI-shaped and the errors `{"error": {message, type, param, code}}`.
+* **Sanitise model output to valid UTF-8** (`utf8_sanitize()`) before it goes
+  into JSON or SSE. Byte-level tokenizers emit partial sequences, and strict
+  clients (the OpenAI SDK) abort on them. The demo model in the tests is
+  byte-level on purpose, so the suite covers this.
+* `Server::stop()` waits for `serve()` to leave its loop; `Studio::stop()`
+  therefore must not destroy the server object, or the accept thread walks
+  freed memory (ASAN catches it).
 
 ## Quality and performance measurement
 
