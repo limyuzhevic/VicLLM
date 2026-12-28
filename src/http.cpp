@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 #include <thread>
 
 #include "json.hpp"
@@ -304,6 +305,7 @@ bool wait_readable(socket_t fd, int timeout_ms) {
 }  // namespace
 
 void Server::serve() {
+    serving_ = true;
     while (running_) {
         if (!wait_readable(static_cast<socket_t>(listen_fd_), 200)) continue;
         sockaddr_in peer{};
@@ -319,6 +321,7 @@ void Server::serve() {
         }
         std::thread(&Server::handle_connection, this, static_cast<std::intptr_t>(client)).detach();
     }
+    serving_ = false;
 }
 
 namespace {
@@ -374,6 +377,11 @@ void Server::handle_connection(std::intptr_t raw_fd) {
 
 void Server::stop() {
     running_ = false;
+    // serve() runs on the caller's thread, so let it leave its loop (one select
+    // poll, 200 ms) before the socket and this object can go away.
+    for (int i = 0; i < 400 && serving_.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     if (listen_fd_ >= 0) {
         VIC_CLOSE_SOCKET(static_cast<socket_t>(listen_fd_));
         listen_fd_ = -1;

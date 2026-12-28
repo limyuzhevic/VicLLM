@@ -252,6 +252,20 @@ Same HTTP API, no framework, cross-platform sockets: see [docs/UI.md](docs/UI.md
 for the endpoints, the state layout in `~/.vic/studio`, the options and the
 notes on Windows/macOS.
 
+The **API** tab (or the key button next to the logo) turns the loaded model into
+an OpenAI-compatible endpoint: create a key, copy the base URL, and point any
+OpenAI client at `http://127.0.0.1:12000/v1`. Keys are shown once and stored as
+SHA-256 hashes; they can be renamed, disabled and revoked from the same page.
+Details: [docs/API.md](docs/API.md).
+
+![API](docs/ui/api.png)
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:12000/v1", api_key="sk-vic-...")
+client.chat.completions.create(model="vic", messages=[{"role": "user", "content": "hi"}])
+```
+
 ## vic box (the container engine)
 
 `vic box` is a small container runtime in the same binary: namespaces,
@@ -306,7 +320,9 @@ src/tokenizer.*    byte-level + GPT-2/SmolLM-style BPE, embedded tokenizer.json
 src/model.*        LLaMA runtime: RMSNorm, RoPE, GQA, KV cache, sampling
 src/convert.*      safetensors -> .vic, random demo model
 src/http.*         minimal socket HTTP/1.1 server and client
-src/studio.*       Vic Studio API: models, chats, conversion jobs, SSE chat
+src/studio.*       Vic Studio API: models, chats, conversion jobs, SSE chat,
+                   OpenAI-compatible /v1 routes
+src/apikeys.*      API keys: creation, hashed storage, verification
 src/box/           container engine: images, namespaces, cgroups, seccomp
 src/ui_assets.cpp  web/* embedded by tools/embed_assets.py (make assets)
 web/               index.html, app.css, app.js, logo.svg - the UI sources
@@ -315,6 +331,7 @@ tests/tests.cpp    test suite (make test)
 docs/FORMAT.md     byte-level specification
 docs/UI.md         the UI, its API and how assets are embedded
 docs/BOX.md        the container engine, its CLI and the agent API
+docs/API.md        the OpenAI-compatible API and its keys
 ```
 
 ## Roadmap

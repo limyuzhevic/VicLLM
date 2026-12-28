@@ -53,6 +53,9 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
       <span class="brand-mark"><svg viewBox="0 0 48 48"><use href="#vicmark"/></svg></span>
       <span class="brand-text">Vic <em>Studio</em></span>
     </a>
+    <button class="icon-btn key-btn" id="apiKeyBtn" title="API keys and endpoint" aria-label="API keys">
+      <svg viewBox="0 0 24 24"><circle cx="8.5" cy="12" r="3.6"/><path d="M12.1 12H21M17.2 12v3.1M20 12v2.4"/></svg>
+    </button>
     <button class="icon-btn" id="collapseBtn" title="Collapse sidebar  (Ctrl/Cmd + B)" aria-label="Collapse sidebar">
       <svg viewBox="0 0 24 24" class="chev"><path d="M14 6 8 12l6 6"/></svg>
     </button>
@@ -71,6 +74,10 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
     <button class="nav-item" data-view="models">
       <svg viewBox="0 0 24 24"><path d="M12 3 21 8v8l-9 5-9-5V8z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>
       <span>Models</span>
+    </button>
+    <button class="nav-item" data-view="api">
+      <svg viewBox="0 0 24 24"><circle cx="8.5" cy="12" r="3.6"/><path d="M12.1 12H21M17.2 12v3.1M20 12v2.4"/></svg>
+      <span>API</span>
     </button>
     <button class="nav-item" data-view="sandbox">
       <svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="m8 10 2.5 2L8 14M13 14h3"/></svg>
@@ -227,6 +234,48 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
 
     <pre class="console" id="boxConsole" aria-live="polite"></pre>
   </section>
+
+  <section class="view view-api" id="view-api">
+    <header class="page-head">
+      <div>
+        <h2>API</h2>
+        <p>An OpenAI-compatible endpoint for the model loaded here. Keys are stored as hashes, on this machine.</p>
+      </div>
+      <button class="primary" id="newKeyBtn">
+        <svg viewBox="0 0 24 24" class="plus"><path d="M12 5v14M5 12h14"/></svg>
+        Create key
+      </button>
+    </header>
+
+    <div class="api-card">
+      <div class="api-row">
+        <span class="api-label">Base URL</span>
+        <code class="api-value" id="apiBase">http://127.0.0.1:12000/v1</code>
+        <button class="ghost small" type="button" data-copy="apiBase">Copy</button>
+      </div>
+      <div class="api-row" id="apiKeyRow" hidden>
+        <span class="api-label">New key</span>
+        <code class="api-value" id="apiKeyValue"></code>
+        <button class="ghost small" type="button" data-copy="apiKeyValue">Copy</button>
+      </div>
+      <p class="field-note">
+        Point any OpenAI client at the base URL and use one of the keys below. The model id is
+        <code id="apiModelId">vic</code>.
+      </p>
+    </div>
+
+    <div class="api-keys">
+      <div class="side-label">Keys</div>
+      <div class="key-list" id="apiKeyList"></div>
+      <div class="empty-inline" id="apiKeysEmpty" hidden>No keys yet. Create one to call the API.</div>
+      <p class="field-note" id="apiKeysPath"></p>
+    </div>
+
+    <details class="api-example">
+      <summary>curl example</summary>
+      <pre id="apiCurl"></pre>
+    </details>
+  </section>
 </main>
 
 <dialog class="sheet" id="addDialog">
@@ -242,6 +291,25 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
     <div class="sheet-actions">
       <button type="button" class="ghost" id="addCancel">Cancel</button>
       <button type="submit" class="primary" id="addConfirm">Add model</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="sheet" id="keyDialog">
+  <form method="dialog" class="sheet-inner" id="keyForm">
+    <h3>Create API key</h3>
+    <p class="sheet-sub">The full key is shown once and only its hash is stored. Copy it before closing.</p>
+    <label class="field" id="keyNameField">
+      <span>Name</span>
+      <input id="keyName" placeholder="laptop" spellcheck="false" autocomplete="off">
+    </label>
+    <div class="api-row" id="keyCreated" hidden>
+      <code class="api-value" id="keyCreatedValue"></code>
+      <button type="button" class="ghost small" id="keyCreatedCopy">Copy</button>
+    </div>
+    <div class="sheet-actions">
+      <button type="button" class="ghost" id="keyCancel">Close</button>
+      <button type="submit" class="primary" id="keyConfirm">Create key</button>
     </div>
   </form>
 </dialog>
@@ -1434,7 +1502,7 @@ html[data-theme="light"] .field input { background: rgba(255, 255, 255, .6); }
 
 /* --------------------------------------------------------------- sandbox */
 
-.view-sandbox { display: flex; flex-direction: column; gap: 18px; padding: 34px 40px 26px; }
+.view-sandbox.is-active { display: flex; flex-direction: column; gap: 18px; padding: 34px 40px 26px; }
 
 .box-grid { display: grid; grid-template-columns: minmax(200px, 240px) minmax(0, 1fr); gap: 20px; }
 
@@ -1475,9 +1543,82 @@ html[data-theme="light"] .field input { background: rgba(255, 255, 255, .6); }
 }
 
 @media (max-width: 900px) {
-  .view-sandbox { padding: 22px 18px; }
+  .view-sandbox.is-active { padding: 22px 18px; }
   .box-grid { grid-template-columns: 1fr; }
   .box-row { grid-template-columns: 1fr 1fr; }
+}
+
+/* ------------------------------------------------------------------- API */
+
+.view-api { overflow-y: auto; padding: 34px clamp(20px, 4vw, 46px) 60px; }
+
+.key-btn { color: var(--ink-soft, var(--ink)); }
+
+.api-card {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 16px 18px; margin-bottom: 22px; border-radius: 20px;
+  background: linear-gradient(150deg, rgba(255, 255, 255, .1), rgba(255, 255, 255, .03));
+  border: 1px solid var(--glass-line);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .16), 0 18px 40px rgba(0, 0, 0, .18);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+}
+
+.api-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.api-label {
+  min-width: 78px; font-size: 11px; letter-spacing: .13em; text-transform: uppercase;
+  color: var(--ink-dim, rgba(235, 238, 250, .55));
+}
+.api-value {
+  flex: 1; min-width: 0; padding: 9px 12px; border-radius: 12px;
+  background: rgba(0, 0, 0, .28); border: 1px solid var(--glass-line-soft);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12.5px; color: var(--ink); overflow-x: auto; white-space: nowrap;
+  user-select: all;
+}
+
+.api-keys { display: flex; flex-direction: column; gap: 10px; }
+.key-list { display: flex; flex-direction: column; gap: 8px; }
+
+.key-row {
+  display: grid; align-items: center; gap: 10px;
+  grid-template-columns: 10px minmax(110px, 1.1fr) minmax(130px, 1fr) minmax(140px, 1.2fr) auto auto;
+  padding: 10px 12px; border-radius: 14px;
+  background: rgba(255, 255, 255, .045); border: 1px solid var(--glass-line-soft);
+}
+
+.key-dot { width: 8px; height: 8px; border-radius: 50%; background: #7c8496; }
+.key-dot.on { background: #4ade9b; box-shadow: 0 0 10px rgba(74, 222, 155, .55); }
+.key-dot.off { background: #f08a72; }
+
+.key-name {
+  width: 100%; padding: 6px 8px; border-radius: 9px; font: inherit; font-size: 13px;
+  color: var(--ink); background: transparent; border: 1px solid transparent;
+}
+.key-name:hover { border-color: var(--glass-line-soft); }
+.key-name:focus { outline: none; border-color: var(--glass-line); background: rgba(0, 0, 0, .22); }
+
+.key-prefix { font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; opacity: .82; }
+.key-meta { font-size: 12px; opacity: .6; }
+
+.empty-inline {
+  padding: 14px 16px; border-radius: 14px; font-size: 13px; opacity: .7;
+  border: 1px dashed var(--glass-line-soft);
+}
+
+.api-example { margin-top: 22px; }
+.api-example summary { cursor: pointer; font-size: 13px; opacity: .75; }
+.api-example pre {
+  margin: 10px 0 0; padding: 14px 16px; border-radius: 14px; overflow-x: auto;
+  background: rgba(0, 0, 0, .32); border: 1px solid var(--glass-line-soft);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12.5px;
+}
+
+.ghost.small, .primary.small { padding: 6px 10px; font-size: 12px; border-radius: 10px; }
+
+@media (max-width: 860px) {
+  .key-row { grid-template-columns: 10px 1fr auto; grid-auto-rows: auto; }
+  .key-row .key-prefix, .key-row .key-meta { grid-column: 2 / -1; }
 }
 )VIC_CSS";
 const char kui_app_js[] = R"VIC_JS(/* Vic Studio - UI logic. Vanilla JS, no framework, no build step.
@@ -1540,6 +1681,25 @@ const els = {
   boxImageList: $('#boxImageList'),
   boxConsole: $('#boxConsole'),
   boxExit: $('#boxExit'),
+  apiKeyBtn: $('#apiKeyBtn'),
+  newKeyBtn: $('#newKeyBtn'),
+  apiBase: $('#apiBase'),
+  apiKeyRow: $('#apiKeyRow'),
+  apiKeyValue: $('#apiKeyValue'),
+  apiModelId: $('#apiModelId'),
+  apiKeyList: $('#apiKeyList'),
+  apiKeysEmpty: $('#apiKeysEmpty'),
+  apiKeysPath: $('#apiKeysPath'),
+  apiCurl: $('#apiCurl'),
+  keyDialog: $('#keyDialog'),
+  keyForm: $('#keyForm'),
+  keyName: $('#keyName'),
+  keyNameField: $('#keyNameField'),
+  keyCreated: $('#keyCreated'),
+  keyCreatedValue: $('#keyCreatedValue'),
+  keyCreatedCopy: $('#keyCreatedCopy'),
+  keyCancel: $('#keyCancel'),
+  keyConfirm: $('#keyConfirm'),
   boxNote: $('#boxNote'),
 };
 
@@ -1551,6 +1711,7 @@ const state = {
   activeModel: '',
   activeName: '',
   ready: false,
+  api: null,
   modelsDir: 'models',
   chat: null, // {id, title, history: []}
   generating: false,
@@ -1635,12 +1796,187 @@ function markdown(text) {
     .join('');
 }
 
+
+/* -------------------------------------------------------------------- API */
+
+function apiKeyBaseUrl() {
+  return (state.api && state.api.base) || `${location.origin}/v1`;
+}
+
+async function refreshKeys() {
+  try {
+    const data = await api('/api/keys');
+    state.api = {
+      keys: (data && data.keys) || [],
+      base: (data && data.server && data.server.base_url) || `${location.origin}/v1`,
+      path: (data && data.path) || '',
+    };
+    renderKeys();
+  } catch (err) {
+    toast(`Could not load API keys: ${err.message}`, 'err');
+  }
+}
+
+function keyAge(seconds) {
+  if (!seconds) return 'never used';
+  const delta = Math.max(0, Math.round(Date.now() / 1000 - seconds));
+  if (delta < 60) return 'just now';
+  if (delta < 3600) return `${Math.round(delta / 60)} min ago`;
+  if (delta < 86400) return `${Math.round(delta / 3600)} h ago`;
+  return `${Math.round(delta / 86400)} d ago`;
+}
+
+function renderKeys() {
+  const info = state.api || { keys: [] };
+  const keys = info.keys || [];
+  els.apiBase.textContent = apiKeyBaseUrl();
+  els.apiModelId.textContent = state.activeName || 'vic';
+  els.apiKeysEmpty.hidden = keys.length > 0;
+  els.apiKeysPath.textContent = info.path ? `Stored in ${info.path} (hashed).` : '';
+  els.apiCurl.textContent =
+    `curl ${apiKeyBaseUrl()}/chat/completions \\\n` +
+    '  -H "Authorization: Bearer $VIC_API_KEY" \\\n' +
+    '  -H "Content-Type: application/json" \\\n' +
+    `  -d '{"model":"${state.activeName || 'vic'}","messages":[{"role":"user","content":"hello"}]}'`;
+  els.apiKeyList.innerHTML = keys
+    .map(
+      (k) => `
+      <div class="key-row" data-id="${esc(k.id)}">
+        <span class="key-dot ${k.enabled ? 'on' : 'off'}" title="${k.enabled ? 'enabled' : 'disabled'}"></span>
+        <input class="key-name" value="${esc(k.name)}" data-act="rename" spellcheck="false"
+               aria-label="Key name" autocomplete="off">
+        <code class="key-prefix">${esc(k.prefix)}&hellip;</code>
+        <span class="key-meta">${k.uses} uses &middot; ${keyAge(k.last_used)}</span>
+        <button type="button" class="ghost small" data-act="toggle">${k.enabled ? 'Disable' : 'Enable'}</button>
+        <button type="button" class="ghost small" data-act="revoke">Revoke</button>
+      </div>`
+    )
+    .join('');
+}
+
+async function copyFrom(id) {
+  const node = document.getElementById(id);
+  if (!node) return;
+  const text = node.dataset.value || node.textContent || '';
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Copied');
+  } catch (_) {
+    // Clipboard API needs a secure context; fall back to a selection.
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    toast('Select and copy: the clipboard is unavailable here', 'err');
+  }
+}
+
+function openKeyDialog() {
+  els.keyDialog.showModal();
+  els.keyName.value = '';
+  els.keyCreated.hidden = true;
+  els.keyCreatedValue.textContent = '';
+  els.keyNameField.hidden = false;
+  els.keyConfirm.textContent = 'Create key';
+  els.keyName.focus();
+}
+
+async function submitKeyDialog(ev) {
+  ev.preventDefault();
+  if (!els.keyCreated.hidden) {
+    els.keyDialog.close();
+    return;
+  }
+  try {
+    const data = await api('/api/keys', { method: 'POST', body: { name: els.keyName.value.trim() } });
+    els.keyCreatedValue.textContent = data.key;
+    els.keyCreatedValue.dataset.value = data.key;
+    els.keyCreated.hidden = false;
+    els.keyNameField.hidden = true;
+    // Keep the newest key in the copy block at the top of the tab.
+    els.apiKeyRow.hidden = false;
+    els.apiKeyValue.textContent = data.key;
+    els.apiKeyValue.dataset.value = data.key;
+    els.keyConfirm.textContent = 'Done';
+    state.api = { ...(state.api || {}), keys: data.keys || [] };
+    renderKeys();
+    toast('Key created. Copy it now: it is not shown again.', 'ok', 7000);
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+function wireApi() {
+  els.apiKeyBtn.addEventListener('click', () => setView('api'));
+  els.newKeyBtn.addEventListener('click', openKeyDialog);
+  els.keyCancel.addEventListener('click', () => els.keyDialog.close());
+  els.keyForm.addEventListener('submit', submitKeyDialog);
+  els.keyCreatedCopy.addEventListener('click', () => copyFrom('keyCreatedValue'));
+  $$('[data-copy]').forEach((btn) => btn.addEventListener('click', () => copyFrom(btn.dataset.copy)));
+
+  els.apiKeyList.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('button[data-act]');
+    if (!btn) return;
+    const row = btn.closest('.key-row');
+    const id = row && row.dataset.id;
+    if (!id) return;
+    const key = ((state.api && state.api.keys) || []).find((k) => k.id === id);
+    try {
+      if (btn.dataset.act === 'toggle') {
+        const data = await api(`/api/keys/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: { enabled: !(key && key.enabled) },
+        });
+        state.api = { ...(state.api || {}), keys: data.keys || [] };
+        renderKeys();
+      } else if (btn.dataset.act === 'revoke') {
+        els.askTitle.textContent = 'Revoke this key?';
+        els.askBody.textContent = `Clients using "${(key && key.name) || id}" will stop working immediately.`;
+        els.askConfirm.textContent = 'Revoke';
+        els.askDialog.showModal();
+        els.askConfirm.onclick = async () => {
+          els.askDialog.close();
+          try {
+            const data = await api(`/api/keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            state.api = { ...(state.api || {}), keys: data.keys || [] };
+            renderKeys();
+            toast('Key revoked');
+          } catch (err) {
+            toast(err.message, 'err');
+          }
+        };
+      }
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  els.apiKeyList.addEventListener('change', async (ev) => {
+    const input = ev.target.closest('input[data-act="rename"]');
+    if (!input) return;
+    const row = input.closest('.key-row');
+    const id = row && row.dataset.id;
+    const name = input.value.trim();
+    if (!id || !name) return;
+    try {
+      const data = await api(`/api/keys/${encodeURIComponent(id)}`, { method: 'PATCH', body: { name } });
+      state.api = { ...(state.api || {}), keys: data.keys || [] };
+      renderKeys();
+      toast('Key renamed');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+}
+
 /* ------------------------------------------------------------------ views */
 
 function syncUrl() {
   const params = new URLSearchParams(location.search);
   if (state.view === 'models') params.set('view', 'models');
   else if (state.view === 'sandbox') params.set('view', 'sandbox');
+  else if (state.view === 'api') params.set('view', 'api');
   else params.delete('view');
   if (state.chat && state.chat.id) params.set('chat', state.chat.id);
   else params.delete('chat');
@@ -1656,6 +1992,7 @@ function setView(view) {
   if (view === 'agent') setTimeout(() => els.input.focus(), 60);
   if (view === 'models') refresh();
   if (view === 'sandbox') refreshBox();
+  if (view === 'api') refreshKeys();
 }
 
 function setCollapsed(collapsed) {
@@ -2259,6 +2596,7 @@ function wire() {
   });
   els.newChat.addEventListener('click', createChat);
   els.nav.forEach((n) => n.addEventListener('click', () => setView(n.dataset.view)));
+  wireApi();
   if (els.boxForm) els.boxForm.addEventListener('submit', runBox);
   if (els.boxRefresh) els.boxRefresh.addEventListener('click', refreshBox);
   if (els.boxClear) els.boxClear.addEventListener('click', () => (els.boxConsole.textContent = ''));
@@ -2356,6 +2694,7 @@ async function boot() {
   const linkedChat = params.get('chat');
   if (params.get('view') === 'models') setView('models');
   else if (params.get('view') === 'sandbox') setView('sandbox');
+  else if (params.get('view') === 'api') setView('api');
   if (linkedChat) openChat(linkedChat);
   els.input.focus();
   // Keep the sidebar, model list and job progress in sync with the server.

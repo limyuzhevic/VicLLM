@@ -53,6 +53,13 @@ registry without touching the file.
 
 ![Models](ui/models.png)
 
+**API page.** The OpenAI-compatible endpoint for the loaded model, with the
+base URL to copy and the API keys: create one (shown once, stored as a hash),
+rename it in place, disable it, revoke it. The key button next to the logo opens
+the same page from anywhere. See [API.md](API.md) for the routes.
+
+![API](ui/api.png)
+
 **Add a model.** `+ Add model` takes a path:
 
 * `.../model.vic` — validated and registered immediately.
@@ -74,6 +81,14 @@ The UI is a thin client over a small JSON API, so scripts can use it too.
 | `GET` / `PATCH` / `DELETE` | `/api/chats/{id}` | read, rename, delete a chat |
 | `POST` | `/api/chat` | stream a reply as server-sent events |
 | `POST` | `/api/chat/stop` | stop the generation in flight |
+| `GET` / `POST` | `/api/keys` | list keys / create one (returns the secret once) |
+| `PATCH` / `DELETE` | `/api/keys/{id}` | rename or enable/disable, revoke |
+| `GET` | `/v1/models` | OpenAI-compatible model list (needs a key) |
+| `POST` | `/v1/chat/completions` | OpenAI-compatible chat, `stream` supported |
+| `POST` | `/v1/completions` | OpenAI-compatible completion |
+
+The `/v1/*` routes authenticate with `Authorization: Bearer sk-vic-...` or
+`x-api-key`; see [API.md](API.md).
 
 `POST /api/chat` takes `{"messages": [{"role": "user", "content": "..."}],
 "chat_id": "optional", "max_tokens": 128, "temperature": 0.8}` and answers with
@@ -103,6 +118,7 @@ chat titled from the first user message.
 ~/.vic/studio/models.json     registered models (id, name, path, added)
 ~/.vic/studio/chats/*.json    one file per chat, atomic write-replace
 ~/.vic/studio/active.json     model to reload on the next start
+~/.vic/studio/keys.json       API keys: SHA-256 hashes and metadata only
 ```
 
 Delete the folder to reset the UI. `--home` moves it.

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "box/box.hpp"
+#include "apikeys.hpp"
 #include "arch_ref.hpp"
 #include "convert.hpp"
 #include "http.hpp"
@@ -819,6 +820,30 @@ struct HttpReply {
 
 // Blocking request against the local server; de-chunks streaming replies so one
 // helper covers both JSON and server-sent events.
+// Strict UTF-8 check: JSON and SSE clients reject anything else.
+bool valid_utf8(const std::string& s) {
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        std::size_t need = 0;
+        if (c < 0x80) need = 1;
+        else if (c >= 0xC2 && c <= 0xDF) need = 2;
+        else if (c >= 0xE0 && c <= 0xEF) need = 3;
+        else if (c >= 0xF0 && c <= 0xF4) need = 4;
+        if (need == 0 || i + need > s.size()) return false;
+        for (std::size_t k = 1; k < need; ++k) {
+            const unsigned char next = static_cast<unsigned char>(s[i + k]);
+            if ((next & 0xC0) != 0x80) return false;
+            if (k == 1 && c == 0xE0 && next < 0xA0) return false;
+            if (k == 1 && c == 0xED && next > 0x9F) return false;
+            if (k == 1 && c == 0xF0 && next < 0x90) return false;
+            if (k == 1 && c == 0xF4 && next > 0x8F) return false;
+        }
+        i += need;
+    }
+    return true;
+}
+
 HttpReply http_call(int port, const std::string& method, const std::string& path, const std::string& body = {},
                     const std::string& host = "localhost", const std::vector<std::string>& headers = {}) {
     HttpReply reply;
@@ -988,6 +1013,64 @@ void test_studio() {
     CHECK(chatml_prompt ==
           "<|im_start|>system\nbe brief<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
 
+    // ---- API keys: secrets are shown once and only their hash is stored
+    const std::string keys_path = (std::filesystem::path(home) / "keys" / "keys.json").string();
+    {
+        ApiKeyStore keys(keys_path);
+        CHECK(keys.list().empty());
+        const ApiKeyStore::Created first = keys.create("laptop");
+        CHECK(first.secret.rfind("sk-vic-", 0) == 0);
+        CHECK(first.secret.size() == 39);  // "sk-vic-" + 32 hex characters
+        CHECK(first.key.prefix == first.secret.substr(0, 15));
+        CHECK(first.key.name == "laptop");
+        CHECK(first.key.enabled);
+        CHECK(keys.size() == 1);
+
+        const std::string disk = read_file(keys_path);
+        CHECK(disk.find(first.secret) == std::string::npos);              // no plaintext on disk
+        CHECK(disk.find(hash_api_secret(first.secret)) != std::string::npos);  // just the hash
+        CHECK(hash_api_secret(first.secret) != hash_api_secret(first.secret + "x"));
+
+        CHECK(keys.verify(first.secret) != nullptr);
+        CHECK(keys.verify(first.secret)->uses == 2);  // counted once per successful call
+        CHECK(keys.verify("sk-vic-00000000000000000000000000000000") == nullptr);
+        CHECK(keys.verify("") == nullptr);
+        CHECK(keys.verify(first.secret.substr(0, 20)) == nullptr);  // a prefix is not enough
+
+        const ApiKeyStore::Created second = keys.create("");
+        CHECK(second.key.name == "default");
+        CHECK(second.key.id != first.key.id);
+        CHECK(second.secret != first.secret);
+
+        CHECK(keys.update(first.key.id, "renamed", -1));
+        CHECK(keys.list()[0].name == "renamed");
+        CHECK(!keys.update("k_missing", "x", -1));
+
+        CHECK(keys.update(first.key.id, "", 0));  // disable, keep the name
+        CHECK(!keys.list()[0].enabled);
+        CHECK(keys.list()[0].name == "renamed");
+        CHECK(keys.verify(first.secret) == nullptr);  // a disabled key stops working
+        CHECK(keys.verify(second.secret) != nullptr);
+
+        ApiKeyStore reopened(keys_path);  // hashed state survives a restart
+        CHECK(reopened.list().size() == 2);
+        CHECK(reopened.verify(second.secret) != nullptr);
+        CHECK(reopened.verify(first.secret) == nullptr);
+        const json::Value view = reopened.to_json();
+        CHECK(view.is_array());
+        CHECK(view.array.size() == 2);
+        CHECK(view.array[0].find("hash") == nullptr);  // never leaves the store
+        CHECK(view.array[0].find("prefix") != nullptr);
+
+        CHECK(reopened.revoke(first.key.id));
+        CHECK(!reopened.revoke(first.key.id));
+        CHECK(reopened.list().size() == 1);
+
+        write_file(keys_path, "{ this is not json");
+        ApiKeyStore corrupt(keys_path);  // a corrupt file must not take the server down
+        CHECK(corrupt.list().empty());
+    }
+
 #ifndef _WIN32
     // ---- the real server: static assets, model registry, load, streaming chat
     const std::string server_home = (std::filesystem::path(home) / "server").string();
@@ -1156,6 +1239,151 @@ void test_studio() {
 
     // stop mid-stream: the flag is set by the endpoint and cleared per request
     CHECK(http_call(port, "POST", "/api/chat/stop", "{}").status == 200);
+
+    // ---- API keys over HTTP, and the OpenAI-compatible surface they guard
+    CHECK(http_call(port, "GET", "/v1/models").status == 401);
+    CHECK(http_call(port, "POST", "/v1/chat/completions", "{}").status == 401);
+    CHECK(http_call(port, "GET", "/v1/models", "", "localhost", {"Authorization: Bearer sk-vic-nope"}).status == 401);
+    CHECK(http_call(port, "GET", "/api/keys").status == 200);
+
+    const HttpReply created_key = http_call(port, "POST", "/api/keys", R"({"name":"tests"})");
+    CHECK(created_key.status == 200);
+    const json::Value created_json = json::parse(created_key.body);
+    const std::string secret = created_json.find("key")->str_or("");
+    const std::string key_id = created_json.find("id")->str_or("");
+    CHECK(secret.rfind("sk-vic-", 0) == 0);
+    CHECK(key_id.rfind("k_", 0) == 0);
+    CHECK(created_json.find("keys")->array.size() == 1);
+    CHECK(created_json.find("keys")->array[0].find("hash") == nullptr);
+    CHECK(created_json.find("server") == nullptr);  // only the list carries the base URL
+    const HttpReply key_list = http_call(port, "GET", "/api/keys");
+    CHECK(key_list.body.find(secret) == std::string::npos);  // the secret is never re-served
+    CHECK(key_list.body.find("\"base_url\"") != std::string::npos);
+    CHECK(key_list.body.find("\"prefix\"") != std::string::npos);
+
+    const std::vector<std::string> auth = {"Authorization: Bearer " + secret};
+    const HttpReply models_auth = http_call(port, "GET", "/v1/models", "", "localhost", auth);
+    CHECK(models_auth.status == 200);
+    CHECK(models_auth.body.find("\"object\":\"list\"") != std::string::npos);
+    CHECK(models_auth.body.find("demo") != std::string::npos);
+    const json::Value model_list = json::parse(models_auth.body);
+    CHECK(model_list.find("data")->array.size() == 1);
+    const std::string served_model = model_list.find("data")->array[0].find("id")->str_or("");
+    CHECK(!served_model.empty());
+    CHECK(model_list.find("data")->array[0].find("object")->str_or("") == "model");
+    CHECK(http_call(port, "GET", "/v1/models", "", "localhost", {"x-api-key: " + secret}).status == 200);
+    CHECK(http_call(port, "GET", "/v1/not-a-route", "", "localhost", auth).status == 404);
+    CHECK(http_call(port, "GET", "/v1/chat/completions", "", "localhost", auth).status == 405);
+
+    json::Value openai = json::Value::object_of();
+    openai.set("model", json::Value::string_of(served_model));
+    json::Value oa_messages = json::Value::array_of();
+    json::Value oa_user = json::Value::object_of();
+    oa_user.set("role", json::Value::string_of("user"));
+    oa_user.set("content", json::Value::string_of("hello"));
+    oa_messages.array.push_back(std::move(oa_user));
+    openai.set("messages", std::move(oa_messages));
+    openai.set("max_tokens", json::Value::number_of(4));
+    openai.set("temperature", json::Value::number_of(0));
+    const HttpReply completion = http_call(port, "POST", "/v1/chat/completions", json::dump(openai), "localhost", auth);
+    CHECK(completion.status == 200);
+    const json::Value comp = json::parse(completion.body);
+    CHECK(comp.find("object")->str_or("") == "chat.completion");
+    CHECK(comp.find("model")->str_or("") == served_model);
+    CHECK(comp.find("id")->str_or("").rfind("chatcmpl-vic", 0) == 0);
+    CHECK(comp.find("choices")->array.size() == 1);
+    CHECK(comp.find("choices")->array[0].find("message")->find("role")->str_or("") == "assistant");
+    CHECK(comp.find("choices")->array[0].find("finish_reason")->str_or("") == "stop");
+    const json::Value usage = comp.find("usage") != nullptr ? *comp.find("usage") : json::Value();
+    CHECK(usage.find("prompt_tokens")->int_or(0) > 0);
+    CHECK(usage.find("completion_tokens")->int_or(0) >= 1);
+    CHECK(usage.find("total_tokens")->int_or(0) ==
+          usage.find("prompt_tokens")->int_or(0) + usage.find("completion_tokens")->int_or(0));
+
+    json::Value streamed = json::Value::object_of();
+    streamed.set("messages", [&] {
+        json::Value arr = json::Value::array_of();
+        json::Value turn = json::Value::object_of();
+        turn.set("role", json::Value::string_of("user"));
+        turn.set("content", json::Value::string_of("hi"));
+        arr.array.push_back(std::move(turn));
+        return arr;
+    }());
+    streamed.set("max_tokens", json::Value::number_of(3));
+    streamed.set("stream", json::Value::boolean_of(true));
+    const HttpReply sse = http_call(port, "POST", "/v1/chat/completions", json::dump(streamed), "localhost", auth);
+    CHECK(sse.status == 200);
+    CHECK(sse.body.find("chat.completion.chunk") != std::string::npos);
+    CHECK(sse.body.find("[DONE]") != std::string::npos);
+    CHECK(sse.body.find("\"finish_reason\":\"stop\"") != std::string::npos);
+    CHECK(sse.body.find("\"role\":\"assistant\"") != std::string::npos);
+    // token frames must carry their text, not an empty delta
+    const auto carries_text = [](const std::string& body, const std::string& key) {
+        for (std::size_t at = body.find(key); at != std::string::npos; at = body.find(key, at + 1)) {
+            const std::size_t value = at + key.size();
+            if (value < body.size() && body[value] != '"') return true;
+        }
+        return false;
+    };
+    CHECK(carries_text(sse.body, "\"content\":\""));
+    // the demo model is byte-level, so this exercises the UTF-8 sanitiser
+    CHECK(valid_utf8(sse.body));
+    CHECK(valid_utf8(completion.body));
+
+    json::Value legacy_stream = json::Value::object_of();
+    legacy_stream.set("prompt", json::Value::string_of("hello"));
+    legacy_stream.set("max_tokens", json::Value::number_of(2));
+    legacy_stream.set("stream", json::Value::boolean_of(true));
+    const HttpReply legacy_sse =
+        http_call(port, "POST", "/v1/completions", json::dump(legacy_stream), "localhost", auth);
+    CHECK(legacy_sse.status == 200);
+    CHECK(legacy_sse.body.find("\"object\":\"text_completion\"") != std::string::npos);
+    CHECK(carries_text(legacy_sse.body, "\"text\":\""));
+    CHECK(legacy_sse.body.find("[DONE]") != std::string::npos);
+
+    json::Value legacy = json::Value::object_of();
+    legacy.set("prompt", json::Value::string_of("once upon a time"));
+    legacy.set("max_tokens", json::Value::number_of(2));
+    const HttpReply legacy_reply = http_call(port, "POST", "/v1/completions", json::dump(legacy), "localhost", auth);
+    CHECK(legacy_reply.status == 200);
+    CHECK(json::parse(legacy_reply.body).find("object")->str_or("") == "text_completion");
+    CHECK(valid_utf8(legacy_reply.body));
+
+    json::Value wrong_model = json::Value::object_of();
+    wrong_model.set("model", json::Value::string_of("gpt-4"));
+    wrong_model.set("messages", [&] {
+        json::Value arr = json::Value::array_of();
+        json::Value turn = json::Value::object_of();
+        turn.set("role", json::Value::string_of("user"));
+        turn.set("content", json::Value::string_of("hi"));
+        arr.array.push_back(std::move(turn));
+        return arr;
+    }());
+    const HttpReply missing_model =
+        http_call(port, "POST", "/v1/chat/completions", json::dump(wrong_model), "localhost", auth);
+    CHECK(missing_model.status == 404);
+    CHECK(missing_model.body.find("model_not_found") != std::string::npos);
+    json::Value empty_messages = json::Value::object_of();
+    empty_messages.set("messages", json::Value::array_of());
+    CHECK(http_call(port, "POST", "/v1/chat/completions", json::dump(empty_messages), "localhost", auth).status == 400);
+    CHECK(http_call(port, "POST", "/v1/chat/completions", "{bad json", "localhost", auth).status == 400);
+
+    // disable, rename, revoke: each change is enforced on the next call
+    json::Value patch = json::Value::object_of();
+    patch.set("enabled", json::Value::boolean_of(false));
+    patch.set("name", json::Value::string_of("renamed over http"));
+    const HttpReply patched = http_call(port, "PATCH", "/api/keys/" + key_id, json::dump(patch));
+    CHECK(patched.status == 200);
+    CHECK(patched.body.find("renamed over http") != std::string::npos);
+    CHECK(http_call(port, "GET", "/v1/models", "", "localhost", auth).status == 401);
+    CHECK(http_call(port, "PATCH", "/api/keys/k_missing", json::dump(patch)).status == 404);
+    patch.set("enabled", json::Value::boolean_of(true));
+    CHECK(http_call(port, "PATCH", "/api/keys/" + key_id, json::dump(patch)).status == 200);
+    CHECK(http_call(port, "GET", "/v1/models", "", "localhost", auth).status == 200);
+    CHECK(http_call(port, "DELETE", "/api/keys/" + key_id).status == 200);
+    CHECK(http_call(port, "GET", "/v1/models", "", "localhost", auth).status == 401);
+    CHECK(http_call(port, "DELETE", "/api/keys/" + key_id).status == 404);
+    CHECK(http_call(port, "GET", "/api/keys", "", "localhost", {}).body.find("\"keys\":[]") != std::string::npos);
 
     CHECK(http_call(port, "POST", "/api/models/" + served_id + "/remove", "{}").status == 200);
     state = json::parse(http_call(port, "GET", "/api/state").body);

@@ -58,6 +58,25 @@ const els = {
   boxImageList: $('#boxImageList'),
   boxConsole: $('#boxConsole'),
   boxExit: $('#boxExit'),
+  apiKeyBtn: $('#apiKeyBtn'),
+  newKeyBtn: $('#newKeyBtn'),
+  apiBase: $('#apiBase'),
+  apiKeyRow: $('#apiKeyRow'),
+  apiKeyValue: $('#apiKeyValue'),
+  apiModelId: $('#apiModelId'),
+  apiKeyList: $('#apiKeyList'),
+  apiKeysEmpty: $('#apiKeysEmpty'),
+  apiKeysPath: $('#apiKeysPath'),
+  apiCurl: $('#apiCurl'),
+  keyDialog: $('#keyDialog'),
+  keyForm: $('#keyForm'),
+  keyName: $('#keyName'),
+  keyNameField: $('#keyNameField'),
+  keyCreated: $('#keyCreated'),
+  keyCreatedValue: $('#keyCreatedValue'),
+  keyCreatedCopy: $('#keyCreatedCopy'),
+  keyCancel: $('#keyCancel'),
+  keyConfirm: $('#keyConfirm'),
   boxNote: $('#boxNote'),
 };
 
@@ -69,6 +88,7 @@ const state = {
   activeModel: '',
   activeName: '',
   ready: false,
+  api: null,
   modelsDir: 'models',
   chat: null, // {id, title, history: []}
   generating: false,
@@ -153,12 +173,187 @@ function markdown(text) {
     .join('');
 }
 
+
+/* -------------------------------------------------------------------- API */
+
+function apiKeyBaseUrl() {
+  return (state.api && state.api.base) || `${location.origin}/v1`;
+}
+
+async function refreshKeys() {
+  try {
+    const data = await api('/api/keys');
+    state.api = {
+      keys: (data && data.keys) || [],
+      base: (data && data.server && data.server.base_url) || `${location.origin}/v1`,
+      path: (data && data.path) || '',
+    };
+    renderKeys();
+  } catch (err) {
+    toast(`Could not load API keys: ${err.message}`, 'err');
+  }
+}
+
+function keyAge(seconds) {
+  if (!seconds) return 'never used';
+  const delta = Math.max(0, Math.round(Date.now() / 1000 - seconds));
+  if (delta < 60) return 'just now';
+  if (delta < 3600) return `${Math.round(delta / 60)} min ago`;
+  if (delta < 86400) return `${Math.round(delta / 3600)} h ago`;
+  return `${Math.round(delta / 86400)} d ago`;
+}
+
+function renderKeys() {
+  const info = state.api || { keys: [] };
+  const keys = info.keys || [];
+  els.apiBase.textContent = apiKeyBaseUrl();
+  els.apiModelId.textContent = state.activeName || 'vic';
+  els.apiKeysEmpty.hidden = keys.length > 0;
+  els.apiKeysPath.textContent = info.path ? `Stored in ${info.path} (hashed).` : '';
+  els.apiCurl.textContent =
+    `curl ${apiKeyBaseUrl()}/chat/completions \\\n` +
+    '  -H "Authorization: Bearer $VIC_API_KEY" \\\n' +
+    '  -H "Content-Type: application/json" \\\n' +
+    `  -d '{"model":"${state.activeName || 'vic'}","messages":[{"role":"user","content":"hello"}]}'`;
+  els.apiKeyList.innerHTML = keys
+    .map(
+      (k) => `
+      <div class="key-row" data-id="${esc(k.id)}">
+        <span class="key-dot ${k.enabled ? 'on' : 'off'}" title="${k.enabled ? 'enabled' : 'disabled'}"></span>
+        <input class="key-name" value="${esc(k.name)}" data-act="rename" spellcheck="false"
+               aria-label="Key name" autocomplete="off">
+        <code class="key-prefix">${esc(k.prefix)}&hellip;</code>
+        <span class="key-meta">${k.uses} uses &middot; ${keyAge(k.last_used)}</span>
+        <button type="button" class="ghost small" data-act="toggle">${k.enabled ? 'Disable' : 'Enable'}</button>
+        <button type="button" class="ghost small" data-act="revoke">Revoke</button>
+      </div>`
+    )
+    .join('');
+}
+
+async function copyFrom(id) {
+  const node = document.getElementById(id);
+  if (!node) return;
+  const text = node.dataset.value || node.textContent || '';
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Copied');
+  } catch (_) {
+    // Clipboard API needs a secure context; fall back to a selection.
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    toast('Select and copy: the clipboard is unavailable here', 'err');
+  }
+}
+
+function openKeyDialog() {
+  els.keyDialog.showModal();
+  els.keyName.value = '';
+  els.keyCreated.hidden = true;
+  els.keyCreatedValue.textContent = '';
+  els.keyNameField.hidden = false;
+  els.keyConfirm.textContent = 'Create key';
+  els.keyName.focus();
+}
+
+async function submitKeyDialog(ev) {
+  ev.preventDefault();
+  if (!els.keyCreated.hidden) {
+    els.keyDialog.close();
+    return;
+  }
+  try {
+    const data = await api('/api/keys', { method: 'POST', body: { name: els.keyName.value.trim() } });
+    els.keyCreatedValue.textContent = data.key;
+    els.keyCreatedValue.dataset.value = data.key;
+    els.keyCreated.hidden = false;
+    els.keyNameField.hidden = true;
+    // Keep the newest key in the copy block at the top of the tab.
+    els.apiKeyRow.hidden = false;
+    els.apiKeyValue.textContent = data.key;
+    els.apiKeyValue.dataset.value = data.key;
+    els.keyConfirm.textContent = 'Done';
+    state.api = { ...(state.api || {}), keys: data.keys || [] };
+    renderKeys();
+    toast('Key created. Copy it now: it is not shown again.', 'ok', 7000);
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+function wireApi() {
+  els.apiKeyBtn.addEventListener('click', () => setView('api'));
+  els.newKeyBtn.addEventListener('click', openKeyDialog);
+  els.keyCancel.addEventListener('click', () => els.keyDialog.close());
+  els.keyForm.addEventListener('submit', submitKeyDialog);
+  els.keyCreatedCopy.addEventListener('click', () => copyFrom('keyCreatedValue'));
+  $$('[data-copy]').forEach((btn) => btn.addEventListener('click', () => copyFrom(btn.dataset.copy)));
+
+  els.apiKeyList.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('button[data-act]');
+    if (!btn) return;
+    const row = btn.closest('.key-row');
+    const id = row && row.dataset.id;
+    if (!id) return;
+    const key = ((state.api && state.api.keys) || []).find((k) => k.id === id);
+    try {
+      if (btn.dataset.act === 'toggle') {
+        const data = await api(`/api/keys/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: { enabled: !(key && key.enabled) },
+        });
+        state.api = { ...(state.api || {}), keys: data.keys || [] };
+        renderKeys();
+      } else if (btn.dataset.act === 'revoke') {
+        els.askTitle.textContent = 'Revoke this key?';
+        els.askBody.textContent = `Clients using "${(key && key.name) || id}" will stop working immediately.`;
+        els.askConfirm.textContent = 'Revoke';
+        els.askDialog.showModal();
+        els.askConfirm.onclick = async () => {
+          els.askDialog.close();
+          try {
+            const data = await api(`/api/keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            state.api = { ...(state.api || {}), keys: data.keys || [] };
+            renderKeys();
+            toast('Key revoked');
+          } catch (err) {
+            toast(err.message, 'err');
+          }
+        };
+      }
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  els.apiKeyList.addEventListener('change', async (ev) => {
+    const input = ev.target.closest('input[data-act="rename"]');
+    if (!input) return;
+    const row = input.closest('.key-row');
+    const id = row && row.dataset.id;
+    const name = input.value.trim();
+    if (!id || !name) return;
+    try {
+      const data = await api(`/api/keys/${encodeURIComponent(id)}`, { method: 'PATCH', body: { name } });
+      state.api = { ...(state.api || {}), keys: data.keys || [] };
+      renderKeys();
+      toast('Key renamed');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+}
+
 /* ------------------------------------------------------------------ views */
 
 function syncUrl() {
   const params = new URLSearchParams(location.search);
   if (state.view === 'models') params.set('view', 'models');
   else if (state.view === 'sandbox') params.set('view', 'sandbox');
+  else if (state.view === 'api') params.set('view', 'api');
   else params.delete('view');
   if (state.chat && state.chat.id) params.set('chat', state.chat.id);
   else params.delete('chat');
@@ -174,6 +369,7 @@ function setView(view) {
   if (view === 'agent') setTimeout(() => els.input.focus(), 60);
   if (view === 'models') refresh();
   if (view === 'sandbox') refreshBox();
+  if (view === 'api') refreshKeys();
 }
 
 function setCollapsed(collapsed) {
@@ -777,6 +973,7 @@ function wire() {
   });
   els.newChat.addEventListener('click', createChat);
   els.nav.forEach((n) => n.addEventListener('click', () => setView(n.dataset.view)));
+  wireApi();
   if (els.boxForm) els.boxForm.addEventListener('submit', runBox);
   if (els.boxRefresh) els.boxRefresh.addEventListener('click', refreshBox);
   if (els.boxClear) els.boxClear.addEventListener('click', () => (els.boxConsole.textContent = ''));
@@ -874,6 +1071,7 @@ async function boot() {
   const linkedChat = params.get('chat');
   if (params.get('view') === 'models') setView('models');
   else if (params.get('view') === 'sandbox') setView('sandbox');
+  else if (params.get('view') === 'api') setView('api');
   if (linkedChat) openChat(linkedChat);
   els.input.focus();
   // Keep the sidebar, model list and job progress in sync with the server.

@@ -135,6 +135,41 @@ std::size_t utf8_prefix(const std::string& s) {
     return s.size();
 }
 
+// Byte-level tokenizers can emit sequences that are not valid UTF-8 (a lone
+// 0xE0, a truncated three-byte character). JSON and SSE have to carry valid
+// UTF-8, so each offending byte becomes U+FFFD.
+std::string utf8_sanitize(const std::string& s) {
+    static const char kReplacement[] = "\xEF\xBF\xBD";
+    std::string out;
+    out.reserve(s.size());
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        std::size_t need = 0;
+        if (c < 0x80) need = 1;
+        else if (c >= 0xC2 && c <= 0xDF) need = 2;
+        else if (c >= 0xE0 && c <= 0xEF) need = 3;
+        else if (c >= 0xF0 && c <= 0xF4) need = 4;
+        bool ok = need != 0 && i + need <= s.size();
+        for (std::size_t k = 1; ok && k < need; ++k) {
+            const unsigned char next = static_cast<unsigned char>(s[i + k]);
+            if ((next & 0xC0) != 0x80) ok = false;
+            else if (k == 1 && c == 0xE0 && next < 0xA0) ok = false;   // overlong
+            else if (k == 1 && c == 0xED && next > 0x9F) ok = false;   // surrogate
+            else if (k == 1 && c == 0xF0 && next < 0x90) ok = false;   // overlong
+            else if (k == 1 && c == 0xF4 && next > 0x8F) ok = false;   // > U+10FFFF
+        }
+        if (!ok) {
+            out += kReplacement;
+            ++i;
+            continue;
+        }
+        out.append(s, i, need);
+        i += need;
+    }
+    return out;
+}
+
 json::Value message_json(const ChatMessage& m) {
     json::Value v = json::Value::object_of();
     v.set("role", json::Value::string_of(m.role));
@@ -502,7 +537,8 @@ struct Studio::LoadedModel {
 Studio::Studio(StudioOptions options)
     : options_(std::move(options)),
       chats_(home_dir_for(options_.home) + "/chats"),
-      models_(home_dir_for(options_.home) + "/models.json") {
+      models_(home_dir_for(options_.home) + "/models.json"),
+      keys_(home_dir_for(options_.home) + "/keys.json") {
     if (options_.models_dir.empty()) options_.models_dir = "models";
     models_.refresh();
 }
@@ -552,10 +588,9 @@ void Studio::serve() {
 }
 
 void Studio::stop() {
-    if (server_) {
-        server_->stop();
-        server_.reset();
-    }
+    // Keep the server object alive: serve() may still be on its way out of the
+    // accept loop, and the caller's thread is the one running it.
+    if (server_) server_->stop();
     running_ = false;
 }
 
@@ -1201,6 +1236,421 @@ void Studio::api_chats(const http::Request& req, http::Response& res) {
     send_error(res, 405, "use GET, PATCH or DELETE");
 }
 
+// ------------------------------------------------------- OpenAI-compatible API
+
+namespace {
+
+void send_openai_error(http::Response& res, int status, const std::string& message,
+                       const std::string& type = "invalid_request_error", const std::string& code = "") {
+    json::Value error = json::Value::object_of();
+    error.set("message", json::Value::string_of(message));
+    error.set("type", json::Value::string_of(type));
+    error.set("param", json::Value());
+    error.set("code", code.empty() ? json::Value() : json::Value::string_of(code));
+    json::Value out = json::Value::object_of();
+    out.set("error", std::move(error));
+    send_json(res, status, out);
+}
+
+std::string bearer_token(const http::Request& req) {
+    const std::string auth = req.header("authorization");
+    if (auth.size() > 7 && (auth.compare(0, 7, "Bearer ") == 0 || auth.compare(0, 7, "bearer ") == 0)) {
+        return auth.substr(7);
+    }
+    return req.header("x-api-key");
+}
+
+std::string completion_id() {
+    static std::atomic<std::uint64_t> counter{0};
+    const std::uint64_t n = ++counter;
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "chatcmpl-vic%llx%llx", static_cast<unsigned long long>(std::time(nullptr)),
+                  static_cast<unsigned long long>(n));
+    return buf;
+}
+
+std::string first_stop(const json::Value& body) {
+    const json::Value* stop = body.find("stop");
+    if (stop == nullptr) return std::string();
+    if (stop->is_string()) return stop->str();
+    if (stop->is_array() && !stop->array.empty() && stop->array[0].is_string()) return stop->array[0].str();
+    return std::string();
+}
+
+}  // namespace
+
+const ApiKey* Studio::authorize(const http::Request& req) { return keys_.verify(bearer_token(req)); }
+
+void Studio::api_openai(const http::Request& req, http::Response& res) {
+    const std::string& path = req.path;
+    if (path == "/v1/models" || path == "/v1/models/") {
+        if (req.method != "GET") {
+            send_openai_error(res, 405, "GET only");
+            return;
+        }
+        if (authorize(req) == nullptr) {
+            send_openai_error(res, 401, "Incorrect API key provided. Create one in Vic Studio under API.",
+                              "invalid_request_error", "invalid_api_key");
+            return;
+        }
+        std::shared_ptr<LoadedModel> loaded = active_model();
+        json::Value entry = json::Value::object_of();
+        entry.set("id", json::Value::string_of(loaded != nullptr ? loaded->name : "vic"));
+        entry.set("object", json::Value::string_of("model"));
+        entry.set("created", json::Value::number_of(double(std::time(nullptr))));
+        entry.set("owned_by", json::Value::string_of("vic"));
+        json::Value data = json::Value::array_of();
+        data.array.push_back(std::move(entry));
+        json::Value out = json::Value::object_of();
+        out.set("object", json::Value::string_of("list"));
+        out.set("data", std::move(data));
+        send_json(res, 200, out);
+        return;
+    }
+    if (path == "/v1/chat/completions" || path == "/v1/chat/completions/") {
+        if (req.method != "POST") {
+            send_openai_error(res, 405, "POST only");
+            return;
+        }
+        openai_complete(req, res, false);
+        return;
+    }
+    if (path == "/v1/completions" || path == "/v1/completions/") {
+        if (req.method != "POST") {
+            send_openai_error(res, 405, "POST only");
+            return;
+        }
+        openai_complete(req, res, true);
+        return;
+    }
+    send_openai_error(res, 404, "unknown endpoint '" + path + "'", "invalid_request_error", "not_found");
+}
+
+void Studio::openai_complete(const http::Request& req, http::Response& res, bool completions) {
+    if (authorize(req) == nullptr) {
+        send_openai_error(res, 401, "Incorrect API key provided. Create one in Vic Studio under API.",
+                          "invalid_request_error", "invalid_api_key");
+        return;
+    }
+    json::Value body;
+    try {
+        body = must_parse(req.body);
+    } catch (const std::exception& e) {
+        send_openai_error(res, 400, std::string("We could not parse the JSON body: ") + e.what());
+        return;
+    }
+
+    std::shared_ptr<LoadedModel> loaded = active_model();
+    if (loaded == nullptr) {
+        send_openai_error(res, 503, "No model is loaded in Vic Studio. Open Models and press Run on a .vic file.",
+                          "server_error", "model_not_loaded");
+        return;
+    }
+    const std::string requested = body.find("model") != nullptr ? body.find("model")->str_or("") : "";
+    if (!requested.empty() && requested != loaded->name && requested != "vic") {
+        send_openai_error(res, 404, "The model '" + requested + "' does not exist", "invalid_request_error",
+                          "model_not_found");
+        return;
+    }
+
+    std::vector<ChatMessage> messages;
+    if (completions) {
+        const json::Value* prompt = body.find("prompt");
+        std::string text;
+        if (prompt != nullptr && prompt->is_string()) {
+            text = prompt->str();
+        } else if (prompt != nullptr && prompt->is_array() && !prompt->array.empty()) {
+            text = prompt->array[0].str_or("");
+        }
+        if (text.empty()) {
+            send_openai_error(res, 400, "prompt must be a non-empty string");
+            return;
+        }
+        messages.push_back({"user", text});
+    } else {
+        const json::Value* arr = body.find("messages");
+        if (arr == nullptr || !arr->is_array() || arr->array.empty()) {
+            send_openai_error(res, 400, "messages must be a non-empty array");
+            return;
+        }
+        for (const json::Value& m : arr->array) {
+            ChatMessage msg;
+            msg.role = m.find("role") != nullptr ? m.find("role")->str_or("user") : "user";
+            if (const json::Value* content = m.find("content"); content != nullptr) {
+                if (content->is_string()) {
+                    msg.content = content->str();
+                } else if (content->is_array()) {
+                    // OpenAI multipart content: keep the text parts.
+                    for (const json::Value& part : content->array) {
+                        const json::Value* t = part.find("text");
+                        if (t != nullptr && t->is_string()) msg.content += t->str();
+                    }
+                }
+            }
+            if (!msg.content.empty()) messages.push_back(std::move(msg));
+        }
+        if (messages.empty()) {
+            send_openai_error(res, 400, "messages must contain at least one non-empty content");
+            return;
+        }
+    }
+
+    SampleOptions sample;
+    if (const json::Value* v = body.find("max_completion_tokens"); v != nullptr) {
+        sample.max_new_tokens = static_cast<int>(v->int_or(sample.max_new_tokens));
+    } else if (const json::Value* v = body.find("max_tokens"); v != nullptr) {
+        sample.max_new_tokens = static_cast<int>(v->int_or(sample.max_new_tokens));
+    }
+    if (const json::Value* v = body.find("temperature"); v != nullptr) {
+        sample.temperature = static_cast<float>(v->num_or(sample.temperature));
+    }
+    if (const json::Value* v = body.find("top_p"); v != nullptr) {
+        sample.top_p = static_cast<float>(v->num_or(sample.top_p));
+    }
+    sample.repetition_penalty = 1.1f;
+    sample.max_new_tokens = std::max(1, std::min(sample.max_new_tokens, 2048));
+    const std::string stop = first_stop(body);
+    const bool stream = body.find("stream") != nullptr && body.find("stream")->bool_or(false);
+
+    const int ctx = options_.ctx > 0 ? options_.ctx : loaded->config.max_ctx;
+    bool chatml = false;
+    std::vector<std::int32_t> ids;
+    try {
+        const std::string prompt = format_chat_prompt(loaded->tokenizer, messages, &chatml);
+        ids = loaded->tokenizer.encode(prompt);
+    } catch (const std::exception& e) {
+        send_openai_error(res, 400, e.what());
+        return;
+    }
+    if (ids.empty()) {
+        send_openai_error(res, 400, "the prompt tokenised to nothing");
+        return;
+    }
+    const int room = ctx - static_cast<int>(ids.size());
+    if (room <= 0) {
+        send_openai_error(res, 400,
+                          "the conversation is longer than the " + std::to_string(ctx) + "-token context window",
+                          "invalid_request_error", "context_length_exceeded");
+        return;
+    }
+    sample.max_new_tokens = std::min(sample.max_new_tokens, room);
+
+    KvOptions kv;
+    if (options_.kv_quant == "f16") kv.bits = 16;
+    else if (options_.kv_quant == "q8") kv.bits = 8;
+    else if (options_.kv_quant == "q4") kv.bits = 4;
+    kv.group = options_.kv_group;
+    if (kv.bits != 32 && loaded->config.head_dim > 0 && loaded->config.head_dim % kv.group != 0) {
+        int group = std::min(kv.group, loaded->config.head_dim);
+        while (group > 1 && loaded->config.head_dim % group != 0) --group;
+        if (loaded->config.head_dim % group == 0) kv.group = group;
+        else kv.bits = 32;
+    }
+
+    const std::string id = completion_id();
+    const double created = double(std::time(nullptr));
+    const std::string model_name = loaded->name;
+
+    if (stream) {
+        if (!res.open_stream(200, "text/event-stream")) return;
+        // write_event() adds the SSE "data: " prefix and the blank line.
+        const auto send = [&](json::Value frame) { return res.write_event(json::dump(frame)); };
+        const auto frame = [&](const std::string& text, bool role_only, const std::string& finish) {
+            json::Value chunk = json::Value::object_of();
+            chunk.set("id", json::Value::string_of(id));
+            chunk.set("object", json::Value::string_of(completions ? "text_completion" : "chat.completion.chunk"));
+            chunk.set("created", json::Value::number_of(created));
+            chunk.set("model", json::Value::string_of(model_name));
+            json::Value choice = json::Value::object_of();
+            choice.set("index", json::Value::number_of(0));
+            if (completions) {
+                choice.set("text", json::Value::string_of(text));
+            } else {
+                json::Value delta = json::Value::object_of();
+                if (role_only) {
+                    delta.set("role", json::Value::string_of("assistant"));
+                    delta.set("content", json::Value::string_of(""));
+                } else if (!text.empty()) {
+                    delta.set("content", json::Value::string_of(text));
+                }
+                choice.set("delta", std::move(delta));
+            }
+            choice.set("finish_reason", finish.empty() ? json::Value() : json::Value::string_of(finish));
+            json::Value choices = json::Value::array_of();
+            choices.array.push_back(std::move(choice));
+            chunk.set("choices", std::move(choices));
+            return chunk;
+        };
+        send(frame("", true, ""));
+        if (!res.ok()) return;
+
+        stop_requested_ = false;
+        std::string pending;
+        std::string reply;
+        GenerationStats stats;
+        bool stopped_by_sequence = false;
+        try {
+            std::lock_guard<std::mutex> generation(gen_mu_);
+            LlamaRuntime runtime(loaded->model.get(), ctx, kv);
+            auto on_token = [&](std::int32_t token, const std::string&) {
+                if (stop_requested_) return false;
+                if (loaded->tokenizer.is_special(token)) return true;
+                pending += loaded->tokenizer.decode_token(token);
+                const std::size_t cut = utf8_prefix(pending);
+                if (cut == 0) return true;
+                const std::string text = utf8_sanitize(pending.substr(0, cut));
+                pending.erase(0, cut);
+                reply += text;
+                if (!stop.empty() && reply.find(stop) != std::string::npos) {
+                    stopped_by_sequence = true;
+                    return false;
+                }
+                return send(frame(text, false, "")) && res.ok();
+            };
+            runtime.generate(ids, sample, on_token, &stats);
+        } catch (const std::exception& e) {
+            send_openai_error(res, 500, e.what(), "server_error");
+            return;
+        }
+        if (!pending.empty() && !stopped_by_sequence) send(frame(utf8_sanitize(pending), false, ""));
+        send(frame("", false, "stop"));
+        res.write_event("[DONE]");
+        res.close();
+        return;
+    }
+
+    std::string reply;
+    std::string pending;
+    GenerationStats stats;
+    try {
+        std::lock_guard<std::mutex> generation(gen_mu_);
+        LlamaRuntime runtime(loaded->model.get(), ctx, kv);
+        auto on_token = [&](std::int32_t token, const std::string&) {
+            if (loaded->tokenizer.is_special(token)) return true;
+            pending += loaded->tokenizer.decode_token(token);
+            const std::size_t cut = utf8_prefix(pending);
+            if (cut == 0) return true;
+            reply += utf8_sanitize(pending.substr(0, cut));
+            pending.erase(0, cut);
+            return stop.empty() || reply.find(stop) == std::string::npos;
+        };
+        runtime.generate(ids, sample, on_token, &stats);
+    } catch (const std::exception& e) {
+        send_openai_error(res, 500, e.what(), "server_error");
+        return;
+    }
+    reply += utf8_sanitize(pending);
+    if (!stop.empty()) {
+        const std::size_t at = reply.find(stop);
+        if (at != std::string::npos) reply.erase(at);
+    }
+
+    json::Value choice = json::Value::object_of();
+    choice.set("index", json::Value::number_of(0));
+    if (completions) {
+        choice.set("text", json::Value::string_of(reply));
+        choice.set("logprobs", json::Value());
+    } else {
+        json::Value message = json::Value::object_of();
+        message.set("role", json::Value::string_of("assistant"));
+        message.set("content", json::Value::string_of(reply));
+        choice.set("message", std::move(message));
+    }
+    choice.set("finish_reason", json::Value::string_of("stop"));
+    json::Value choices = json::Value::array_of();
+    choices.array.push_back(std::move(choice));
+
+    json::Value usage = json::Value::object_of();
+    usage.set("prompt_tokens", json::Value::number_of(double(stats.prompt_tokens)));
+    usage.set("completion_tokens", json::Value::number_of(double(stats.generated_tokens)));
+    usage.set("total_tokens", json::Value::number_of(double(stats.prompt_tokens + stats.generated_tokens)));
+
+    json::Value out = json::Value::object_of();
+    out.set("id", json::Value::string_of(id));
+    out.set("object", json::Value::string_of(completions ? "text_completion" : "chat.completion"));
+    out.set("created", json::Value::number_of(created));
+    out.set("model", json::Value::string_of(model_name));
+    out.set("choices", std::move(choices));
+    out.set("usage", std::move(usage));
+    send_json(res, 200, out);
+}
+
+void Studio::api_keys(const http::Request& req, http::Response& res) {
+    const std::string& path = req.path;
+    if (path == "/api/keys") {
+        if (req.method == "GET") {
+            json::Value server = json::Value::object_of();
+            server.set("base_url", json::Value::string_of(url_ + "/v1"));
+            json::Value out = json::Value::object_of();
+            out.set("keys", keys_.to_json());
+            out.set("path", json::Value::string_of(keys_.path()));
+            out.set("server", std::move(server));
+            send_json(res, 200, out);
+            return;
+        }
+        if (req.method == "POST") {
+            std::string name;
+            try {
+                if (!req.body.empty()) {
+                    const json::Value body = must_parse(req.body);
+                    name = body.find("name") != nullptr ? body.find("name")->str_or("") : "";
+                }
+            } catch (const std::exception& e) {
+                send_error(res, 400, std::string("bad JSON: ") + e.what());
+                return;
+            }
+            const ApiKeyStore::Created created = keys_.create(name);
+            json::Value out = json::Value::object_of();
+            out.set("ok", json::Value::boolean_of(true));
+            out.set("key", json::Value::string_of(created.secret));  // shown once, never stored
+            out.set("id", json::Value::string_of(created.key.id));
+            out.set("name", json::Value::string_of(created.key.name));
+            out.set("prefix", json::Value::string_of(created.key.prefix));
+            out.set("created", json::Value::number_of(double(created.key.created)));
+            out.set("keys", keys_.to_json());
+            send_json(res, 200, out);
+            return;
+        }
+        send_error(res, 405, "use GET or POST");
+        return;
+    }
+
+    const std::string id = path.substr(std::string("/api/keys/").size());
+    if (req.method == "PATCH" || req.method == "POST") {
+        std::string name;
+        int enabled = -1;
+        try {
+            const json::Value body = must_parse(req.body);
+            if (const json::Value* n = body.find("name"); n != nullptr && n->is_string()) name = n->str();
+            if (const json::Value* e = body.find("enabled"); e != nullptr) enabled = e->bool_or(true) ? 1 : 0;
+        } catch (const std::exception& e) {
+            send_error(res, 400, std::string("bad JSON: ") + e.what());
+            return;
+        }
+        if (!keys_.update(id, name, enabled)) {
+            send_error(res, 404, "unknown key");
+            return;
+        }
+        json::Value out = json::Value::object_of();
+        out.set("ok", json::Value::boolean_of(true));
+        out.set("keys", keys_.to_json());
+        send_json(res, 200, out);
+        return;
+    }
+    if (req.method == "DELETE") {
+        if (!keys_.revoke(id)) {
+            send_error(res, 404, "unknown key");
+            return;
+        }
+        json::Value out = json::Value::object_of();
+        out.set("ok", json::Value::boolean_of(true));
+        out.set("keys", keys_.to_json());
+        send_json(res, 200, out);
+        return;
+    }
+    send_error(res, 405, "use PATCH or DELETE");
+}
+
 void Studio::api_chat(const http::Request& req, http::Response& res) {
     bool open = false;
     try {
@@ -1321,7 +1771,7 @@ void Studio::api_chat(const http::Request& req, http::Response& res) {
             pending += piece;
             const std::size_t cut = utf8_prefix(pending);
             if (cut == 0) return true;
-            const std::string text = pending.substr(0, cut);
+            const std::string text = utf8_sanitize(pending.substr(0, cut));
             pending.erase(0, cut);
             reply += text;
             json::Value ev = json::Value::object_of();
@@ -1337,10 +1787,11 @@ void Studio::api_chat(const http::Request& req, http::Response& res) {
         res.write_event(json::dump(ev));
     }
     if (!pending.empty()) {
-        reply += pending;
+        const std::string tail = utf8_sanitize(pending);
+        reply += tail;
         json::Value ev = json::Value::object_of();
         ev.set("type", json::Value::string_of("token"));
-        ev.set("text", json::Value::string_of(pending));
+        ev.set("text", json::Value::string_of(tail));
         res.write_event(json::dump(ev));
     }
 
@@ -1412,6 +1863,14 @@ void Studio::static_asset(const http::Request& req, http::Response& res) {
 
 void Studio::handle(const http::Request& req, http::Response& res) {
     const std::string& path = req.path;
+    if (path.rfind("/v1/", 0) == 0) {
+        api_openai(req, res);
+        return;
+    }
+    if (path == "/api/keys" || path.rfind("/api/keys/", 0) == 0) {
+        api_keys(req, res);
+        return;
+    }
     if (path.rfind("/api/", 0) != 0) {
         static_asset(req, res);
         return;

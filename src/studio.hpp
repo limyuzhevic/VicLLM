@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "apikeys.hpp"
 #include "http.hpp"
 #include "json.hpp"
 
@@ -143,6 +144,11 @@ class Studio {
     void api_chat(const http::Request& req, http::Response& res);
     void api_chats(const http::Request& req, http::Response& res);
     void api_jobs(http::Response& res);
+    // OpenAI-compatible surface: /v1/models, /v1/chat/completions, /v1/completions
+    // plus the key management the UI drives.
+    void api_openai(const http::Request& req, http::Response& res);
+    void api_keys(const http::Request& req, http::Response& res);
+    const ApiKey* authorize(const http::Request& req);
     // Sandbox + tools: the surface agents call (see docs/BOX.md).
     void api_box(const http::Request& req, http::Response& res);
     void api_tools(const http::Request& req, http::Response& res);
@@ -152,6 +158,8 @@ class Studio {
     void start_job(const std::string& kind, const std::string& model_id, const std::string& label);
     std::shared_ptr<LoadedModel> active_model() const;
     std::string chat_title_from(const std::vector<ChatMessage>& messages) const;
+    // Runs one completion for the OpenAI surface; streams when asked to.
+    void openai_complete(const http::Request& req, http::Response& res, bool completions);
     static std::string home_dir_for(const std::string& configured);
     std::string home() const { return home_dir_for(options_.home); }
     void remember_active(const std::string& model_id) const;
@@ -161,6 +169,7 @@ class Studio {
     std::string url_;
     ChatStore chats_;
     ModelRegistry models_;
+    ApiKeyStore keys_;
 
     mutable std::mutex mu_;
     std::vector<JobState> jobs_;

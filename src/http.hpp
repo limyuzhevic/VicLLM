@@ -80,6 +80,8 @@ class Server {
     std::intptr_t listen_fd_ = -1;
     int port_ = 0;
     std::atomic<bool> running_{false};
+    // True while serve() is inside its accept loop, so stop() can wait for it.
+    std::atomic<bool> serving_{false};
     ServerOptions options_;
 };
 
