@@ -600,9 +600,18 @@ std::vector<BenchRow> microbench(int out_dim, int in_dim, int group, int reps) {
     for (auto& v : q8s) v = float_to_half(0.004f + 0.0005f * static_cast<float>(g_rng >> 40) / 16777216.0f);
     std::vector<float> x(static_cast<std::size_t>(in_dim)), y(static_cast<std::size_t>(out_dim));
     for (auto& v : x) v = rand_float();
-    std::vector<float> y_ref(static_cast<std::size_t>(out_dim));
+    // One reference per kernel family: sharing a single buffer meant a row was
+    // compared against whatever the previous row left behind, which flagged
+    // correct tiers as MISMATCH.
+    std::vector<float> ref_q4(static_cast<std::size_t>(out_dim));
+    std::vector<float> ref_q4_int8(ref_q4.size());
+    std::vector<float> ref_f16(ref_q4.size());
+    std::vector<std::uint16_t> w16(static_cast<std::size_t>(out_dim) * in_dim);
+    for (auto& v : w16) v = float_to_half(rand_float() * 0.05f);
 
-    scalar_kernels().gemv_q4_f32(q4.data(), q4s.data(), x.data(), y_ref.data(), out_dim, in_dim, group);
+    scalar_kernels().gemv_q4_f32(q4.data(), q4s.data(), x.data(), ref_q4.data(), out_dim, in_dim, group);
+    scalar_kernels().gemv_q4_int8(q4.data(), q4s.data(), x.data(), ref_q4_int8.data(), out_dim, in_dim, group);
+    scalar_kernels().gemv_f16(w16.data(), x.data(), ref_f16.data(), out_dim, in_dim);
 
     for (const Kernels* k : all_kernels()) {
         if (!cpu_supports(k->isa)) continue;
@@ -623,20 +632,32 @@ std::vector<BenchRow> microbench(int out_dim, int in_dim, int group, int reps) {
             k->gemv_q4_f32(q4.data(), q4s.data(), x.data(), o.data(), out_dim, in_dim, group);
         }, y) / 1e9;
         double err = 0.0;
-        for (int i = 0; i < out_dim; ++i) err = std::max(err, std::fabs(double(y[i] - y_ref[i])));
+        for (int i = 0; i < out_dim; ++i) err = std::max(err, std::fabs(double(y[i] - ref_q4[i])));
         row.max_error = err;
         row.ok = err < 1e-3;
         rows.push_back(row);
 
+        if (k->gemv_f16 != nullptr) {
+            BenchRow r16;
+            r16.name = std::string(label) + " f16/fp32";
+            r16.gmacs = double(out_dim) * in_dim * reps / time_it([&](std::vector<float>& o) {
+                k->gemv_f16(w16.data(), x.data(), o.data(), out_dim, in_dim);
+            }, y) / 1e9;
+            err = 0.0;
+            for (int i = 0; i < out_dim; ++i) err = std::max(err, std::fabs(double(y[i] - ref_f16[i])));
+            r16.max_error = err;
+            r16.ok = err < 1e-5;
+            rows.push_back(r16);
+        }
+
         if (k->gemv_q4_int8 != nullptr) {
-            scalar_kernels().gemv_q4_int8(q4.data(), q4s.data(), x.data(), y_ref.data(), out_dim, in_dim, group);
             BenchRow r2;
             r2.name = std::string(label) + " q4/int8";
             r2.gmacs = double(out_dim) * in_dim * reps / time_it([&](std::vector<float>& o) {
                 k->gemv_q4_int8(q4.data(), q4s.data(), x.data(), o.data(), out_dim, in_dim, group);
             }, y) / 1e9;
             err = 0.0;
-            for (int i = 0; i < out_dim; ++i) err = std::max(err, std::fabs(double(y[i] - y_ref[i])));
+            for (int i = 0; i < out_dim; ++i) err = std::max(err, std::fabs(double(y[i] - ref_q4_int8[i])));
             r2.max_error = err;
             r2.ok = err < 1e-3;
             rows.push_back(r2);
@@ -708,6 +729,21 @@ std::vector<BenchRow> microbench(int out_dim, int in_dim, int group, int reps) {
                 for (std::size_t i = 0; i < yb.size(); ++i) err = std::max(err, std::fabs(double(yb[i] - yr[i])));
                 row.max_error = err;
                 row.ok = err < 1e-3;
+                rows.push_back(row);
+            }
+            if (k->gemm_f16 != nullptr) {
+                std::vector<std::uint16_t> w16(static_cast<std::size_t>(out_dim) * in_dim);
+                for (std::size_t i = 0; i < w16.size(); ++i) w16[i] = float_to_half(wf[i] * 0.05f);
+                scalar_kernels().gemm_f16(w16.data(), xb.data(), yr.data(), out_dim, in_dim, tokens, out_dim);
+                BenchRow row;
+                row.name = std::string(k->name) + " f16 gemm t8";
+                row.gmacs = macs / time_it([&] {
+                    k->gemm_f16(w16.data(), xb.data(), yb.data(), out_dim, in_dim, tokens, out_dim);
+                });
+                double err = 0.0;
+                for (std::size_t i = 0; i < yb.size(); ++i) err = std::max(err, std::fabs(double(yb[i] - yr[i])));
+                row.max_error = err;
+                row.ok = err < 1e-5;
                 rows.push_back(row);
             }
             if (k->gemm_f32_blocked != nullptr) {

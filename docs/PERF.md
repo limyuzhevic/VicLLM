@@ -76,6 +76,30 @@ Sparse demo (8 experts, top-2, hidden 512, 6 layers, 24 MiB):
 The gain grows with the prompt because the gather cost is amortised over more
 tokens while the weight traffic does not grow at all.
 
+### Microbenchmark
+
+`vic ax --bench`, 1024x1024, best of 20, this host (`avx512-vnni`), GMAC/s:
+
+| kernel | scalar | avx2 | avx512 | avx512-vnni |
+|--------|-------:|-----:|-------:|------------:|
+| f16 GEMV (decode)      | 0.7 | 33.1 | 36.7 | 37.8 |
+| q4 GEMV (decode)       | 1.3 | 21.9 | 22.1 | 22.3 |
+| q4 GEMV int8           | 2.4 | 18.8 | -    | 26.7 |
+| f16 GEMM, 8 tokens     | 0.8 | 35.0 | **72.4** | **73.0** |
+| q8 GEMM-wide, 8 tokens | -   | 50.6 | -    | 56.1 |
+| q4 GEMM-wide, 8 tokens | -   | 30.0 | -    | 49.4 |
+| f32 GEMM-blocked, 8 tk | 5.0 | 50.4 | 52.7 | 52.4 |
+
+Half weights are the fastest thing to multiply on this machine: fewer bytes to
+load and no unpacking arithmetic beyond one convert instruction, and the f16
+GEMM beats the int8 kernels despite int8 being four times smaller. Every row
+matches its scalar reference to <=3e-6.
+
+(While adding these rows the microbenchmark turned out to be comparing each row
+against a reference buffer that the previous row had overwritten, which is why
+`vic ax --bench` used to print `MISMATCH` next to correct q4 kernels. Each
+kernel family now keeps its own reference.)
+
 ## Correctness of both changes
 
 - `vic-ax wide/blocked prefill kernels` checks `gemv_f16` and `gemm_f16` against
