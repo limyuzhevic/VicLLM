@@ -577,6 +577,253 @@ void test_forward_and_sampling() {
     std::filesystem::remove(path);
 }
 
+// Deterministic bf16 patterns with a realistic exponent spread, plus a few
+// pathological ones (subnormals, inf, NaN, and a group that spans 200 exponents).
+std::vector<float> codec_sample(int rows, int cols, std::uint64_t seed, int spread) {
+    std::vector<float> out(std::size_t(rows) * cols);
+    std::uint64_t state = seed;
+    for (auto& v : out) {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        const std::uint32_t r = static_cast<std::uint32_t>(state >> 33);
+        // Weight magnitudes: exponents 118..134 cover ~1e-3 to ~128.
+        const std::uint16_t exp =
+            static_cast<std::uint16_t>(118 + (r % std::uint32_t(spread < 17 ? spread : 17)));
+        const std::uint16_t mant = static_cast<std::uint16_t>((r >> 8) & 0x7F);
+        const std::uint16_t sign = static_cast<std::uint16_t>((r >> 16) & 1);
+        v = vic::bf16_to_f32(static_cast<std::uint16_t>((sign << 15) | (exp << 7) | mant));
+    }
+    return out;
+}
+
+void test_codec() {
+    std::cout << "bf16x / df11 codecs and their kernels\n";
+    using namespace vic::codec;
+
+    // Bit-exactness on a realistic matrix: every bf16 pattern must survive.
+    for (int spread : {4, 17}) {
+        const int rows = 24, cols = 96;
+        const std::vector<float> src = codec_sample(rows, cols, 11 + std::uint64_t(spread), spread);
+        std::vector<std::uint8_t> data, side;
+        CHECK(bf16x_encode(src.data(), rows, cols, &data, &side));
+        std::vector<std::uint16_t> row(cols);
+        const std::uint32_t* off = reinterpret_cast<const std::uint32_t*>(side.data() + sizeof(SideHeader));
+        for (int r = 0; r < rows; ++r) {
+            bf16x_decode_row(data.data() + off[r], cols, row.data());
+            for (int c = 0; c < cols; ++c) {
+                CHECK(row[c] == vic::f32_to_bf16(src[std::size_t(r) * cols + c]));
+            }
+        }
+        CHECK(bf16x_side_bytes(rows) == side.size());
+
+        CHECK(df11_encode(src.data(), rows, cols, &data, &side));
+        HuffmanLut lut;
+        lut.build(side.data() + sizeof(SideHeader));
+        CHECK(lut.valid());
+        const std::uint32_t* doff =
+            reinterpret_cast<const std::uint32_t*>(side.data() + sizeof(SideHeader) + 256);
+        const std::uint8_t* huff = data.data() + std::size_t(rows) * cols;
+        for (int r = 0; r < rows; ++r) {
+            df11_decode_row(data.data(), huff, doff, std::uint32_t(r), lut, cols, row.data());
+            for (int c = 0; c < cols; ++c) {
+                CHECK(row[c] == vic::f32_to_bf16(src[std::size_t(r) * cols + c]));
+            }
+        }
+        // Density, measured on a matrix wide enough for the per-row frame to
+        // amortise the way it does in a real projection.
+        {
+            const int drows = 16, dcols = 512;
+            const std::vector<float> d = codec_sample(drows, dcols, 3, 4);
+            std::vector<std::uint8_t> ddata, dside;
+            CHECK(bf16x_encode(d.data(), drows, dcols, &ddata, &dside));
+            const double bpw = double(ddata.size() + dside.size()) * 8.0 / double(d.size());
+            CHECK(bpw < 11.7);  // 11.5 plus the per-row frame
+            CHECK(bf16x_encode(d.data(), drows, dcols, &ddata, &dside));
+            CHECK(df11_encode(d.data(), drows, dcols, &ddata, &dside));
+            const double dbpw = double(ddata.size() + dside.size()) * 8.0 / double(d.size());
+            CHECK(dbpw < 11.2);  // 8 literal bits + ~2 bits of exponent entropy
+        }
+    }
+
+    // A group whose exponents differ by more than the 3-bit delta takes the raw
+    // path; inf and NaN have exponent 0xFF and must also survive untouched.
+    {
+        const int cols = 32;
+        std::vector<float> src(cols);
+        for (int c = 0; c < cols; ++c) {
+            const std::uint16_t exp = (c % 2 == 0) ? 1 : 250;
+            src[c] = vic::bf16_to_f32(static_cast<std::uint16_t>((exp << 7) | 0x55));
+        }
+        src[3] = vic::bf16_to_f32(0x7F80);  // +inf
+        src[4] = vic::bf16_to_f32(0x7FC1);  // NaN
+        src[5] = vic::bf16_to_f32(0x0001);  // smallest subnormal
+        std::vector<std::uint8_t> data, side;
+        CHECK(bf16x_encode(src.data(), 1, cols, &data, &side));
+        std::vector<std::uint16_t> row(cols);
+        bf16x_decode_row(data.data(), cols, row.data());
+        for (int c = 0; c < cols; ++c) CHECK(row[c] == vic::f32_to_bf16(src[c]));
+
+        CHECK(df11_encode(src.data(), 1, cols, &data, &side));
+        HuffmanLut lut;
+        lut.build(side.data() + sizeof(SideHeader));
+        CHECK(lut.valid());
+        const std::uint32_t* off = reinterpret_cast<const std::uint32_t*>(side.data() + sizeof(SideHeader) + 256);
+        df11_decode_row(data.data(), data.data() + cols, off, 0, lut, cols, row.data());
+        for (int c = 0; c < cols; ++c) CHECK(row[c] == vic::f32_to_bf16(src[c]));
+    }
+
+    // Columns that are not a multiple of the group size still round-trip, and
+    // the decoder must not touch anything past the cols it was asked for.
+    for (int cols : {1, 7, 17, 40}) {
+        const std::vector<float> src = codec_sample(3, cols, 99, 20);
+        std::vector<std::uint8_t> data, side;
+        CHECK(bf16x_encode(src.data(), 3, cols, &data, &side));
+        const std::uint32_t* off = reinterpret_cast<const std::uint32_t*>(side.data() + sizeof(SideHeader));
+        std::vector<std::uint16_t> row(std::size_t(cols) + 8, 0xDEAD);
+        for (int r = 0; r < 3; ++r) {
+            bf16x_decode_row(data.data() + off[r], cols, row.data());
+            for (int c = 0; c < cols; ++c) CHECK(row[c] == vic::f32_to_bf16(src[std::size_t(r) * cols + c]));
+            for (std::size_t c = std::size_t(cols); c < row.size(); ++c) CHECK(row[c] == 0xDEAD);
+        }
+    }
+
+    // Huffman code lengths must be prefix-free and inside the table width.
+    {
+        std::uint32_t freq[256] = {0};
+        for (int s = 0; s < 256; ++s) freq[s] = (s < 8) ? 100000u : 1u;
+        std::uint8_t lengths[256];
+        huffman_lengths(freq, HuffmanLut::kBits, lengths);
+        long long kraft = 0;
+        int longest = 0;
+        for (int s = 0; s < 256; ++s) {
+            if (lengths[s] == 0) continue;
+            longest = std::max<int>(longest, lengths[s]);
+            kraft += 1LL << (HuffmanLut::kBits - lengths[s]);
+        }
+        CHECK(longest <= HuffmanLut::kBits);
+        CHECK(kraft <= (1LL << HuffmanLut::kBits));
+    }
+
+    // Kernels: every tier must agree with the scalar reference, for GEMV and for
+    // a 4-token prefill.
+    {
+        const int out_dim = 64, in_dim = 96, tokens = 4;
+        const std::vector<float> w = codec_sample(out_dim, in_dim, 5, 24);
+        std::vector<float> x(std::size_t(tokens) * in_dim);
+        for (std::size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.11f * float(i)) * 0.5f;
+
+        std::vector<float> y_ref(std::size_t(out_dim), 0.0f);
+        for (int o = 0; o < out_dim; ++o) {
+            double acc = 0.0;
+            for (int k = 0; k < in_dim; ++k) acc += double(w[std::size_t(o) * in_dim + k]) * double(x[k]);
+            y_ref[std::size_t(o)] = float(acc);
+        }
+
+        std::vector<std::uint8_t> data, side;
+        CHECK(bf16x_encode(w.data(), out_dim, in_dim, &data, &side));
+        const std::uint32_t* off = reinterpret_cast<const std::uint32_t*>(side.data() + sizeof(SideHeader));
+        std::vector<float> y(out_dim);
+        for (Tier tier : {Tier::Scalar, Tier::Avx2, Tier::Avx512}) {
+            if (tier == Tier::Avx512 && !vic::ax::cpu().avx512f) continue;
+            if (tier == Tier::Avx2 && !vic::ax::cpu().avx2) continue;
+            std::fill(y.begin(), y.end(), 0.0f);
+            gemv_bf16x_tier(tier, data.data(), off, x.data(), y.data(), out_dim, in_dim);
+            for (int o = 0; o < out_dim; ++o) CHECK_NEAR(y[o], y_ref[std::size_t(o)], 1e-4 * std::max(1.0f, std::fabs(y_ref[std::size_t(o)])));
+            std::vector<float> y4(std::size_t(tokens) * out_dim, 0.0f);
+            gemm_bf16x(data.data(), off, x.data(), y4.data(), out_dim, in_dim, tokens, out_dim);
+            for (int t = 0; t < tokens; ++t) {
+                std::vector<float> xt(x.begin() + std::size_t(t) * in_dim, x.begin() + std::size_t(t + 1) * in_dim);
+                for (int o = 0; o < out_dim; ++o) {
+                    double acc = 0.0;
+                    for (int k = 0; k < in_dim; ++k) acc += double(w[std::size_t(o) * in_dim + k]) * double(xt[k]);
+                    CHECK_NEAR(y4[std::size_t(t) * out_dim + o], float(acc), 1e-4 * std::max(1.0, std::fabs(acc)));
+                }
+            }
+        }
+
+        CHECK(df11_encode(w.data(), out_dim, in_dim, &data, &side));
+        HuffmanLut lut;
+        lut.build(side.data() + sizeof(SideHeader));
+        const std::uint32_t* doff = reinterpret_cast<const std::uint32_t*>(side.data() + sizeof(SideHeader) + 256);
+        const std::uint8_t* huff = data.data() + std::size_t(out_dim) * in_dim;
+        for (Tier tier : {Tier::Scalar, Tier::Avx2, Tier::Avx512}) {
+            if (tier == Tier::Avx512 && !vic::ax::cpu().avx512f) continue;
+            if (tier == Tier::Avx2 && !vic::ax::cpu().avx2) continue;
+            std::fill(y.begin(), y.end(), 0.0f);
+            gemv_df11_tier(tier, data.data(), huff, doff, lut, x.data(), y.data(), out_dim, in_dim);
+            for (int o = 0; o < out_dim; ++o) CHECK_NEAR(y[o], y_ref[std::size_t(o)], 1e-4 * std::max(1.0f, std::fabs(y_ref[std::size_t(o)])));
+        }
+
+        // Plain bf16 image, same comparison.
+        std::vector<std::uint16_t> image(std::size_t(out_dim) * in_dim);
+        for (std::size_t i = 0; i < image.size(); ++i) image[i] = vic::f32_to_bf16(w[i]);
+        for (Tier tier : {Tier::Scalar, Tier::Avx2, Tier::Avx512}) {
+            if (tier == Tier::Avx512 && !vic::ax::cpu().avx512f) continue;
+            if (tier == Tier::Avx2 && !vic::ax::cpu().avx2) continue;
+            std::fill(y.begin(), y.end(), 0.0f);
+            gemv_bf16_tier(tier, image.data(), x.data(), y.data(), out_dim, in_dim);
+            for (int o = 0; o < out_dim; ++o) CHECK_NEAR(y[o], y_ref[std::size_t(o)], 1e-4 * std::max(1.0f, std::fabs(y_ref[std::size_t(o)])));
+        }
+    }
+}
+
+void test_codec_container() {
+    std::cout << "codec tensors through the container\n";
+    const int rows = 12, cols = 64;
+    const std::vector<float> w = codec_sample(rows, cols, 21, 18);
+    for (const std::string scheme : {"bf16", "bf16x", "df11"}) {
+        const std::string path = temp_path("vic_" + scheme + ".vic");
+        {
+            VicWriter writer(path, base_header());
+            writer.add(quantize_tensor("w", w.data(), {std::uint32_t(rows), std::uint32_t(cols)}, 2, scheme, 0));
+            writer.finish();
+        }
+        auto model = VicModel::open(path);
+        const TensorEntry* entry = model->find("w");
+        CHECK(entry != nullptr);
+        CHECK(entry->dtype == vic::dtype_from_name(scheme));
+        const std::vector<float> back = model->tensor_f32("w");
+        CHECK(back.size() == w.size());
+        for (std::size_t i = 0; i < w.size(); ++i) CHECK(back[i] == w[i]);
+
+        // The fused linear() path must agree with a reference matmul over the
+        // decoded weights.
+        std::vector<float> x(cols);
+        for (int i = 0; i < cols; ++i) x[i] = std::cos(0.07f * float(i));
+        std::vector<float> y(rows, 0.0f);
+        model->linear("w", x.data(), 1, y.data());
+        for (int o = 0; o < rows; ++o) {
+            double acc = 0.0;
+            for (int k = 0; k < cols; ++k) acc += double(back[std::size_t(o) * cols + k]) * double(x[k]);
+            CHECK_NEAR(y[std::size_t(o)], float(acc), 1e-4 * std::max(1.0, std::fabs(acc)));
+        }
+        std::filesystem::remove(path);
+    }
+
+    // A spliced frame must be rejected rather than decoded into nonsense.
+    {
+        const std::string path = temp_path("vic_splice.vic");
+        {
+            VicWriter writer(path, base_header());
+            writer.add(quantize_tensor("w", w.data(), {std::uint32_t(rows), std::uint32_t(cols)}, 2, "bf16x", 0));
+            writer.finish();
+        }
+        auto model = VicModel::open(path);
+        const TensorEntry* entry = model->find("w");
+        std::vector<std::uint8_t> payload(entry->nbytes);
+        std::memcpy(payload.data(), model->payload(*entry), entry->nbytes);
+        TensorEntry broken = *entry;
+        broken.dtype = vic::DType::DF11;  // tag says B16X
+        bool threw = false;
+        try {
+            dequantize_tensor(broken, payload.data());
+        } catch (const vic::CorruptModelError&) {
+            threw = true;
+        }
+        CHECK(threw);
+        std::filesystem::remove(path);
+    }
+}
+
 void test_perplexity() {
     std::cout << "perplexity scoring across a padded vocabulary\n";
     // Real checkpoints pad the vocabulary: Qwen2.5 ships 151665 tokenizer
@@ -3236,6 +3483,8 @@ int main(int argc, char** argv) {
         {"tokenizer", test_tokenizers},
         {"rope", test_rope_scaling},
         {"forward", test_forward_and_sampling},
+        {"codec", test_codec},
+        {"codec-container", test_codec_container},
         {"perplexity", test_perplexity},
         {"context", test_context_limit},
         {"vic-ax", test_vic_ax},

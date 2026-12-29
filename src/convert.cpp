@@ -347,7 +347,9 @@ ConvertStats convert_hf_model(const std::string& model_dir, const std::string& o
                 const bool embed = name.find("embed_tokens") != std::string::npos ||
                                    name.find("lm_head") != std::string::npos;
                 scheme = embed ? options.embed_quant : options.quant;
-                if (options.group == 0 || t.shape[1] % options.group != 0) scheme = "f16";
+                // Only the grouped integer schemes care about the group size.
+                const bool grouped = scheme == "q4" || scheme == "q8";
+                if (grouped && (options.group == 0 || t.shape[1] % options.group != 0)) scheme = "f16";
             } else if (t.shape.size() > 2) {
                 scheme = "f16";
             }

@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "compress.hpp"
 #include "json.hpp"
 
 #define VIC_VERSION "0.1.0"
@@ -60,7 +61,14 @@ class RuntimeLockError : public VicError {
 };
 
 // ---------------------------------------------------------------- codec
-enum class DType : std::uint8_t { F32 = 0, F16 = 1, Q8 = 2, Q4 = 3 };
+// Storage schemes. BF16 is a plain bf16 image; BF16X and DF11 are the two
+// lossless re-encodings from compress.hpp (11.5 and ~11 bits per weight).
+enum class DType : std::uint8_t { F32 = 0, F16 = 1, Q8 = 2, Q4 = 3, BF16 = 4, BF16X = 5, DF11 = 6 };
+
+// True for the schemes whose weights decode to bf16 and use the codec kernels.
+inline bool is_bf16_family(DType d) {
+    return d == DType::BF16 || d == DType::BF16X || d == DType::DF11;
+}
 
 const char* dtype_name(DType dtype);
 DType dtype_from_name(const std::string& name);
@@ -251,6 +259,10 @@ class VicModel {
     std::vector<TensorEntry> entries_;
     std::unordered_map<std::string, std::size_t> index_;
 
+    // Decoded Huffman table per DF11 tensor, built on first use.
+    const codec::HuffmanLut& df11_lut(const TensorEntry& entry) const;
+
+    mutable std::unordered_map<std::string, codec::HuffmanLut> df11_luts_;
     mutable std::unordered_map<std::string, std::vector<float>> cache_;
     mutable std::deque<std::string> cache_order_;
     mutable std::uint64_t cache_bytes_used_ = 0;

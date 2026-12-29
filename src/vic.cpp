@@ -83,6 +83,9 @@ const char* dtype_name(DType dtype) {
         case DType::F16: return "f16";
         case DType::Q8: return "q8";
         case DType::Q4: return "q4";
+        case DType::BF16: return "bf16";
+        case DType::BF16X: return "bf16x";
+        case DType::DF11: return "df11";
     }
     return "?";
 }
@@ -92,7 +95,11 @@ DType dtype_from_name(const std::string& name) {
     if (name == "f16") return DType::F16;
     if (name == "q8") return DType::Q8;
     if (name == "q4") return DType::Q4;
-    throw VicError("unknown storage scheme '" + name + "' (expected f32, f16, q8 or q4)");
+    if (name == "bf16") return DType::BF16;
+    if (name == "bf16x") return DType::BF16X;
+    if (name == "df11") return DType::DF11;
+    throw VicError("unknown storage scheme '" + name +
+                   "' (expected f32, f16, q8, q4, bf16, bf16x or df11)");
 }
 
 std::uint64_t TensorEntry::n_elements() const {
@@ -165,6 +172,22 @@ EncodedTensor quantize_tensor(const std::string& name, const float* src,
         for (std::uint64_t i = 0; i < n; ++i) dst[i] = float_to_half(src[i]);
         return out;
     }
+    if (out.dtype == DType::BF16) {
+        out.data.resize(n * 2);
+        auto* dst = reinterpret_cast<std::uint16_t*>(out.data.data());
+        for (std::uint64_t i = 0; i < n; ++i) dst[i] = f32_to_bf16(src[i]);
+        return out;
+    }
+    if (out.dtype == DType::BF16X || out.dtype == DType::DF11) {
+        // Leading dimensions fold into rows, so 1-D norms and higher-rank
+        // tensors code the same way a matrix does.
+        const std::uint32_t cols = ndim == 0 ? 1u : shape[ndim - 1];
+        const std::uint32_t rows = static_cast<std::uint32_t>(n / cols);
+        const bool ok = out.dtype == DType::BF16X ? codec::bf16x_encode(src, rows, cols, &out.data, &out.scales)
+                                                  : codec::df11_encode(src, rows, cols, &out.data, &out.scales);
+        if (!ok) throw VicError("tensor '" + name + "' cannot use the " + dtype_name(out.dtype) + " codec");
+        return out;
+    }
     if (group == 0) throw VicError("quantised tensors need a non-zero group size");
     if (ndim == 2 && shape[1] % group != 0) {
         throw VicError("tensor '" + name + "' has " + std::to_string(shape[1]) +
@@ -228,6 +251,81 @@ EncodedTensor quantize_tensor(const std::string& name, const float* src,
 }
 
 // ---------------------------------------------------------------- dequantise
+namespace {
+
+// Locates the streams of a BF16X or DF11 tensor and checks the frame header
+// against the directory entry, so a truncated or spliced payload cannot make
+// the decoder walk off the mapping.
+struct CodecView {
+    const std::uint8_t* data = nullptr;     // BF16X row stream, or the DF11 literal plane
+    const std::uint8_t* huff = nullptr;     // DF11 exponent stream
+    const std::uint32_t* row_off = nullptr;
+    const std::uint8_t* lengths = nullptr;  // DF11 code lengths
+    std::uint32_t rows = 0;
+    std::uint32_t cols = 0;
+};
+
+// A codec tensor is rows x cols where the trailing dimension is the row width,
+// so a 1-D norm codes as a single row.
+std::pair<std::uint32_t, std::uint32_t> codec_shape(const TensorEntry& entry) {
+    const std::uint32_t cols = entry.ndim == 0 ? 1u : entry.shape[entry.ndim - 1];
+    return {static_cast<std::uint32_t>(entry.n_elements() / cols), cols};
+}
+
+CodecView codec_view(const TensorEntry& entry, const std::uint8_t* payload) {
+    if (entry.scale_nbytes < sizeof(codec::SideHeader)) {
+        throw CorruptModelError("tensor '" + entry.name + "' has no codec frame");
+    }
+    const std::uint8_t* side = payload + entry.data_nbytes();
+    codec::SideHeader header;
+    std::memcpy(&header, side, sizeof header);
+    const bool bf16x = entry.dtype == DType::BF16X;
+    if (header.tag != (bf16x ? codec::kBf16xTag : codec::kDf11Tag)) {
+        throw CorruptModelError("tensor '" + entry.name + "' has a mismatched codec frame");
+    }
+    const auto shape = codec_shape(entry);
+    if (header.rows != shape.first || header.cols != shape.second) {
+        throw CorruptModelError("tensor '" + entry.name + "' codec frame disagrees with its shape");
+    }
+    CodecView view;
+    view.rows = header.rows;
+    view.cols = header.cols;
+    view.data = payload;
+    if (bf16x) {
+        view.row_off = reinterpret_cast<const std::uint32_t*>(side + sizeof header);
+    } else {
+        view.huff = payload + std::size_t(header.rows) * header.cols;
+        view.lengths = side + sizeof header;
+        view.row_off = reinterpret_cast<const std::uint32_t*>(side + sizeof header + 256);
+    }
+    return view;
+}
+
+// Decodes [row_begin, row_end) of a codec tensor. `cols` is the trailing
+// dimension, which is the row width for a matrix and the whole extent for a
+// 1-D tensor.
+void dequantize_codec_rows(const TensorEntry& entry, const std::uint8_t* payload, std::uint32_t row_begin,
+                           std::uint32_t row_end, std::uint32_t cols, float* out) {
+    const CodecView view = codec_view(entry, payload);
+    codec::HuffmanLut lut;
+    if (entry.dtype == DType::DF11) {
+        lut.build(view.lengths);
+        if (!lut.valid()) throw CorruptModelError("tensor '" + entry.name + "' has an invalid Huffman table");
+    }
+    std::vector<std::uint16_t> row(cols);
+    for (std::uint32_t r = row_begin; r < row_end; ++r) {
+        if (entry.dtype == DType::BF16X) {
+            codec::bf16x_decode_row(view.data + view.row_off[r], cols, row.data());
+        } else {
+            codec::df11_decode_row(view.data, view.huff, view.row_off, r, lut, cols, row.data());
+        }
+        float* dst = out + std::size_t(r - row_begin) * cols;
+        for (std::uint32_t c = 0; c < cols; ++c) dst[c] = bf16_to_f32(row[c]);
+    }
+}
+
+}  // namespace
+
 std::vector<float> dequantize_tensor(const TensorEntry& entry, const std::uint8_t* payload) {
     const std::uint64_t n = entry.n_elements();
     std::vector<float> out(n);
@@ -238,6 +336,16 @@ std::vector<float> dequantize_tensor(const TensorEntry& entry, const std::uint8_
     if (entry.dtype == DType::F16) {
         auto* src = reinterpret_cast<const std::uint16_t*>(payload);
         for (std::uint64_t i = 0; i < n; ++i) out[i] = half_to_float(src[i]);
+        return out;
+    }
+    if (entry.dtype == DType::BF16) {
+        auto* src = reinterpret_cast<const std::uint16_t*>(payload);
+        for (std::uint64_t i = 0; i < n; ++i) out[i] = bf16_to_f32(src[i]);
+        return out;
+    }
+    if (entry.dtype == DType::BF16X || entry.dtype == DType::DF11) {
+        const auto shape = codec_shape(entry);
+        dequantize_codec_rows(entry, payload, 0, shape.first, shape.second, out.data());
         return out;
     }
     const std::uint8_t* scales_ptr = payload + entry.data_nbytes();
@@ -286,6 +394,16 @@ void dequantize_rows(const TensorEntry& entry, const std::uint8_t* payload, std:
         auto* src = reinterpret_cast<const std::uint16_t*>(payload) + std::size_t(row_begin) * cols;
         const std::uint64_t n = std::uint64_t(row_end - row_begin) * cols;
         for (std::uint64_t i = 0; i < n; ++i) out[i] = half_to_float(src[i]);
+        return;
+    }
+    if (entry.dtype == DType::BF16) {
+        auto* src = reinterpret_cast<const std::uint16_t*>(payload) + std::size_t(row_begin) * cols;
+        const std::uint64_t n = std::uint64_t(row_end - row_begin) * cols;
+        for (std::uint64_t i = 0; i < n; ++i) out[i] = bf16_to_f32(src[i]);
+        return;
+    }
+    if (entry.dtype == DType::BF16X || entry.dtype == DType::DF11) {
+        dequantize_codec_rows(entry, payload, row_begin, row_end, cols, out);
         return;
     }
     if (entry.group == 0 || cols % entry.group != 0) {
@@ -427,7 +545,7 @@ WriteResult VicWriter::finish() {
     header_.set("stats", stats);
 
     std::vector<std::uint8_t> dir(entries_.size() * kDirEntrySize, 0);
-    std::uint64_t schemes[4] = {0, 0, 0, 0};
+    std::uint64_t schemes[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (std::size_t i = 0; i < entries_.size(); ++i) {
         const TensorEntry& e = entries_[i];
         std::uint8_t* d = dir.data() + i * kDirEntrySize;
@@ -445,7 +563,7 @@ WriteResult VicWriter::finish() {
 
     json::Value quant = header_.find("quant") ? *header_.find("quant") : json::Value::object_of();
     json::Value counts = json::Value::object_of();
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < 8; ++k) {
         if (schemes[k] > 0) counts.set(dtype_name(DType(k)), json::Value::number_of(double(schemes[k])));
     }
     quant.set("tensor_counts", counts);
@@ -646,7 +764,9 @@ std::unique_ptr<VicModel> VicModel::open(const std::string& path, const OpenOpti
         e.ndim = d[65];
         if (e.ndim > 4) throw CorruptModelError("bad tensor rank for " + e.name);
         e.dtype = static_cast<DType>(d[64]);
-        if (static_cast<int>(e.dtype) > 3) throw CorruptModelError("bad tensor dtype for " + e.name);
+        if (static_cast<int>(e.dtype) > static_cast<int>(DType::DF11)) {
+            throw CorruptModelError("bad tensor dtype for " + e.name);
+        }
         e.group = get_u16(d + 66);
         for (int k = 0; k < 4; ++k) e.shape[k] = get_u32(d + 68 + k * 4);
         e.offset = get_u64(d + 84);
@@ -776,6 +896,16 @@ void VicModel::clear_cache() {
     cache_bytes_used_ = 0;
 }
 
+const codec::HuffmanLut& VicModel::df11_lut(const TensorEntry& entry) const {
+    auto it = df11_luts_.find(entry.name);
+    if (it != df11_luts_.end()) return it->second;
+    const std::uint8_t* side = payload(entry) + entry.data_nbytes();
+    codec::HuffmanLut lut;
+    lut.build(side + sizeof(codec::SideHeader));
+    if (!lut.valid()) throw CorruptModelError("tensor '" + entry.name + "' has an invalid Huffman table");
+    return df11_luts_.emplace(entry.name, lut).first->second;
+}
+
 void VicModel::linear(const std::string& name, const float* x, int tokens, float* y) {
     const TensorEntry* entry = find(name);
     if (entry == nullptr) throw VicError("missing tensor '" + name + "'");
@@ -846,6 +976,28 @@ void VicModel::linear(const std::string& name, const float* x, int tokens, float
             }
         }
     }
+    // bf16-family weights are decoded inside the dot product: a decode step
+    // reads each weight once, so a decompressed copy would only double the
+    // bytes that move.
+    if (is_bf16_family(entry->dtype) && ax::active_device() == nullptr) {
+        const std::uint8_t* base = payload(*entry);
+        if (entry->dtype == DType::BF16) {
+            const auto* w = reinterpret_cast<const std::uint16_t*>(base);
+            if (tokens == 1) codec::gemv_bf16(w, x, y, out_dim, in_dim);
+            else codec::gemm_bf16(w, x, y, out_dim, in_dim, tokens, out_dim);
+            return;
+        }
+        const CodecView view = codec_view(*entry, base);
+        if (entry->dtype == DType::BF16X) {
+            if (tokens == 1) codec::gemv_bf16x(view.data, view.row_off, x, y, out_dim, in_dim);
+            else codec::gemm_bf16x(view.data, view.row_off, x, y, out_dim, in_dim, tokens, out_dim);
+        } else {
+            const codec::HuffmanLut& lut = df11_lut(*entry);
+            if (tokens == 1) codec::gemv_df11(view.data, view.huff, view.row_off, lut, x, y, out_dim, in_dim);
+            else codec::gemm_df11(view.data, view.huff, view.row_off, lut, x, y, out_dim, in_dim, tokens, out_dim);
+        }
+        return;
+    }
     if (const std::vector<float>* cached = cache_get(name)) {
         if (ax::active_device() != nullptr) {
             if (tokens == 1 && ax::device_gemv_f32(cached->data(), x, y, out_dim, in_dim)) return;
@@ -904,6 +1056,33 @@ void VicModel::embedding_rows(const std::string& name, const std::int32_t* ids, 
     if (entry == nullptr) throw VicError("missing embedding tensor '" + name + "'");
     if (!entry->is_matrix()) throw VicError("embedding tensor is not a matrix");
     const std::uint32_t cols = entry->cols();
+    // Codec rows gather straight from the mapping: only the requested rows are
+    // decoded, instead of decompressing the whole embedding table.
+    if (is_bf16_family(entry->dtype)) {
+        const std::uint8_t* base = payload(*entry);
+        CodecView view;
+        if (entry->dtype != DType::BF16) view = codec_view(*entry, base);
+        const codec::HuffmanLut* lut = entry->dtype == DType::DF11 ? &df11_lut(*entry) : nullptr;
+        std::vector<std::uint16_t> row(cols);
+        for (int i = 0; i < count; ++i) {
+            const std::int32_t id = ids[i];
+            if (id < 0 || std::uint32_t(id) >= entry->rows()) throw VicError("token id out of range");
+            float* dst = out + std::size_t(i) * cols;
+            if (entry->dtype == DType::BF16) {
+                const auto* src = reinterpret_cast<const std::uint16_t*>(base) + std::size_t(id) * cols;
+                for (std::uint32_t c = 0; c < cols; ++c) dst[c] = bf16_to_f32(src[c]);
+                continue;
+            }
+            if (entry->dtype == DType::BF16X) {
+                codec::bf16x_decode_row(view.data + view.row_off[id], cols, row.data());
+            } else {
+                codec::df11_decode_row(view.data, view.huff, view.row_off, std::uint32_t(id), *lut, cols,
+                                       row.data());
+            }
+            for (std::uint32_t c = 0; c < cols; ++c) dst[c] = bf16_to_f32(row[c]);
+        }
+        return;
+    }
     if (const std::vector<float>* cached = cache_get(name)) {
         for (int i = 0; i < count; ++i) {
             const std::int32_t id = ids[i];

@@ -104,6 +104,7 @@ void usage() {
         "  convert  DIR -o OUT.vic    Convert a Hugging Face safetensors model\n"
         "  demo     -o OUT.vic        Write a tiny random model for smoke tests\n"
         "  compare  A.vic B.vic       Compare logits / greedy output of two models\n"
+        "  compress FILE [--to S] [-o OUT]  Lossless codec costs; re-encode with --to bf16|bf16x|df11\n"
         "  perplex  FILE --file TEXT  Score text: loss and perplexity\n"
         "  logits   FILE --prompt T   Top-k next-token logits (debug/validation)\n"
         "  ax [FILE]                  Vic-AX capabilities; with FILE, cross-tier accuracy/speed\n"
@@ -129,7 +130,7 @@ void usage() {
         "  --host ADDR               bind address (default 127.0.0.1; 0.0.0.0 to share on a LAN)\n"
         "  --home DIR                where models.json and chats live (default ~/.vic/studio)\n"
         "  --models DIR              folder for converted .vic files (default models)\n"
-        "  --quant q8|q4             converter weight scheme\n"
+        "  --quant S                 converter weight scheme: q8|q4|f16|bf16|bf16x|df11\n"
         "  --ctx N                   context window (default: the model's maximum)\n"
         "  --no-autoload             do not reload the model that ran last time\n"
         "  --open                    open the UI in the default browser\n"
@@ -830,6 +831,173 @@ int cmd_logits(const Args& args) {
     return 0;
 }
 
+// ---------------------------------------------------------------- compress
+// Costs of the lossless codecs for every tensor, measured by actually coding
+// it. Rows are coded in chunks so the f32 staging buffer stays bounded, which
+// makes the totals an estimate only for tensors larger than the chunk.
+int cmd_compress(const Args& args) {
+    if (args.positional.empty()) throw VicError("compress needs a .vic model");
+    auto model = VicModel::open(args.positional[0]);
+    const std::string to = args.get("to");
+    const std::string out = args.get("o", args.get("output"));
+    const bool apply = !out.empty();
+    const bool show_all = args.has("all");
+    const std::uint64_t chunk_bytes = static_cast<std::uint64_t>(args.get_int("chunk-mb", 32)) << 20;
+    if (apply) {
+        if (to.empty()) throw VicError("compress -o OUT.vic needs --to bf16|bf16x|df11|f16");
+        if (!is_bf16_family(dtype_from_name(to)) && to != "f16") {
+            throw VicError("compress can only re-encode to bf16, bf16x, df11 or f16");
+        }
+    }
+
+    struct Row {
+        std::string name;
+        std::uint64_t elements = 0;
+        std::uint64_t current = 0;
+        std::uint64_t bf16 = 0, bf16x = 0, df11 = 0;
+        double entropy = 0.0;  // bits of exponent entropy per weight
+    };
+    std::vector<Row> rows;
+    std::vector<std::string> names;
+    for (const TensorEntry& entry : model->tensors()) names.push_back(entry.name);
+
+    std::vector<float> buffer;
+    std::vector<std::uint16_t> bits;
+    std::vector<std::uint8_t> data, side;
+    for (const std::string& name : names) {
+        const TensorEntry* entry = model->find(name);
+        if (entry == nullptr) continue;
+        Row row;
+        row.name = name;
+        row.elements = entry->n_elements();
+        row.current = entry->nbytes;
+        const std::uint32_t cols = static_cast<std::uint32_t>(entry->is_matrix() ? entry->cols() : row.elements);
+        const std::uint32_t total_rows = static_cast<std::uint32_t>(row.elements / std::max<std::uint32_t>(cols, 1));
+        std::uint32_t per_chunk = static_cast<std::uint32_t>(std::max<std::uint64_t>(
+            1, chunk_bytes / (std::uint64_t(cols) * sizeof(float))));
+        per_chunk = std::min(per_chunk, std::max<std::uint32_t>(total_rows, 1));
+        std::uint64_t freq[256] = {0};
+        for (std::uint32_t r0 = 0; r0 < total_rows; r0 += per_chunk) {
+            const std::uint32_t r1 = std::min(total_rows, r0 + per_chunk);
+            buffer.resize(std::size_t(r1 - r0) * cols);
+            if (entry->is_matrix()) {
+                dequantize_rows(*entry, model->payload(*entry), r0, r1, buffer.data());
+            } else {
+                const std::vector<float> all = model->tensor_f32(name);
+                std::copy(all.begin() + std::ptrdiff_t(r0) * cols, all.begin() + std::ptrdiff_t(r1) * cols,
+                          buffer.begin());
+            }
+            bits.resize(buffer.size());
+            for (std::size_t i = 0; i < buffer.size(); ++i) {
+                bits[i] = f32_to_bf16(buffer[i]);
+                ++freq[(bits[i] >> 7) & 0xFFu];
+            }
+            if (codec::bf16x_encode(buffer.data(), r1 - r0, cols, &data, &side)) row.bf16x += data.size() + side.size();
+            if (codec::df11_encode(buffer.data(), r1 - r0, cols, &data, &side)) row.df11 += data.size() + side.size();
+            row.bf16 += std::uint64_t(r1 - r0) * cols * 2;
+        }
+        double entropy = 0.0;
+        const double n = static_cast<double>(row.elements);
+        for (std::uint64_t f : freq) {
+            if (f == 0) continue;
+            const double p = static_cast<double>(f) / n;
+            entropy -= p * std::log2(p);
+        }
+        row.entropy = entropy;
+        rows.push_back(std::move(row));
+    }
+
+    std::uint64_t tot_elements = 0, tot_current = 0, tot_bf16 = 0, tot_bf16x = 0, tot_df11 = 0;
+    for (const Row& r : rows) {
+        tot_elements += r.elements;
+        tot_current += r.current;
+        tot_bf16 += r.bf16;
+        tot_bf16x += r.bf16x;
+        tot_df11 += r.df11;
+    }
+
+    const auto bpw = [](std::uint64_t bytes, std::uint64_t elements) {
+        return elements == 0 ? 0.0 : double(bytes) * 8.0 / double(elements);
+    };
+    std::cout << "compress   : " << model->path() << "\n";
+    std::cout << "weights    : " << fmt_count(tot_elements) << " parameters\n";
+    {
+        char line[96];
+        std::snprintf(line, sizeof line, "h(exponent): %.3f bits/weight of the DF11 code\n\n",
+                      bpw(tot_df11, tot_elements) - 8.0);
+        std::cout << line;
+    }
+
+    std::printf("%-10s %12s %12s %10s %8s\n", "scheme", "size", "bits/weight", "vs bf16", "in use");
+    const std::uint64_t bf16_ref = tot_bf16 == 0 ? 1 : tot_bf16;
+    for (const auto& [label, bytes] : {std::make_pair("bf16", tot_bf16), std::make_pair("bf16x", tot_bf16x),
+                                       std::make_pair("df11", tot_df11)}) {
+        const std::uint64_t used = model->header().find("quant") != nullptr &&
+                                           model->header().find("quant")->find("scheme") != nullptr &&
+                                           model->header().find("quant")->find("scheme")->str_or() == label
+                                       ? 1
+                                       : 0;
+        std::printf("%-10s %12s %12.3f %9.3fx %8s\n", label, human_bytes(bytes).c_str(), bpw(bytes, tot_elements),
+                    double(bf16_ref) / double(bytes == 0 ? 1 : bytes), used ? "yes" : "");
+    }
+    std::printf("%-10s %12s %12.3f\n\n", "current", human_bytes(tot_current).c_str(), bpw(tot_current, tot_elements));
+
+    std::vector<const Row*> order;
+    for (const Row& r : rows) order.push_back(&r);
+    std::sort(order.begin(), order.end(), [](const Row* a, const Row* b) { return a->bf16 > b->bf16; });
+    const std::size_t limit = show_all ? order.size() : std::min<std::size_t>(order.size(), 12);
+    std::printf("%-44s %10s %7s %7s %7s %6s\n", "tensor", "params", "bf16x", "df11", "gain", "h(exp)");
+    for (std::size_t i = 0; i < limit; ++i) {
+        const Row& r = *order[i];
+        std::printf("%-44s %10s %7.3f %7.3f %6.3fx %6.2f\n", r.name.substr(0, 44).c_str(),
+                    fmt_count(r.elements).c_str(), bpw(r.bf16x, r.elements), bpw(r.df11, r.elements),
+                    double(r.bf16) / double(r.bf16x == 0 ? 1 : r.bf16x), r.entropy);
+    }
+    if (limit < order.size()) std::printf("... %zu more tensors (--all)\n", order.size() - limit);
+
+    if (!apply) return 0;
+
+    // Re-encode into a new container. The header is carried over minus the
+    // integrity block, which the writer regenerates (or drops when unsigned).
+    json::Value header = model->header();
+    std::vector<std::pair<std::string, json::Value>> kept;
+    for (auto& kv : header.object) {
+        if (kv.first == "integrity" || kv.first == "stats" || kv.first == "quant" ||
+            kv.first == "tensor_count" || kv.first == "tensors") {
+            continue;
+        }
+        kept.push_back(kv);
+    }
+    header.object = std::move(kept);
+    json::Value quant = json::Value::object_of();
+    quant.set("scheme", json::Value::string_of(to));
+    quant.set("group", json::Value::number_of(32));
+    quant.set("policy", json::Value::string_of("matrices=" + to + ",embeddings=" + to + ",1d=" + to));
+    header.set("quant", quant);
+
+    std::uint64_t written = 0;
+    {
+        VicWriter writer(out, header);
+        for (const std::string& name : names) {
+            const TensorEntry* entry = model->find(name);
+            if (entry == nullptr) continue;
+            const std::vector<float> values = model->tensor_f32(name);
+            writer.add(quantize_tensor(name, values.data(), entry->shape, entry->ndim, to, 0));
+            written += entry->n_elements();
+            if (!args.has("quiet")) {
+                std::fprintf(stderr, "\r  %-40.40s", name.c_str());
+                std::fflush(stderr);
+            }
+        }
+        const WriteResult result = writer.finish();
+        if (!args.has("quiet")) std::fprintf(stderr, "\r%-60s\r", "");
+        std::cout << "\nwrote " << out << " (" << human_bytes(result.file_size) << ", "
+                  << fmt_count(written) << " params, " << result.tensor_count << " tensors)\n";
+    }
+    return 0;
+}
+
+
 int cmd_perplex(const Args& args) {
     if (args.positional.empty()) throw VicError("perplex needs a .vic file");
     auto model = VicModel::open(args.positional[0], open_options(args));
@@ -1192,6 +1360,7 @@ int main(int argc, char** argv) {
         if (command == "convert") return cmd_convert(args);
         if (command == "demo") return cmd_demo(args);
         if (command == "compare") return cmd_compare(args);
+        if (command == "compress") return cmd_compress(args);
         if (command == "perplex") return cmd_perplex(args);
         if (command == "logits") return cmd_logits(args);
         std::cerr << "vic: unknown command '" << command << "'\n\n";

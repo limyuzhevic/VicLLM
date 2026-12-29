@@ -355,3 +355,23 @@ these change materially.
 * Error taxonomy: `NotAVicModelError`, `UnsupportedModelError`,
   `CorruptModelError`, `RuntimeLockError`, base `VicError`. CLI exit codes:
   2 not-a-vic, 3 runtime lock, 4 unsupported, 5 corrupt, 1 other.
+
+## Lossless weight codecs (bf16x, df11)
+
+`src/compress.{hpp,cpp}` implements two bit-exact re-encodings of bf16
+weights, wired in as `DType::BF16X`/`DType::DF11`. Spec, measurements and the
+list of known speed gaps are in `docs/COMPRESSED_WEIGHTS.md`.
+
+* Both reuse the q8/q4 container fields: row stream in the payload, frame
+  (`codec::SideHeader` + row offsets) in the side blob. `codec_view` validates
+  the frame against the directory entry; a 1-D tensor codes as one row.
+* Decode is fused into the dot product for batch 1 (`*_row_dot_avx512`) and
+  buffered per row for prefill (`gemm_*`). Changing either means re-running
+  `./build/tests codec codec-container` plus an ASan pass.
+* `vic compress FILE` prints measured bits/weight per tensor; with `--to` and
+  `-o` it re-encodes container-to-container.
+* Trained weights concentrate exponents (`h(exp)` ~2.9 bits), random weights do
+  not (~3.6), so demo models compress visibly worse than real ones. Expect
+  ~1.37x (bf16x) and ~1.47x (df11) on a real checkpoint.
+* BF16X batch-1 decode is escape-bound: 2.9x a bf16 GEMV when groups are clean,
+  ~8-11x when they are not. Signed deltas around the group mode are the fix.
