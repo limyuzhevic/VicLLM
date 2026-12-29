@@ -317,11 +317,11 @@ these change materially.
   every new slot validated against `scalar_kernels()` in `ax.cpp`.
 * Any new accelerated path (CPU tier, GPU, NPU plugin) must be validated before
   use and must fall back rather than return wrong numbers.
-* Open issue: with `VIC_AX_PRECISION=fp32` two identical forward passes differ
-  by ~3e-3 (`./build/tests forward` fails at the causality check), i.e. the fp32
-  path is not call-idempotent. Not reproducible under ASan (which passes) and
-  independent of thread count; the int8 default path is exact. Worth chasing:
-  it is the only known place where the same input gives two answers.
+* **Do not flip precision in the middle of a comparison.** A reference run in
+  int8 and a comparison run in fp32 differ by ~3e-3, which looks exactly like a
+  broken invariant (it cost a debugging session: causality "failed" only
+  because the reference pass had already run under int8). Set the precision
+  once - `VIC_AX_PRECISION=fp32 ./build/tests` - if a whole group needs it.
 * Error taxonomy: `NotAVicModelError`, `UnsupportedModelError`,
   `CorruptModelError`, `RuntimeLockError`, base `VicError`. CLI exit codes:
   2 not-a-vic, 3 runtime lock, 4 unsupported, 5 corrupt, 1 other.
