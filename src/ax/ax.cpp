@@ -603,12 +603,20 @@ std::vector<BenchRow> microbench(int out_dim, int in_dim, int group, int reps) {
     // One reference per kernel family: sharing a single buffer meant a row was
     // compared against whatever the previous row left behind, which flagged
     // correct tiers as MISMATCH.
-    std::vector<float> ref_q4(static_cast<std::size_t>(out_dim));
-    std::vector<float> ref_q4_int8(ref_q4.size());
-    std::vector<float> ref_f16(ref_q4.size());
+    std::vector<float> ref_f32(static_cast<std::size_t>(out_dim));
+    std::vector<float> ref_q8(ref_f32.size());
+    std::vector<float> ref_q8_int8(ref_f32.size());
+    std::vector<float> ref_q4(ref_f32.size());
+    std::vector<float> ref_q4_int8(ref_f32.size());
+    std::vector<float> ref_f16(ref_f32.size());
+    std::vector<float> wf32(static_cast<std::size_t>(out_dim) * in_dim);
+    for (auto& v : wf32) v = rand_float() * 0.05f;
     std::vector<std::uint16_t> w16(static_cast<std::size_t>(out_dim) * in_dim);
     for (auto& v : w16) v = float_to_half(rand_float() * 0.05f);
 
+    scalar_kernels().gemv_f32(wf32.data(), x.data(), ref_f32.data(), out_dim, in_dim);
+    scalar_kernels().gemv_q8_f32(q8.data(), q8s.data(), x.data(), ref_q8.data(), out_dim, in_dim, group);
+    scalar_kernels().gemv_q8_int8(q8.data(), q8s.data(), x.data(), ref_q8_int8.data(), out_dim, in_dim, group);
     scalar_kernels().gemv_q4_f32(q4.data(), q4s.data(), x.data(), ref_q4.data(), out_dim, in_dim, group);
     scalar_kernels().gemv_q4_int8(q4.data(), q4s.data(), x.data(), ref_q4_int8.data(), out_dim, in_dim, group);
     scalar_kernels().gemv_f16(w16.data(), x.data(), ref_f16.data(), out_dim, in_dim);
@@ -626,6 +634,45 @@ std::vector<BenchRow> microbench(int out_dim, int in_dim, int group, int reps) {
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             return seconds;
         };
+        {
+            // The f32 GEMV is what a decode step issues for unquantised weights,
+            // and what the BLAS offload is measured against.
+            BenchRow rf;
+            rf.name = std::string(label) + " f32/fp32";
+            rf.gmacs = double(out_dim) * in_dim * reps / time_it([&](std::vector<float>& o) {
+                k->gemv_f32(wf32.data(), x.data(), o.data(), out_dim, in_dim);
+            }, y) / 1e9;
+            double e = 0.0;
+            for (int i = 0; i < out_dim; ++i) e = std::max(e, std::fabs(double(y[i] - ref_f32[i])));
+            rf.max_error = e;
+            rf.ok = e < 1e-6;
+            rows.push_back(rf);
+
+            BenchRow r8;
+            r8.name = std::string(label) + " q8/fp32";
+            r8.gmacs = double(out_dim) * in_dim * reps / time_it([&](std::vector<float>& o) {
+                k->gemv_q8_f32(q8.data(), q8s.data(), x.data(), o.data(), out_dim, in_dim, group);
+            }, y) / 1e9;
+            e = 0.0;
+            for (int i = 0; i < out_dim; ++i) e = std::max(e, std::fabs(double(y[i] - ref_q8[i])));
+            r8.max_error = e;
+            r8.ok = e < 1e-3;
+            rows.push_back(r8);
+
+            if (k->gemv_q8_int8 != nullptr) {
+                BenchRow r8i;
+                r8i.name = std::string(label) + " q8/int8";
+                r8i.gmacs = double(out_dim) * in_dim * reps / time_it([&](std::vector<float>& o) {
+                    k->gemv_q8_int8(q8.data(), q8s.data(), x.data(), o.data(), out_dim, in_dim, group);
+                }, y) / 1e9;
+                e = 0.0;
+                for (int i = 0; i < out_dim; ++i) e = std::max(e, std::fabs(double(y[i] - ref_q8_int8[i])));
+                r8i.max_error = e;
+                r8i.ok = e < 1e-3;
+                rows.push_back(r8i);
+            }
+        }
+
         BenchRow row;
         row.name = std::string(label) + " q4/fp32";
         row.gmacs = double(out_dim) * in_dim * reps / time_it([&](std::vector<float>& o) {

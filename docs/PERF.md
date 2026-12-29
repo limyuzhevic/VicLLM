@@ -83,18 +83,28 @@ tokens while the weight traffic does not grow at all.
 
 | kernel | scalar | avx2 | avx512 | avx512-vnni |
 |--------|-------:|-----:|-------:|------------:|
-| f16 GEMV (decode)      | 0.7 | 33.1 | 36.7 | 37.8 |
-| q4 GEMV (decode)       | 1.3 | 21.9 | 22.1 | 22.3 |
-| q4 GEMV int8           | 2.4 | 18.8 | -    | 26.7 |
-| f16 GEMM, 8 tokens     | 0.8 | 35.0 | **72.4** | **73.0** |
-| q8 GEMM-wide, 8 tokens | -   | 50.6 | -    | 56.1 |
-| q4 GEMM-wide, 8 tokens | -   | 30.0 | -    | 49.4 |
-| f32 GEMM-blocked, 8 tk | 5.0 | 50.4 | 52.7 | 52.4 |
+| f32 GEMV (decode)      | 5.0 | 30.2 | 32.1 | 32.4 |
+| q8 GEMV, fp32 act      | 1.4 | 19.5 | 19.6 | 19.5 |
+| q8 GEMV, int8 act      | 6.2 | 31.1 | -    | 32.0 |
+| q4 GEMV, fp32 act      | 1.3 | 22.4 | 22.3 | 22.3 |
+| q4 GEMV, int8 act      | 2.6 | 18.5 | -    | 26.8 |
+| f16 GEMV (decode)      | 0.8 | 35.2 | 47.3 | 47.4 |
+| f16 GEMM, 8 tokens     | 0.8 | 35.5 | **73.5** | 72.8 |
+| f32 GEMM-blocked, 8 tk | 5.0 | 51.0 | 51.7 | 51.9 |
+| q8 GEMM-wide, 8 tokens | -   | 56.6 | -    | 56.8 |
+| q4 GEMM-wide, 8 tokens | -   | 30.0 | -    | 50.5 |
 
 Half weights are the fastest thing to multiply on this machine: fewer bytes to
 load and no unpacking arithmetic beyond one convert instruction, and the f16
 GEMM beats the int8 kernels despite int8 being four times smaller. Every row
 matches its scalar reference to <=3e-6.
+
+Two things to read carefully. The int8 rows win over fp32 activations by 1.6x
+(q8) to 1.2x (q4) even though the weight traffic halves or quarters, because
+unpacking int8 to float costs more than the bytes save - the W8A8 path is worth
+it, W8A32 barely is. And these numbers move by up to 2x run to run: this
+container has a cfs quota and shares the cores, so take a row as "around this"
+rather than as a figure to hold CI to.
 
 (While adding these rows the microbenchmark turned out to be comparing each row
 against a reference buffer that the previous row had overwritten, which is why
