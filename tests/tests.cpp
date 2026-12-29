@@ -3319,6 +3319,39 @@ void test_gallery() {
     for (const GalleryModel& model : catalogue) any_gated = any_gated || model.gated;
     CHECK(any_gated);
 
+    // ---- the hub search parser: canned JSON in, rungs out
+    {
+        const std::string canned = R"([
+          {"id":"Qwen/Qwen2.5-0.5B-Instruct","downloads":1200000,"likes":431,
+           "tags":["text-generation","safetensors","qwen2","license:apache-2.0"]},
+          {"id":"someone/mystery-model","downloads":12,"likes":1,
+           "tags":["text-generation","safetensors","newarch"]},
+          {"id":"no-org-here","downloads":5,"likes":0,"tags":[]},
+          {"modelId":"org/only-model-id","downloads":900,"likes":3,"tags":["llama"]}
+        ])";
+        const std::vector<GalleryModel> hits = gallery_parse_search(canned);
+        CHECK(hits.size() == 3);  // the id without an org is dropped
+        CHECK(hits[0].repo == "Qwen/Qwen2.5-0.5B-Instruct");
+        CHECK(hits[0].name == "Qwen2.5 0.5B Instruct");
+        CHECK(hits[0].downloads == 1200000);
+        CHECK(hits[0].likes == 431);
+        CHECK(hits[0].license == "apache-2.0");
+        CHECK(hits[0].arch == "qwen2");
+        CHECK(hits[0].runnable);
+        CHECK(hits[0].source == "hub");
+        CHECK(hits[0].id.rfind("hub-", 0) == 0);
+        CHECK(hits[0].notes.find("converts to .vic") != std::string::npos);
+        CHECK(!hits[1].runnable);  // an architecture this build cannot run
+        CHECK(hits[1].arch.empty());
+        CHECK(hits[1].notes.find("not supported") != std::string::npos);
+        CHECK(hits[2].repo == "org/only-model-id");  // modelId is the fallback key
+        CHECK(gallery_parse_search("").empty());
+        CHECK(gallery_parse_search("not json").empty());
+        CHECK(gallery_parse_search("{\"id\":\"x/y\"}").empty());
+        // Stable ids: the same repo maps to the same handle every time.
+        CHECK(gallery_parse_search(canned)[0].id == hits[0].id);
+    }
+
     // ---- the base URL: the real hub by default, the override when set
     plat::unset_env("VIC_HF_BASE");
     CHECK(gallery_base() == "https://huggingface.co");
@@ -3438,6 +3471,20 @@ void test_gallery() {
     CHECK(list.body.find("\"base\":\"" + gated.base() + "\"") != std::string::npos);
     CHECK(list.body.find("\"downloaded\":false") != std::string::npos);
     CHECK(http_call(port, "PUT", "/api/gallery", "{}").status == 405);
+
+    // A hub search that cannot reach the hub is a 200 with an empty list and an
+    // error string: the curated catalogue has to keep working offline.
+    plat::set_env("VIC_HF_API_BASE", "http://127.0.0.1:9/api");
+    const HttpReply search = http_call(port, "GET", "/api/gallery/search?q=qwen&limit=5");
+    CHECK(search.status == 200);
+    CHECK(search.body.find("\"models\":[]") != std::string::npos);
+    CHECK(search.body.find("\"query\":\"qwen\"") != std::string::npos);
+    CHECK(search.body.find("\"error\"") != std::string::npos);
+    plat::unset_env("VIC_HF_API_BASE");
+
+    // A live search hit is importable by repo name, and a bogus one is not.
+    const HttpReply bogus_repo = http_call(port, "POST", "/api/gallery", "{\"repo\":\"../etc\"}");
+    CHECK(bogus_repo.status == 404);
 
     const HttpReply unknown = http_call(port, "POST", "/api/gallery", "{\"id\":\"no-such-model\"}");
     CHECK(unknown.status == 404);

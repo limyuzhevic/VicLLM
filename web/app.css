@@ -1622,3 +1622,42 @@ body.side-collapsed .main { margin-left: var(--sidebar-mini); }
 @media (prefers-reduced-motion: reduce) {
   .face-eyes { animation: none; }
 }
+
+/* ---------------------------------------------------- models as its own app */
+
+.hub-search {
+  display: flex;
+  gap: 8px;
+  margin: 4px 0 10px;
+}
+
+.hub-search input {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--glass-line);
+  border-radius: var(--r-md);
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 14px;
+}
+
+.hub-search input:focus-visible {
+  outline: none;
+  border-color: var(--ink);
+}
+
+.badge.off {
+  color: var(--ink-faint);
+  text-decoration: line-through;
+}
+
+/* ?app=1: Models opened as its own window, so the studio rail goes away. */
+body.app-mode .sidebar { display: none; }
+body.app-mode .main { margin-left: 0; }
+body.app-mode .page-head h2 { font-size: 26px; }
+.app-back {
+  align-self: flex-start;
+  margin-bottom: 6px;
+}

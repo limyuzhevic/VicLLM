@@ -46,10 +46,23 @@ server-sent events and the thread is saved as you go.
 
 ![Chat](ui/chat.png)
 
-**Models page.** Every `.vic` in the registry is a card with its quantiser, size,
-parameter count and dimensions. `Run` loads it (progress in the corner toast,
-then the card is highlighted as the active model) and `Remove` drops it from the
-registry without touching the file.
+**Models is its own window.** The rail's `Models` button opens `/?view=models&app=1`
+in a separate window: no rail, a `← Studio` link back, and the whole page is the
+model list. It is a page you open, not a tab you switch to.
+
+Every `.vic` in the registry is a card with its quantiser, size, parameter count
+and dimensions. `Run` loads it (progress in the corner toast, then the card is
+highlighted as the active model) and `Remove` drops it from the registry without
+touching the file. `Add model` takes a `.vic`, a single `.safetensors` shard, or
+a checkpoint directory; anything that is not already a `.vic` starts converting
+the moment it is added, because a checkpoint you cannot run is not much use.
+
+**The hub, live.** Below the curated gallery, `Search` asks
+`huggingface.co/api/models` for the most-downloaded text-generation models and
+lists what comes back with its download count, likes, licence and tags. `Get`
+downloads the repo, registers it and converts it. Entries whose architecture this
+build cannot run are greyed out and stay unclickable; when the hub cannot be
+reached the search says so and the curated gallery still works offline.
 
 ![Models](ui/models.png)
 
@@ -102,11 +115,12 @@ The UI is a thin client over a small JSON API, so scripts can use it too.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/state` | models, chats, jobs, active model, engine info |
-| `GET` / `POST` | `/api/models` | list models / add one (`{"path": "..."}`) |
+| `GET` / `POST` | `/api/models` | list models / add one (`{"path": "..."}`, auto-converts non-`.vic`) |
 | `POST` | `/api/models/{id}/activate` | load a model (`202`, job progress in `/api/state`) |
 | `POST` | `/api/models/{id}/remove` | unregister (file stays on disk) |
 | `GET` | `/api/gallery` | the curated Hub list, with `base` and `downloaded` |
-| `POST` | `/api/gallery` | import one (`{"id": "qwen2.5-0.5b"}`): download, register, convert |
+| `POST` | `/api/gallery` | import one (`{"id": "qwen2.5-0.5b"}` or `{"repo": "org/name"}`): download, register, convert |
+| `GET` | `/api/gallery/search?q=&limit=` | live hub search; `error` set when the hub is unreachable |
 | `GET` / `POST` | `/api/chats` | list chats / create one |
 | `GET` / `PATCH` / `DELETE` | `/api/chats/{id}` | read, rename, delete a chat |
 | `POST` | `/api/chat` | stream a reply as server-sent events |

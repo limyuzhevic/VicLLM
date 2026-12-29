@@ -37,6 +37,10 @@ json::Value gallery_json(const GalleryModel& model) {
     v.set("size_mb", json::Value::number_of(model.size_mb));
     v.set("gated", json::Value::boolean_of(model.gated));
     v.set("notes", json::Value::string_of(model.notes));
+    v.set("downloads", json::Value::number_of(static_cast<double>(model.downloads)));
+    v.set("likes", json::Value::number_of(static_cast<double>(model.likes)));
+    v.set("runnable", json::Value::boolean_of(model.runnable));
+    v.set("source", json::Value::string_of(model.source));
     json::Value tags = json::Value::array_of();
     for (const std::string& tag : model.tags) tags.array.push_back(json::Value::string_of(tag));
     v.set("tags", std::move(tags));
@@ -48,6 +52,28 @@ json::Value gallery_json(const GalleryModel& model) {
 void Studio::api_gallery(const http::Request& req, http::Response& res) {
     if (req.method != "GET" && req.method != "POST") {
         send_error(res, 405, "use GET or POST");
+        return;
+    }
+    if (req.method == "GET" && req.path.rfind("/api/gallery/search", 0) == 0) {
+        const std::string query = req.param("q");
+        int limit = 30;
+        if (const std::string raw = req.param("limit"); !raw.empty()) {
+            try {
+                limit = std::stoi(raw);
+            } catch (const std::exception&) {
+                limit = 30;
+            }
+        }
+        std::string error;
+        std::vector<GalleryModel> hits = gallery_search(query, limit, &error);
+        json::Value list = json::Value::array_of();
+        for (const GalleryModel& model : hits) list.array.push_back(gallery_json(model));
+        json::Value out = json::Value::object_of();
+        out.set("models", std::move(list));
+        out.set("query", json::Value::string_of(query));
+        out.set("api", json::Value::string_of(gallery_api_base()));
+        if (!error.empty()) out.set("error", json::Value::string_of(error));
+        send_json(res, 200, out);
         return;
     }
     if (req.method == "GET") {
@@ -75,16 +101,32 @@ void Studio::api_gallery(const http::Request& req, http::Response& res) {
         return;
     }
     const std::string id = body.find("id") != nullptr ? body.find("id")->str_or("") : "";
-    const GalleryModel* model = gallery_find(id);
-    if (model == nullptr) {
-        send_error(res, 404, "unknown gallery model");
-        return;
+    const GalleryModel* found = gallery_find(id);
+    GalleryModel from_hub;
+    if (found == nullptr) {
+        // A live search hit: any "org/name" repo can be imported by name.
+        const std::string repo = body.find("repo") != nullptr ? body.find("repo")->str_or("") : "";
+        if (repo.find('/') == std::string::npos || repo.find("..") != std::string::npos) {
+            send_error(res, 404, "unknown gallery model");
+            return;
+        }
+        from_hub.repo = repo;
+        from_hub.name = repo.substr(repo.rfind('/') + 1);
+        from_hub.source = "hub";
+        from_hub.id = "hub-";
+        for (char c : repo) {
+            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+                            c == '_' || c == '.';
+            from_hub.id.push_back(ok ? c : '-');
+        }
+        found = &from_hub;
     }
-    const std::string job = start_import(*model);
+    const GalleryModel& model = *found;
+    const std::string job = start_import(model);
     json::Value out = json::Value::object_of();
     out.set("job", json::Value::string_of(job));
-    out.set("model", gallery_json(*model));
-    out.set("dir", json::Value::string_of((fs::path(options_.models_dir) / ("hf-" + model->id)).string()));
+    out.set("model", gallery_json(model));
+    out.set("dir", json::Value::string_of((fs::path(options_.models_dir) / ("hf-" + model.id)).string()));
     send_json(res, 200, out);
 }
 

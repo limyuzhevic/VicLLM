@@ -365,7 +365,7 @@ void ModelRegistry::save_file() const {
 
 bool ModelRegistry::describe(const std::string& path, ModelEntry* out, std::string* error) {
     std::error_code ec;
-    const fs::path p(path);
+    fs::path p(path);
     if (path.empty() || !fs::exists(p, ec)) {
         if (error != nullptr) *error = "path does not exist: " + path;
         return false;
@@ -373,6 +373,12 @@ bool ModelRegistry::describe(const std::string& path, ModelEntry* out, std::stri
     ModelEntry e;
     e.path = fs::absolute(p, ec).lexically_normal().string();
     e.added = now_iso();
+    // A lone shard is still a checkpoint: describe the directory that holds it
+    // so adding one file works the same as adding the whole model.
+    if (fs::is_regular_file(p, ec) && p.extension() == ".safetensors" &&
+        fs::exists(p.parent_path() / "config.json", ec)) {
+        p = p.parent_path();
+    }
     if (fs::is_regular_file(p, ec)) {
         if (p.extension() != ".vic") {
             if (error != nullptr) *error = "not a .vic file: " + path;
@@ -432,7 +438,17 @@ bool ModelRegistry::describe(const std::string& path, ModelEntry* out, std::stri
         if (out != nullptr) *out = std::move(e);
         return true;
     }
-    if (error != nullptr) *error = "not a file or directory: " + path;
+    if (error != nullptr) {
+        const std::string ext = p.extension().string();
+        if (ext == ".gguf" || ext == ".bin" || ext == ".pt" || ext == ".pth" || ext == ".ckpt") {
+            *error = "Vic runs .vic containers and safetensors checkpoints; convert a raw " + ext +
+                     " checkpoint to safetensors first";
+        } else if (ext == ".safetensors") {
+            *error = "no config.json next to " + path + ": a single shard needs its model directory";
+        } else {
+            *error = "not a file or directory: " + path;
+        }
+    }
     return false;
 }
 
@@ -846,6 +862,12 @@ void Studio::api_models(const http::Request& req, http::Response& res) {
     if (!models_.add(p, &error)) {
         send_error(res, 400, error);
         return;
+    }
+    // A checkpoint that is not a .vic is useless until it is converted, so
+    // adding one converts it straight away instead of waiting to be asked.
+    if (!models_.entries().empty()) {
+        const ModelEntry& added = models_.entries().back();
+        if (added.kind == "hf") start_job("convert", added.id, "Convert " + added.name);
     }
     send_json(res, 200, state_json());
 }

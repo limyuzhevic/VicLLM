@@ -380,3 +380,16 @@ list of known speed gaps are in `docs/COMPRESSED_WEIGHTS.md`.
   ~1.37x (bf16x) and ~1.47x (df11) on a real checkpoint.
 * BF16X batch-1 decode is escape-bound: 2.9x a bf16 GEMV when groups are clean,
   ~8-11x when they are not. Signed deltas around the group mode are the fix.
+
+
+## Models and the hub
+
+`gallery_search()` hits `huggingface.co/api/models` (override with
+`VIC_HF_API_BASE`, as `VIC_HF_BASE` overrides downloads) and maps the JSON into
+`GalleryModel`, marking anything `arch_supported()` rejects as `runnable=false`.
+`gallery_parse_search()` is the pure parser, so the tests feed it canned JSON
+instead of the network. Any `{"repo": "org/name"}` posted to `/api/gallery` is
+importable without a curated id, and `POST /api/models` starts a `convert` job
+by itself when what was added is a Hugging Face checkpoint. The Models page is a
+separate window (`?view=models&app=1`), so the rail button opens a window rather
+than switching views.

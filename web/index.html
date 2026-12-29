@@ -200,8 +200,9 @@
   <section class="view view-models" id="view-models">
     <header class="page-head">
       <div>
+        <button class="ghost small app-back" id="appBack" hidden>&larr; Studio</button>
         <h2>Models</h2>
-        <p>Add a <code>.vic</code> file to run it, or a Hugging Face folder to convert it here.</p>
+        <p>Add a <code>.vic</code> file, or any Hugging Face checkpoint and Vic converts it here.</p>
       </div>
       <button class="primary" id="addModelBtn">
         <svg viewBox="0 0 24 24" class="plus"><path d="M12 5v14M5 12h14"/></svg>
@@ -216,6 +217,18 @@
       </div>
       <div class="gallery-grid" id="galleryGrid"></div>
       <p class="field-note" id="galleryNote" hidden></p>
+    </section>
+    <section class="gallery" id="hub">
+      <div class="side-label">
+        Hugging Face
+        <span class="gallery-hint">live search, most downloaded first</span>
+      </div>
+      <form class="hub-search" id="hubSearch" autocomplete="off">
+        <input id="hubQuery" type="search" placeholder="Search the hub: qwen, llama, smollm&hellip;" aria-label="Search Hugging Face">
+        <button class="ghost small" type="submit">Search</button>
+      </form>
+      <p class="field-note" id="hubNote">Type a name, or search for anything to see what is there.</p>
+      <div class="gallery-grid" id="hubGrid"></div>
     </section>
     <div class="empty" id="modelsEmpty" hidden>
       <div class="empty-mark"><svg viewBox="0 0 48 48"><use href="#vicmark"/></svg></div>

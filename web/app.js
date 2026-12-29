@@ -1042,7 +1042,12 @@ function wire() {
     newChatLocal();
   });
   els.newChat.addEventListener('click', createChat);
-  els.nav.forEach((n) => n.addEventListener('click', () => setView(n.dataset.view)));
+  els.nav.forEach((n) =>
+    n.addEventListener('click', () => {
+      if (n.dataset.view === 'models') openModelsApp();
+      else setView(n.dataset.view);
+    })
+  );
   wireApi();
   if (els.boxForm) els.boxForm.addEventListener('submit', runBox);
   if (els.boxRefresh) els.boxRefresh.addEventListener('click', refreshBox);
@@ -1128,7 +1133,23 @@ function wire() {
   els.body.appendChild(opener);
 }
 
+/* Models is its own window: a separate page that has the whole catalogue, so
+   the studio stays a chat and the model list is something you open. */
+function openModelsApp() {
+  const url = `${location.pathname}?view=models&app=1`;
+  const win = window.open(url, 'vic-models', 'width=1320,height=940');
+  if (!win) location.href = url;   // a blocked popup should still get you there
+  else win.focus();
+}
+
 async function boot() {
+  const params0 = new URLSearchParams(location.search);
+  if (params0.get('app') === '1') {
+    document.body.classList.add('app-mode');
+    document.title = 'Vic Models';
+    const rail = document.getElementById('sidebar');
+    if (rail) rail.hidden = true;
+  }
   wire();
   try {
     if (localStorage.getItem('vic.collapsed') === '1') setCollapsed(true);
@@ -1148,6 +1169,16 @@ async function boot() {
   else if (params.get('view') === 'sandbox') setView('sandbox');
   else if (params.get('view') === 'api') setView('api');
   if (linkedChat) openChat(linkedChat);
+  if (params0.get('app') === '1') {
+    const back = document.getElementById('appBack');
+    if (back) {
+      back.hidden = false;
+      back.addEventListener('click', () => {
+        if (window.opener) window.close();
+        else location.href = location.pathname + '?view=agent';
+      });
+    }
+  }
   els.input.focus();
   // Keep the sidebar, model list and job progress in sync with the server.
   setInterval(() => {

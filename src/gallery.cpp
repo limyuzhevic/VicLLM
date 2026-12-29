@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -116,6 +118,116 @@ std::string gallery_base() {
     std::string base = configured != nullptr && *configured != '\0' ? configured : "https://huggingface.co";
     while (!base.empty() && base.back() == '/') base.pop_back();
     return base;
+}
+
+std::string gallery_api_base() {
+    const char* configured = std::getenv("VIC_HF_API_BASE");
+    std::string base = configured != nullptr && *configured != '\0' ? configured : "https://huggingface.co/api";
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    return base;
+}
+
+namespace {
+
+std::uint64_t fnv1a(const std::string& text) {
+    std::uint64_t hash = 1469598103934665603ull;
+    for (unsigned char c : text) {
+        hash ^= c;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+std::string url_encode(const std::string& text) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : text) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+            c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+// "meta-llama/Llama-3.2-1B-Instruct" -> "Llama 3.2 1B Instruct"
+std::string pretty_name(const std::string& repo) {
+    std::string tail = repo.substr(repo.rfind('/') == std::string::npos ? 0 : repo.rfind('/') + 1);
+    for (char& c : tail) {
+        if (c == '-' || c == '_') c = ' ';
+    }
+    return tail;
+}
+
+}  // namespace
+
+std::vector<GalleryModel> gallery_parse_search(const std::string& json_text) {
+    std::vector<GalleryModel> out;
+    if (json_text.empty()) return out;
+    json::Value root;
+    try {
+        root = json::parse(json_text);
+    } catch (const std::exception&) {
+        return out;
+    }
+    if (!root.is_array()) return out;
+    for (const json::Value& item : root.array) {
+        const json::Value* id = item.find("id");
+        const json::Value* model_id = item.find("modelId");
+        const std::string repo = id != nullptr && id->is_string() ? id->str()
+                                : (model_id != nullptr && model_id->is_string() ? model_id->str() : std::string());
+        if (repo.find('/') == std::string::npos) continue;
+        GalleryModel g;
+        g.repo = repo;
+        g.name = pretty_name(repo);
+        g.source = "hub";
+        g.id = "hub-" + std::to_string(fnv1a(repo) % 100000000ull);
+        if (const json::Value* v = item.find("downloads"); v != nullptr) g.downloads = static_cast<long long>(v->num_or(0));
+        if (const json::Value* v = item.find("likes"); v != nullptr) g.likes = static_cast<long long>(v->num_or(0));
+        if (const json::Value* v = item.find("gated"); v != nullptr) g.gated = v->bool_or(false);
+        std::string arch;
+        if (const json::Value* v = item.find("tags"); v != nullptr && v->is_array()) {
+            for (const json::Value& tag : v->array) {
+                if (!tag.is_string()) continue;
+                const std::string text = tag.str();
+                if (text.rfind("license:", 0) == 0 && g.license.empty()) g.license = text.substr(8);
+                if (arch.empty() && arch_supported(text)) arch = text;
+                if (text == "text-generation" || text == "safetensors" || text.rfind("license:", 0) == 0) continue;
+                if (g.tags.size() < 6) g.tags.push_back(text);
+            }
+        }
+        g.arch = arch;
+        g.runnable = !arch.empty();
+        g.notes = g.runnable ? "converts to .vic on this machine" : "architecture not supported yet";
+        out.push_back(std::move(g));
+    }
+    return out;
+}
+
+std::vector<GalleryModel> gallery_search(const std::string& query, int limit, std::string* error) {
+    if (limit <= 0) limit = 30;
+    if (limit > 100) limit = 100;
+    std::string url = gallery_api_base() + "/models?filter=text-generation&sort=downloads&direction=-1&limit=" +
+                      std::to_string(limit);
+    if (!query.empty()) url += "&search=" + url_encode(query);
+    static int counter = 0;
+    const std::string tmp = (fs::temp_directory_path() / ("vic-hub-search-" + std::to_string(++counter) + ".json")).string();
+    const char* token_env = std::getenv("HF_TOKEN");
+    const CurlResult result = run_curl(url, tmp, 8 << 20, 20, token_env != nullptr ? token_env : std::string());
+    if (result.status != 0) {
+        if (error != nullptr) *error = "cannot reach the Hugging Face API: " + result.error;
+        return {};
+    }
+    const std::string text = read_text(tmp);
+    std::error_code ec;
+    fs::remove(tmp, ec);
+    std::vector<GalleryModel> out = gallery_parse_search(text);
+    if (out.empty() && error != nullptr) *error = "the hub returned no usable models for that search";
+    return out;
 }
 
 std::vector<GalleryModel> gallery_models() {
