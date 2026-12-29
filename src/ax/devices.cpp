@@ -4,12 +4,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <sstream>
+#include <vector>
 
 #include "ax/ax.hpp"
 #include "plat.hpp"
@@ -194,6 +196,16 @@ bool BlasApi::load() {
         {"/System/Library/Frameworks/Accelerate.framework/Accelerate", "Accelerate"},
         {"libAccelerate.so", "Accelerate"},
     };
+    // Vendor BLAS sizes its pool from the host's CPU count, not from what this
+    // process may use: in a two-core container OpenBLAS starts four spinning
+    // threads, exhausts the cfs quota and turns 60 us GEMVs into 1-4 ms ones
+    // (29 tok/s instead of 337 on the f16 demo). Every library here reads its
+    // thread count from the environment when it initialises, so set that first,
+    // leaving anything the user chose alone.
+    for (const char* var : {"OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS",
+                            "VECLIB_MAXIMUM_THREADS"}) {
+        if (std::getenv(var) == nullptr) plat::set_env(var, std::to_string(threads()));
+    }
     // A shim can be injected explicitly, which is how the tests drive this path
     // on a machine without a vendor BLAS.
     if (const char* override_path = std::getenv("VIC_BLAS_LIB"); override_path != nullptr && *override_path != '\0') {
@@ -216,6 +228,12 @@ bool BlasApi::load() {
         plat::close_library(lib);
         *this = BlasApi{};
         return false;
+    }
+    // Belt and braces for a library that was already loaded by someone else.
+    if (void* setter = plat::library_symbol(lib, "openblas_set_num_threads64_"); setter != nullptr) {
+        reinterpret_cast<void (*)(long long)>(setter)(static_cast<long long>(threads()));
+    } else if (void* setter = plat::library_symbol(lib, "openblas_set_num_threads"); setter != nullptr) {
+        reinterpret_cast<void (*)(int)>(setter)(threads());
     }
     return true;
 }
@@ -829,6 +847,65 @@ const Device* find_device(const std::string& name) {
     return nullptr;
 }
 
+// A device that computes the right answer is not automatically the faster
+// choice: cblas on the CPU is twenty times slower per decode GEMV (thread pool
+// overhead per call) even where its SGEMM wins, and a GPU that wins at 8 tokens
+// can lose at 1. `auto` therefore times both shapes a model actually issues -
+// one 512x512 GEMV and one 512x512x8 GEMM - and switches only when the device
+// wins both by 10%.
+template <typename Fn>
+double time_ms(Fn fn) {
+    const auto t0 = std::chrono::steady_clock::now();
+    int reps = 0;
+    do {
+        fn();
+        ++reps;
+    } while (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() < 20.0 &&
+             reps < 2000);
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
+}
+
+bool faster_than_cpu(Active& a) {
+    constexpr int kOut = 512, kIn = 512, kTokens = 8;
+    std::vector<float> w(static_cast<std::size_t>(kOut) * kIn), x(static_cast<std::size_t>(kIn) * kTokens),
+        y(static_cast<std::size_t>(kOut) * kTokens);
+    std::uint32_t seed = 777;
+    for (auto& v : w) {
+        seed = seed * 1664525u + 1013904223u;
+        v = float((seed >> 8) & 0xFFFF) / 32768.0f - 1.0f;
+    }
+    for (auto& v : x) {
+        seed = seed * 1664525u + 1013904223u;
+        v = float((seed >> 8) & 0xFFFF) / 32768.0f - 1.0f;
+    }
+    const Kernels& k = kernels();
+
+    // Decode: one token, one GEMV per matmul.
+    if (!run_gemv(a, w.data(), x.data(), y.data(), kOut, kIn)) return false;
+    const double gemv_device = time_ms([&] { run_gemv(a, w.data(), x.data(), y.data(), kOut, kIn); });
+    const auto cpu_gemv = [&] {
+        if (k.gemv_f32 != nullptr) k.gemv_f32(w.data(), x.data(), y.data(), kOut, kIn);
+        else scalar_kernels().gemv_f32(w.data(), x.data(), y.data(), kOut, kIn);
+    };
+    cpu_gemv();
+    const double gemv_cpu = time_ms(cpu_gemv);
+
+    // Prefill: a batch big enough to amortise a launch or a transfer.
+    if (!run_gemm(a, w.data(), x.data(), y.data(), kOut, kIn, kTokens, kOut)) return false;
+    const double gemm_device =
+        time_ms([&] { run_gemm(a, w.data(), x.data(), y.data(), kOut, kIn, kTokens, kOut); });
+    const auto cpu_gemm = [&] {
+        if (k.gemm_f32_blocked != nullptr) k.gemm_f32_blocked(w.data(), x.data(), y.data(), kOut, kIn, kTokens, kOut);
+        else if (k.gemm_f32 != nullptr) k.gemm_f32(w.data(), x.data(), y.data(), kOut, kIn, kTokens, kOut);
+        else scalar_kernels().gemm_f32(w.data(), x.data(), y.data(), kOut, kIn, kTokens, kOut);
+    };
+    cpu_gemm();
+    const double gemm_cpu = time_ms(cpu_gemm);
+
+    if (!(gemv_device > 0.0 && gemv_cpu > 0.0 && gemm_device > 0.0 && gemm_cpu > 0.0)) return false;
+    return gemv_cpu >= gemv_device * 1.1 && gemm_cpu >= gemm_device * 1.1;
+}
+
 bool select_device(const std::string& name) {
     std::lock_guard<std::recursive_mutex> lock(big_lock());
     if (!registry().probed) probe_all();
@@ -841,15 +918,18 @@ bool select_device(const std::string& name) {
         return true;
     }
     if (name == "auto") {
-        // First device with kernels: BLAS is always available when present, so
-        // that is the honest default; GPUs only win when their BLAS is there.
+        // Only real accelerators are candidates. A CPU cblas is not one, and
+        // loading it is not free: OpenBLAS leaves a spinning thread pool behind
+        // even after dlclose, which costs this process 20x throughput on the
+        // kernels it was meant to speed up (measured, see docs/PERF.md). `auto`
+        // never touches it; `--device blas` is there for people who want it.
         for (const Device& device : registry().list) {
-            if (device.compute && device.kind != DeviceKind::Cpu) {
-                if (device.kind == DeviceKind::Blas || device.kind == DeviceKind::Cuda ||
-                    device.kind == DeviceKind::Rocm) {
-                    return select_device(device_kind_name(device.kind));
-                }
-            }
+            if (!device.compute || device.kind == DeviceKind::Cpu) continue;
+            if (device.kind != DeviceKind::Cuda && device.kind != DeviceKind::Rocm) continue;
+            const std::string kind = device_kind_name(device.kind);
+            if (!select_device(kind)) continue;
+            if (faster_than_cpu(active())) return true;
+            deactivate_locked(active());
         }
         return select_device("cpu");
     }

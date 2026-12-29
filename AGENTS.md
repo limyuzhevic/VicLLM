@@ -105,6 +105,12 @@ determinism, context overflow.
   `linear`, `llama3`, `yarn`, `dynamic`; anything else is an error. New variants
   go into `build_rope_table` in `model.cpp` and need a case in
   `test_rope_scaling`.
+* **A CPU cblas is never auto-selected, and is thread-pinned**: `--device auto`
+  considers CUDA and ROCm only, each after `faster_than_cpu` times a 512x512
+  GEMV and a 512x512x8 GEMM (both must win by 10%). Loading a vendor BLAS also
+  sets `OPENBLAS_NUM_THREADS` / `MKL_NUM_THREADS` / `BLIS_NUM_THREADS` /
+  `VECLIB_MAXIMUM_THREADS` from `threads()` first, because a host-sized pool on
+  a container quota costs 20x on our own kernels (29 vs 937 tok/s, measured).
 * **A GPU backend must be faster, not just correct**: `accept_backend` in
   `ax_gpu.cpp` runs the self-test *and* times one 512x2048 q8 GEMV against the
   selected CPU kernel, refusing anything under 1.1x. Without that gate a CPU

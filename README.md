@@ -207,6 +207,15 @@ gpu       : opencl - slower than the cpu kernels: 0.18x the cpu gemv (0.442 ms v
 `VIC_AX_GPU=1` forces a provider on (driver bring-up, or `VIC_AX_GPU=1
 ./build/tests gpu` to validate one), `VIC_AX_GPU=0` turns it off.
 
+`--device auto` only considers CUDA and ROCm, and only after timing them: a
+correct device that is slower than the compiled kernels is not selected (one
+512x512 GEMV and one 512x512x8 GEMM must both win by 10%). A CPU cblas is never
+a candidate - loading one is not free either, so the runtime pins
+`OPENBLAS_NUM_THREADS` and friends to its own thread count before the library
+loads; without that, OpenBLAS's host-sized thread pool costs a container 20x
+throughput on the kernels it was meant to speed up. `--device blas` still works
+if you ask for it. Numbers: [docs/PERF.md](docs/PERF.md).
+
 There is **no CUDA, ROCm, Vulkan, SYCL or DirectML backend**. `--device cuda`,
 `--device rocm`, `--device vulkan`, `--device opencl` and `--device metal` are
 matched against the providers that are actually compiled into the binary; asking

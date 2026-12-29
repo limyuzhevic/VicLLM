@@ -2393,6 +2393,7 @@ void test_devices() {
 
     // A provider that cannot be loaded must be refused and leave the CPU tier
     // selected, whatever real BLAS this machine happens to have.
+    const std::string shim = "build/blas_probe.so";
     plat::set_env("VIC_BLAS_LIB", "/nonexistent/libvic-nope.so");
     if (std::getenv("VIC_BLAS_LIB") != nullptr) {
         ax::clear_device();
@@ -2400,6 +2401,9 @@ void test_devices() {
         CHECK(ax::active_device() == nullptr);
         plat::unset_env("VIC_BLAS_LIB");
     }
+    // Put the shim back: without it this machine has no cblas at all and the
+    // offload path below would be skipped on every CI run.
+    if (fs::exists(shim)) plat::set_env("VIC_BLAS_LIB", shim);
 
     // The shim built by the Makefile has no such problem: it becomes the active
     // device and produces the same numbers as the scalar kernels.

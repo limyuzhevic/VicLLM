@@ -140,6 +140,34 @@ gpu : opencl - slower than the cpu kernels: 0.18x the cpu gemv (0.442 ms vs 0.08
 OpenCL and a slow driver benchmarks exactly like the CPU build (2122 vs 2115
 tok/s prefill on the q8 demo) and produces bit-identical logits.
 
+### A CPU cblas is not an accelerator
+
+`--device blas` (and the `cuda` / `rocm` paths behind it) offloads fp32 matmuls
+through cblas. Two things came out of running it against OpenBLAS 0.3.29 here:
+
+*Loading it is not free.* The library sizes its pool from the host's CPU count,
+not from the container's quota: four spinning threads on a two-core cfs budget
+turned 60 us GEMVs into 1-4 ms ones. On the f16 demo that is **29 tok/s, against
+937 for the built-in kernels** - and the damage outlived `dlclose`, so even
+`--device auto` (which then tried BLAS) lost 20x. The fix is to set
+`OPENBLAS_NUM_THREADS` / `MKL_NUM_THREADS` / `BLIS_NUM_THREADS` /
+`VECLIB_MAXIMUM_THREADS` from `threads()` before the library loads, and call
+`openblas_set_num_threads` afterwards. Same command after the fix: **342 tok/s**.
+
+*It is still slower than the compiled kernels*, on both shapes:
+
+| f16 demo, 128-token prompt, 64 generated | prefill tok/s | decode tok/s |
+|------------------------------------------|--------------:|-------------:|
+| CPU kernels (avx512-vnni)                | 2290 | 840-877 |
+| `--device blas` (OpenBLAS, pinned)       | 1233-3302 | 306-349 |
+
+Prefill through cblas is a coin flip (it wins the GEMM, loses the transfer of
+control and the small-matrix overhead), decode loses 2.5x. So `auto` no longer
+considers a CPU cblas at all: it is only a candidate if the user names it, and
+`auto` reserves itself for CUDA and ROCm, where the same timing check
+(`faster_than_cpu`: one 512x512 GEMV *and* one 512x512x8 GEMM, both 10% faster)
+decides.
+
 ## Correctness of the CPU changes
 
 - `vic-ax wide/blocked prefill kernels` checks `gemv_f16` and `gemm_f16` against
