@@ -396,6 +396,15 @@ these change materially.
   broken invariant (it cost a debugging session: causality "failed" only
   because the reference pass had already run under int8). Set the precision
   once - `VIC_AX_PRECISION=fp32 ./build/tests` - if a whole group needs it.
+* GGUF import has three failure modes that all look like "the model talks
+  gibberish" and none of them raise: (1) a metadata value is not 4 bytes wide
+  (`BOOL`, `UINT8`, `UINT16`, `INT8`, `INT16`), which desynchronises the stream;
+  (2) a block struct's field order is wrong (ggml puts `qh` *before* `qs` in
+  `Q5_0`/`Q5_1`, and `Q6_K` scales are read at +0/+2/+4/+6 per 32 values);
+  (3) llama.cpp's converter permutes the q/k rows for llama-family arches
+  (`undo_permute`), and the runtime needs them back in HF order. `tests/tests.cpp`
+  pins all three against reference bytes from llama.cpp - check the text, not
+  just the parse, when touching `src/gguf.*`.
 * Error taxonomy: `NotAVicModelError`, `UnsupportedModelError`,
   `CorruptModelError`, `RuntimeLockError`, base `VicError`. CLI exit codes:
   2 not-a-vic, 3 runtime lock, 4 unsupported, 5 corrupt, 1 other.

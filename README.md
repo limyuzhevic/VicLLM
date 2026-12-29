@@ -64,6 +64,13 @@ GGUF quantisation is read directly: `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`,
 than half-converted, and a sentencepiece GGUF needs the model's
 `tokenizer.json` beside it.
 
+`.vic` stores q4/q8/f16, not the llama.cpp K-quant blocks, so converting an
+already-quantised `.gguf` re-encodes every weight: a Q4_K_M file comes out about
+1.4x larger at the default q8. `vic convert` prints the source scheme and the
+growth when that happens; `--quant q4` keeps it near the source size. The
+reader also undoes the q/k row permutation llama.cpp's converter applies for
+llama-family models, so the `.vic` holds HF-order projections.
+
 ```bash
 ./build/vic convert .models/smollm -o smollm-135m-q8.vic            # default q8
 ./build/vic convert .models/smollm -o smollm-135m-q4.vic --quant q4  # ~3x smaller

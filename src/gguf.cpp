@@ -38,6 +38,17 @@ class Cursor {
     void need(std::uint64_t n) const {
         if (pos_ + n > size_) throw CorruptModelError("GGUF file ends in the middle of its header");
     }
+    std::uint8_t u8() {
+        need(1);
+        return base_[pos_++];
+    }
+    std::uint16_t u16() {
+        need(2);
+        std::uint16_t v = 0;
+        std::memcpy(&v, base_ + pos_, 2);
+        pos_ += 2;
+        return v;
+    }
     std::uint32_t u32() {
         need(4);
         std::uint32_t v = 0;
@@ -71,10 +82,10 @@ class Cursor {
 json::Value read_value(Cursor& c, MetaType type, int depth) {
     if (depth > 4) throw CorruptModelError("GGUF metadata is nested too deeply");
     switch (type) {
-        case MetaType::Uint8: return json::Value::number_of(c.u32() & 0xFF);
-        case MetaType::Int8: return json::Value::number_of(static_cast<std::int8_t>(c.u32() & 0xFF));
-        case MetaType::Uint16: return json::Value::number_of(c.u32() & 0xFFFF);
-        case MetaType::Int16: return json::Value::number_of(static_cast<std::int16_t>(c.u32() & 0xFFFF));
+        case MetaType::Uint8: return json::Value::number_of(c.u8());
+        case MetaType::Int8: return json::Value::number_of(static_cast<std::int8_t>(c.u8()));
+        case MetaType::Uint16: return json::Value::number_of(c.u16());
+        case MetaType::Int16: return json::Value::number_of(static_cast<std::int16_t>(c.u16()));
         case MetaType::Uint32: return json::Value::number_of(c.u32());
         case MetaType::Int32: return json::Value::number_of(static_cast<std::int32_t>(c.u32()));
         case MetaType::Float32: {
@@ -83,7 +94,7 @@ json::Value read_value(Cursor& c, MetaType type, int depth) {
             std::memcpy(&f, &bits, 4);
             return json::Value::number_of(f);
         }
-        case MetaType::Bool: return json::Value::boolean_of(c.u32() != 0);
+        case MetaType::Bool: return json::Value::boolean_of(c.u8() != 0);
         case MetaType::String: return json::Value::string_of(c.str());
         case MetaType::Uint64: return json::Value::number_of(static_cast<double>(c.u64()));
         case MetaType::Int64: return json::Value::number_of(static_cast<double>(c.i64()));
@@ -186,9 +197,10 @@ void dequant_q4_1(const std::uint8_t* src, std::size_t n, float* out) {
 void dequant_q5_0(const std::uint8_t* src, std::size_t n, float* out) {
     for (std::size_t b = 0; b < n / 32; ++b) {
         const float d = half_at(src + b * 22);
-        const std::uint8_t* qs = src + b * 22 + 2;
+        // ggml keeps the 5th bits before the nibbles: d, qh[4], qs[16].
         std::uint32_t high = 0;
-        std::memcpy(&high, qs + 16, 4);
+        std::memcpy(&high, src + b * 22 + 2, 4);
+        const std::uint8_t* qs = src + b * 22 + 6;
         for (int j = 0; j < 16; ++j) {
             const int x0 = (qs[j] & 0x0F) | (static_cast<int>((high >> j) & 1) << 4);
             const int x1 = (qs[j] >> 4) | (static_cast<int>((high >> (j + 16)) & 1) << 4);
@@ -202,9 +214,10 @@ void dequant_q5_1(const std::uint8_t* src, std::size_t n, float* out) {
     for (std::size_t b = 0; b < n / 32; ++b) {
         const float d = half_at(src + b * 24);
         const float m = half_at(src + b * 24 + 2);
-        const std::uint8_t* qs = src + b * 24 + 4;
+        // d, m, qh[4], qs[16].
         std::uint32_t high = 0;
-        std::memcpy(&high, qs + 16, 4);
+        std::memcpy(&high, src + b * 24 + 4, 4);
+        const std::uint8_t* qs = src + b * 24 + 8;
         for (int j = 0; j < 16; ++j) {
             const int x0 = (qs[j] & 0x0F) | (static_cast<int>((high >> j) & 1) << 4);
             const int x1 = (qs[j] >> 4) | (static_cast<int>((high >> (j + 16)) & 1) << 4);
@@ -365,8 +378,8 @@ void dequant_q6_k(const std::uint8_t* src, std::size_t n, float* out) {
                 const int q4 = static_cast<std::int8_t>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
                 y[l] = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
                 y[l + 32] = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
-                y[l + 64] = d * static_cast<float>(sc[is + 1]) * static_cast<float>(q3);
-                y[l + 96] = d * static_cast<float>(sc[is + 3]) * static_cast<float>(q4);
+                y[l + 64] = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+                y[l + 96] = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
             }
             y += 128;
             ql += 64;
@@ -577,7 +590,59 @@ std::uint64_t GgufFile::meta_uint(const std::string& key, std::uint64_t fallback
 std::vector<float> GgufFile::get_f32(const GgufTensor& t) const {
     std::vector<float> out(static_cast<std::size_t>(t.elems()));
     ggml_dequantize(t.type, map_ + data_begin_ + t.offset, out.size(), out.data());
+    unpermute_qk(t, out);
     return out;
+}
+
+// llama.cpp's converter rewrites the q/k rows of a LLaMA-family checkpoint into
+// its interleaved-rope order (convert_hf_to_gguf.py: `undo_permute`): rows are
+// regrouped as [head][0..d/2)[d/2..d) per head_dim, so the runtime's half-split
+// RoPE pairs land next to each other in memory. This converter keeps the HF
+// layout, so the permutation has to be undone or every attention score is
+// computed from the wrong projection rows.
+namespace {
+bool arch_permutes_qk(const std::string& arch) {
+    return arch == "llama" || arch == "granite" || arch == "llada" || arch == "nanbeige";
+}
+}  // namespace
+
+void GgufFile::unpermute_qk(const GgufTensor& t, std::vector<float>& data) const {
+    const std::size_t dot = t.name.rfind('.');
+    if (dot == std::string::npos) return;
+    const std::string leaf = t.name.substr(dot + 1);
+    const std::string field = t.name.substr(0, dot);
+    const bool is_q = field.size() >= 6 && field.compare(field.size() - 6, 6, "attn_q") == 0;
+    const bool is_k = field.size() >= 6 && field.compare(field.size() - 6, 6, "attn_k") == 0;
+    if (!is_q && !is_k) return;
+    if (leaf != "weight" && leaf != "bias") return;
+
+    const std::string arch = meta_string("general.architecture");
+    if (!arch_permutes_qk(arch)) return;
+
+    std::uint64_t heads = meta_uint(arch + ".attention.head_count", 0);
+    if (!is_q) heads = meta_uint(arch + ".attention.head_count_kv", heads);
+    if (heads == 0) return;
+
+    if (t.shape.empty()) return;
+    const std::uint64_t rows = t.shape[0];
+    if (rows == 0 || rows % heads != 0) return;
+    const std::uint64_t cols = t.elems() / rows;
+    const std::uint64_t head_dim = rows / heads;
+    if (head_dim % 2 != 0) return;
+
+    // Inverse of permute(): row h*head_dim + i*(head_dim/2) + j in HF order is
+    // row h*head_dim + 2*j + i in the file.
+    std::vector<float> swapped(data.size());
+    for (std::uint64_t h = 0; h < heads; ++h) {
+        for (std::uint64_t i = 0; i < 2; ++i) {
+            for (std::uint64_t j = 0; j < head_dim / 2; ++j) {
+                const std::uint64_t dst = (h * head_dim + i * (head_dim / 2) + j) * cols;
+                const std::uint64_t src = (h * head_dim + 2 * j + i) * cols;
+                std::memcpy(swapped.data() + dst, data.data() + src, cols * sizeof(float));
+            }
+        }
+    }
+    data.swap(swapped);
 }
 
 void ggml_dequantize(std::uint32_t type, const std::uint8_t* src, std::size_t n, float* out) {

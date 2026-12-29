@@ -67,11 +67,15 @@ class GgufFile {
     std::uint64_t meta_uint(const std::string& key, std::uint64_t fallback = 0) const;
     const json::Value* meta(const std::string& key) const;
 
+    // Dequantised values in HF order: the q/k row permutation llama.cpp's
+    // converter applies is undone here.
     std::vector<float> get_f32(const GgufTensor& t) const;
 
     std::uint32_t version() const { return version_; }
 
  private:
+    void unpermute_qk(const GgufTensor& t, std::vector<float>& data) const;
+
     std::string path_;
     int fd_ = -1;
     const std::uint8_t* map_ = nullptr;

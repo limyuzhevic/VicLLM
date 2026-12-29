@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iomanip>
 #include <map>
 #include <random>
 #include <sstream>
@@ -163,6 +164,41 @@ int kv_heads_of(const json::Value& config) {
     return config.find("num_attention_heads") != nullptr
                ? static_cast<int>(config.find("num_attention_heads")->number)
                : 1;
+}
+
+// Roughly what a .vic scheme costs per weight, so a GGUF that is already
+// smaller than the target can be called out before a 100 MiB file becomes 240.
+double scheme_bits(const std::string& scheme) {
+    if (scheme == "q4") return 4.5;
+    if (scheme == "q8") return 8.5;
+    if (scheme == "f16" || scheme == "bf16") return 16.0;
+    if (scheme == "f32") return 32.0;
+    return 0.0;
+}
+
+// Names the scheme a llama.cpp file was quantised with (Q4_K_M and friends) and
+// how many bits per weight it actually costs, by weight of element count.
+void describe_gguf_quant(const GgufFile& file, std::string* label, double* bits) {
+    std::map<std::uint32_t, std::uint64_t> elems;
+    std::uint64_t total_elems = 0;
+    std::uint64_t total_bytes = 0;
+    for (const GgufTensor& t : file.tensors()) {
+        elems[t.type] += t.elems();
+        total_elems += t.elems();
+        total_bytes += t.nbytes();
+    }
+    if (total_elems == 0) return;
+    std::uint32_t dominant = 0;
+    std::uint64_t best = 0;
+    for (const auto& kv : elems) {
+        if (kv.second > best) {
+            best = kv.second;
+            dominant = kv.first;
+        }
+    }
+    *label = ggml_type_name(dominant);
+    if (best * 10 < total_elems * 9) *label = "mixed (mostly " + *label + ")";
+    *bits = 8.0 * static_cast<double>(total_bytes) / static_cast<double>(total_elems);
 }
 
 std::string matrix_scheme(int cols, const ConvertOptions& options) {
@@ -509,6 +545,20 @@ ConvertStats convert_gguf(const std::string& gguf_path, const std::string& out_p
         tokenizer_header = tokenizer.to_header_value();
         const std::string tmpl = gguf->meta_string("tokenizer.chat_template");
         if (!tmpl.empty()) tokenizer_header.set("chat_template", json::Value::string_of(tmpl));
+    }
+
+    // The .vic format stores q8/q4/f16, so a K-quantised source is re-encoded
+    // and the file grows. Say so instead of letting the size jump silently.
+    std::string source_quant;
+    double source_bits = 0.0;
+    describe_gguf_quant(*gguf, &source_quant, &source_bits);
+    const std::string target_scheme = options.quant;
+    const double target_bits = scheme_bits(target_scheme);
+    if (source_bits > 0.0 && target_bits > source_bits + 0.5) {
+        std::cerr << "vic: this GGUF is " << source_quant << " at " << std::fixed << std::setprecision(2)
+                  << source_bits << " bits/weight. .vic has no K-quant storage, so the weights are written as "
+                  << target_scheme << " and the file grows by about " << std::setprecision(1)
+                  << target_bits / source_bits << "x; pass --quant q4 for the smallest .vic.\n";
     }
 
     std::string name = file.stem().string();
