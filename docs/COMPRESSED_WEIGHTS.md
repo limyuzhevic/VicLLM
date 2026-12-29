@@ -148,6 +148,15 @@ Three ways to close that gap, in order of expected payoff:
 None of the three changes the format's correctness story, so they are tracked
 here rather than guessed at.
 
+A fourth idea was tried and did not land: interleaving several rows in the
+batch-1 DF11 kernel, since each row's Huffman state is a serial chain and one
+row at a time leaves the core waiting on a dependent load. A prototype that
+decoded 4 rows in lockstep measured 2.09 tok/s against 1.14 for one row (1.84x,
+format unchanged), but it disagreed with the reference dot product, so it is
+not in the tree. The direction is sound — the win is real if the desync is
+found — but it needs a bit-exact test before it can ship, and the current
+`gemv_df11_tier` tests would have caught it, which is exactly why they exist.
+
 ## Shared payloads (ALIAS)
 
 Tied embeddings and repeated blocks ship byte-identical tensors. The writer
