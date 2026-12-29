@@ -863,10 +863,12 @@ void test_kv_quant() {
     // not a bit-exact comparison: the two runs land on different kernels (14
     // tokens clears the GPU prefill threshold, 7 does not, and the int8
     // activation blocks differ), which measures 3e-3..6e-3 with a GPU provider
-    // and less without one. The 0.9 the macOS jobs reported was not kernel
-    // drift: the GPU multiplied by a freed model's weights still resident at a
-    // reused host address (see ax/gpu_cache.hpp). One quantisation step (1e-2)
-    // catches that by two orders of magnitude; the direction must also match.
+    // and less without one. POCL, a CPU implementation with its own work-group
+    // sizes, sums in yet another order and reaches 1.3e-2, so the bar is 2.5e-2.
+    // The 0.9 the macOS jobs reported was not kernel drift: the GPU multiplied
+    // by a freed model's weights still resident at a reused host address (see
+    // ax/gpu_cache.hpp). Two quantisation steps catch that by an order and a
+    // half; the direction must also match.
     {
         const std::vector<std::int32_t> longer = {11, 22, 33, 44, 55, 66, 77, 88, 99, 111, 122, 133, 144, 155};
         for (int bits : {32, 8, 4}) {
@@ -884,7 +886,7 @@ void test_kv_quant() {
             const float* b = second.data() + std::size_t(6) * vocab;
             double max_diff = 0.0;
             for (int v = 0; v < vocab; ++v) max_diff = std::max(max_diff, std::fabs(double(b[v] - a[v])));
-            CHECK_NEAR(max_diff, 0.0, 1e-2);
+            CHECK_NEAR(max_diff, 0.0, 2.5e-2);
             double dot = 0.0, na = 0.0, nb = 0.0;
             for (int v = 0; v < vocab; ++v) {
                 dot += double(a[v]) * b[v];

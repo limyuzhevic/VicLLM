@@ -186,8 +186,9 @@ decides.
 - `architectures` runs a 6-token prefill through mixtral and qwen3_moe and
   compares it with decoding the same six tokens one at a time: the grouped path
   must agree to `1e-3`.
-- Full suite: 9844/9844 checks on x86, 4109/4109 under `qemu-aarch64-static`
-  (NEON).
+- Full suite: 9852/9852 checks on x86, 4109/4109 under `qemu-aarch64-static`
+  (NEON), and 9909/9909 with `AX_GPU=1` under POCL (whose accumulation order
+  needs a 2.5e-2 bar on the chunked-vs-single-pass kv comparison, not 1e-2).
 
 ## Where the remaining time goes
 
