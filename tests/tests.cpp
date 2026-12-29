@@ -228,6 +228,40 @@ void test_container_roundtrip() {
     CHECK(model->header().find("stats") != nullptr);
     CHECK(model->param_count() == f32.size() + 8 * 32);
     std::filesystem::remove(path);
+
+    // Identical payloads (tied embeddings) are stored once and read back as two
+    // tensors pointing at the same bytes.
+    const std::string tied = temp_path("vic_tied.vic");
+    const std::string plain = temp_path("vic_untied.vic");
+    std::vector<float> big(64 * 32);
+    for (std::size_t i = 0; i < big.size(); ++i) big[i] = static_cast<float>((i * 37) % 101) * 0.125f;
+    for (const std::string& target : {tied, plain}) {
+        VicWriter writer(target, base_header());
+        writer.add(quantize_tensor("model.embed_tokens.weight", big.data(), {64, 32}, 2, "f16", 32));
+        if (target == tied) {
+            writer.add(quantize_tensor("lm_head.weight", big.data(), {64, 32}, 2, "f16", 32));
+        } else {
+            std::vector<float> other = big;
+            other[0] += 1.0f;
+            writer.add(quantize_tensor("lm_head.weight", other.data(), {64, 32}, 2, "f16", 32));
+        }
+        writer.finish();
+    }
+    const std::uint64_t tied_bytes = std::filesystem::file_size(tied);
+    const std::uint64_t plain_bytes = std::filesystem::file_size(plain);
+    CHECK(tied_bytes + big.size() * 2 <= plain_bytes);
+    auto tied_model = VicModel::open(tied);
+    CHECK(tied_model->tensors().size() == 2);
+    CHECK(tied_model->tensors()[0].offset == tied_model->tensors()[1].offset);
+    CHECK(tied_model->tensors()[1].aliased);
+    CHECK(tied_model->tensors()[1].dtype == DType::F16);
+    CHECK(tied_model->tensors()[1].shape[0] == 64);
+    CHECK(tied_model->param_count() == 2 * big.size());
+    const std::vector<float> a = tied_model->tensor_f32("model.embed_tokens.weight");
+    const std::vector<float> b = tied_model->tensor_f32("lm_head.weight");
+    CHECK(a == b);
+    std::filesystem::remove(tied);
+    std::filesystem::remove(plain);
 }
 
 void test_runtime_lock() {
@@ -1679,7 +1713,10 @@ void test_studio() {
     CHECK(index.body.find("Liquid Glass") == std::string::npos);  // style lives in the CSS
     const HttpReply css = http_call(port, "GET", "/app.css");
     CHECK(css.status == 200);
-    CHECK(css.body.find("backdrop-filter") != std::string::npos);
+    // Paper, not glass: no blur, no translucency, no hue.
+    CHECK(css.body.find("backdrop-filter") == std::string::npos);
+    CHECK(css.body.find("blur(") == std::string::npos);
+    CHECK(css.body.find(".face") != std::string::npos);
     const HttpReply js = http_call(port, "GET", "/app.js");
     CHECK(js.status == 200);
     CHECK(js.body.find("/api/chat") != std::string::npos);
@@ -2194,6 +2231,8 @@ void test_studio() {
         {"web/index.html", ui_index_html()},
         {"web/app.css", ui_app_css()},
         {"web/app.js", ui_app_js()},
+        {"web/crew.js", ui_crew_js()},
+        {"web/gallery.js", ui_gallery_js()},
         {"web/logo.svg", ui_logo_svg()},
     };
     for (const auto& pair : pairs) {

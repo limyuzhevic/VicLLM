@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -63,7 +64,19 @@ class RuntimeLockError : public VicError {
 // ---------------------------------------------------------------- codec
 // Storage schemes. BF16 is a plain bf16 image; BF16X and DF11 are the two
 // lossless re-encodings from compress.hpp (11.5 and ~11 bits per weight).
-enum class DType : std::uint8_t { F32 = 0, F16 = 1, Q8 = 2, Q4 = 3, BF16 = 4, BF16X = 5, DF11 = 6 };
+// ALIAS is never seen after the directory is read: it marks an entry whose
+// payload is byte-identical to an earlier tensor (tied embeddings, duplicated
+// layers) and is resolved into a second pointer at the same bytes.
+enum class DType : std::uint8_t {
+    F32 = 0,
+    F16 = 1,
+    Q8 = 2,
+    Q4 = 3,
+    BF16 = 4,
+    BF16X = 5,
+    DF11 = 6,
+    ALIAS = 7
+};
 
 // True for the schemes whose weights decode to bf16 and use the codec kernels.
 inline bool is_bf16_family(DType d) {
@@ -83,6 +96,7 @@ struct TensorEntry {
     std::uint64_t nbytes = 0;  // packed weights + scales
     std::uint32_t crc = 0;
     std::uint32_t scale_nbytes = 0;
+    bool aliased = false;  // payload shared with an earlier tensor
 
     std::uint64_t n_elements() const;
     std::uint64_t data_nbytes() const { return nbytes - scale_nbytes; }
@@ -199,6 +213,7 @@ class VicWriter {
     std::uint64_t data_offset_ = 0;
     std::uint64_t cursor_ = 0;
     std::vector<TensorEntry> entries_;
+    std::map<std::string, std::size_t> seen_;  // content key -> first entry
     bool finished_ = false;
 };
 

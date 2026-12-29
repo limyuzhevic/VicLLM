@@ -40,10 +40,12 @@ function crewTurn(message) {
   node.className = 'turn crew-turn';
   const who = message.role === 'user' ? { name: 'you', emoji: '', color: '' } : message;
   const agent = message.agent ? crewAgent(message.agent) : null;
-  const color = '#0b0b0c';
   const tool = message.role === 'tool';
+  const face = who.name === 'you'
+    ? '<span class="face-you">you</span>'
+    : agentFace(agent ? faceSeed(agent) : faceSeed(who), 30);
   node.innerHTML = `
-    <div class="avatar" style="--accent:${esc(color)}">${esc(who.emoji || '🙂')}</div>
+    <div class="avatar">${face}</div>
     <div class="bubble${tool ? ' tool' : ''}">
       <div class="turn-head">
         <span class="who">${esc(who.name || 'agent')}</span>
@@ -80,7 +82,7 @@ function crewRenderList() {
     card.className = `crew-card${crew.room === agent.id ? ' is-active' : ''}${agent.enabled ? '' : ' is-off'}`;
     card.style.setProperty('--accent', '#0b0b0c');
     card.innerHTML = `
-      <span class="crew-emoji">${esc(agent.emoji)}</span>
+      <span class="crew-face">${agentFace(faceSeed(agent), 38)}</span>
       <span class="crew-body">
         <span class="crew-name">${esc(agent.name)}</span>
         <span class="crew-tag">${esc(agent.tagline || 'no tagline')}</span>
@@ -111,14 +113,14 @@ function crewSetRoom(room) {
   const agent = crewAgent(room);
   if (agent) {
     dm.hidden = false;
-    dm.innerHTML = `<span class="room-emoji">${esc(agent.emoji)}</span> ${esc(agent.name)}`;
+    dm.innerHTML = `<span class="room-emoji">${agentFace(faceSeed(agent), 20)}</span> ${esc(agent.name)}`;
     dm.style.setProperty('--accent', '#0b0b0c');
     crewEls.note().innerHTML = agent.perms.container
       ? `Direct line. ${esc(agent.name)} can run commands in its own container${
           agent.perms.approval ? ' — you approve each one' : ''
         }. Workspace: <code>${esc(agent.workspace || '')}</code>`
       : `Direct line. ${esc(agent.name)} has no container; it can still write in its own workspace.`;
-    crewEls.who().textContent = `${agent.emoji} ${agent.name}`;
+    crewEls.who().innerHTML = `${agentFace(faceSeed(agent), 18)} <span>${esc(agent.name)}</span>`;
     crewEls.input().placeholder = `Message ${agent.name}…`;
     crewEls.shell().hidden = !agent.perms.container;
     crewEls.shellCmd().placeholder = `run in ${agent.name}'s container…`;
@@ -126,7 +128,7 @@ function crewSetRoom(room) {
     dm.hidden = true;
     crewEls.note().textContent =
       'Mika is the shared room: every agent answers in turn, and they all share one machine.';
-    crewEls.who().textContent = '🫧 Mika';
+    crewEls.who().innerHTML = `${agentFace('mika', 18)} <span>Mika</span>`;
     crewEls.input().placeholder = 'Say something to the crew…';
     crewEls.shell().hidden = true;
   }
@@ -327,7 +329,7 @@ function crewToolCard(agent, command, waiting, reason) {
   card.className = 'tool-card';
   card.innerHTML = `
     <div class="tool-head">
-      <span class="tool-emoji">${esc(agent?.emoji || '🖥️')}</span>
+      <span class="tool-emoji">${agentFace(faceSeed(agent), 18)}</span>
       <span class="tool-title">${esc(agent?.name || 'agent')} wants to run</span>
       <code class="tool-cmd">${esc(command)}</code>
     </div>
@@ -406,7 +408,7 @@ async function crewParallel() {
   try {
     const data = await api('/api/agents/parallel', { method: 'POST', body: { command } });
     const lines = (data.results || [])
-      .map((r) => `${r.emoji} ${r.name}: ${r.ok ? 'ok' : 'failed'}${r.output ? ` — ${r.output.trim().split('\n')[0]}` : r.error ? ` — ${r.error}` : ''}`)
+      .map((r) => `${r.name}: ${r.ok ? 'ok' : 'failed'}${r.output ? ` — ${r.output.trim().split('\n')[0]}` : r.error ? ` — ${r.error}` : ''}`)
       .join('\n');
     window.alert(`Ran on ${data.results.length} machines in parallel:\n\n${lines}`);
   } catch (err) {
@@ -425,7 +427,7 @@ async function crewAudit() {
       row.className = `audit-row ${entry.ok ? 'ok' : 'bad'}`;
       row.innerHTML = `
         <span class="audit-time">${esc((entry.at || '').replace('T', ' ').replace('Z', ''))}</span>
-        <span class="audit-emoji">${esc(agent ? agent.emoji : '🖥️')}</span>
+        <span class="audit-emoji">${agentFace(faceSeed(agent), 18)}</span>
         <span class="audit-agent">${esc(agent ? agent.name : entry.agent)}</span>
         <span class="audit-action">${esc(entry.action)}</span>
         <code class="audit-detail">${esc(entry.detail)}</code>
@@ -440,9 +442,20 @@ async function crewAudit() {
   }
 }
 
+function crewFaceSeed() {
+  const typed = $('#crewEmoji').value.trim();
+  return typed || $('#crewName').value.trim() || 'agent';
+}
+
+function crewFacePreview() {
+  const box = $('#crewFacePreview');
+  if (box) box.innerHTML = agentFace(crewFaceSeed(), 40);
+}
+
 function crewNewAgent() {
   $('#crewName').value = '';
-  $('#crewEmoji').value = '🤖';
+  $('#crewEmoji').value = '';
+  crewFacePreview();
   $('#crewTagline').value = '';
   $('#crewPersona').value = '';
   $('#permContainer').checked = false;
@@ -457,7 +470,7 @@ async function crewCreate(event) {
   event.preventDefault();
   const body = {
     name: $('#crewName').value.trim(),
-    emoji: $('#crewEmoji').value.trim() || '🤖',
+    emoji: $('#crewEmoji').value.trim(),
     tagline: $('#crewTagline').value.trim(),
     persona: $('#crewPersona').value.trim() || `You are ${$('#crewName').value.trim()}. Answer briefly.`,
     perms: {
@@ -472,7 +485,7 @@ async function crewCreate(event) {
   try {
     await api('/api/agents', { method: 'POST', body });
     crewEls.dialog().close();
-    toast(`${body.emoji} ${body.name} joined the crew`);
+    toast(`${body.name} joined the crew`);
     await crewRefresh();
   } catch (err) {
     const box = $('#crewError');
@@ -506,6 +519,15 @@ function wireCrew() {
     tab.addEventListener('click', () => crewSetRoom('mika'));
   });
   $('#crewAddBtn').addEventListener('click', crewNewAgent);
+  $('#crewName').addEventListener('input', crewFacePreview);
+  $('#crewFaceShuffle').addEventListener('click', () => {
+    const current = parseInt(($('#crewEmoji').value || '').replace(/^#/, ''), 10) || 0;
+    $('#crewEmoji').value = `#${(current + 7) % 64}`;
+    crewFacePreview();
+  });
+  const mika = $('#mikaFace');
+  if (mika) mika.innerHTML = agentFace('mika', 18);
+  crewEls.who().innerHTML = `${agentFace('mika', 18)} <span>Mika</span>`;
   $('#crewForm').addEventListener('submit', crewCreate);
   $('#crewCancel').addEventListener('click', () => crewEls.dialog().close());
   $('#crewClearBtn').addEventListener('click', crewClear);

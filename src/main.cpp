@@ -344,7 +344,20 @@ void print_summary(const std::unique_ptr<VicModel>& model) {
                   << stats->find("compression_vs_fp16")->num_or(0) << "x smaller ("
                   << stats->find("bits_per_weight")->num_or(0) << " bits/weight)\n";
     }
-    std::cout << "tensors    : " << model->tensors().size() << "\n";
+    std::cout << "tensors    : " << model->tensors().size();
+    {
+        std::size_t shared = 0;
+        std::uint64_t shared_bytes = 0;
+        for (const auto& e : model->tensors()) {
+            if (!e.aliased) continue;
+            ++shared;
+            shared_bytes += e.nbytes;
+        }
+        if (shared > 0) {
+            std::cout << " (" << shared << " share " << human_bytes(shared_bytes) << " with a twin)";
+        }
+    }
+    std::cout << "\n";
     std::cout << "integrity  : "
               << (integrity != nullptr && integrity->find("hmac_sha256") != nullptr ? "signed (hmac-sha256)"
                                                                                   : "unsigned + per-tensor crc32")
@@ -844,9 +857,9 @@ int cmd_compress(const Args& args) {
     const bool show_all = args.has("all");
     const std::uint64_t chunk_bytes = static_cast<std::uint64_t>(args.get_int("chunk-mb", 32)) << 20;
     if (apply) {
-        if (to.empty()) throw VicError("compress -o OUT.vic needs --to bf16|bf16x|df11|f16");
-        if (!is_bf16_family(dtype_from_name(to)) && to != "f16") {
-            throw VicError("compress can only re-encode to bf16, bf16x, df11 or f16");
+        if (to.empty()) throw VicError("compress -o OUT.vic needs --to bf16|bf16x|df11|f16|best");
+        if (to != "best" && !is_bf16_family(dtype_from_name(to)) && to != "f16") {
+            throw VicError("compress can only re-encode to bf16, bf16x, df11, f16 or best");
         }
     }
 
@@ -854,7 +867,7 @@ int cmd_compress(const Args& args) {
         std::string name;
         std::uint64_t elements = 0;
         std::uint64_t current = 0;
-        std::uint64_t bf16 = 0, bf16x = 0, df11 = 0;
+        std::uint64_t bf16 = 0, bf16x = 0, df11 = 0, best = 0;
         double entropy = 0.0;  // bits of exponent entropy per weight
     };
     std::vector<Row> rows;
@@ -892,9 +905,18 @@ int cmd_compress(const Args& args) {
                 bits[i] = f32_to_bf16(buffer[i]);
                 ++freq[(bits[i] >> 7) & 0xFFu];
             }
-            if (codec::bf16x_encode(buffer.data(), r1 - r0, cols, &data, &side)) row.bf16x += data.size() + side.size();
-            if (codec::df11_encode(buffer.data(), r1 - r0, cols, &data, &side)) row.df11 += data.size() + side.size();
-            row.bf16 += std::uint64_t(r1 - r0) * cols * 2;
+            const std::uint64_t chunk_raw = std::uint64_t(r1 - r0) * cols * 2;
+            std::uint64_t chunk_bf16x = chunk_raw, chunk_df11 = chunk_raw;
+            if (codec::bf16x_encode(buffer.data(), r1 - r0, cols, &data, &side)) {
+                chunk_bf16x = data.size() + side.size();
+            }
+            if (codec::df11_encode(buffer.data(), r1 - r0, cols, &data, &side)) {
+                chunk_df11 = data.size() + side.size();
+            }
+            row.bf16x += chunk_bf16x;
+            row.df11 += chunk_df11;
+            row.bf16 += chunk_raw;
+            row.best += std::min({chunk_bf16x, chunk_df11, chunk_raw});
         }
         double entropy = 0.0;
         const double n = static_cast<double>(row.elements);
@@ -907,13 +929,14 @@ int cmd_compress(const Args& args) {
         rows.push_back(std::move(row));
     }
 
-    std::uint64_t tot_elements = 0, tot_current = 0, tot_bf16 = 0, tot_bf16x = 0, tot_df11 = 0;
+    std::uint64_t tot_elements = 0, tot_current = 0, tot_bf16 = 0, tot_bf16x = 0, tot_df11 = 0, tot_best = 0;
     for (const Row& r : rows) {
         tot_elements += r.elements;
         tot_current += r.current;
         tot_bf16 += r.bf16;
         tot_bf16x += r.bf16x;
         tot_df11 += r.df11;
+        tot_best += r.best;
     }
 
     const auto bpw = [](std::uint64_t bytes, std::uint64_t elements) {
@@ -931,7 +954,7 @@ int cmd_compress(const Args& args) {
     std::printf("%-10s %12s %12s %10s %8s\n", "scheme", "size", "bits/weight", "vs bf16", "in use");
     const std::uint64_t bf16_ref = tot_bf16 == 0 ? 1 : tot_bf16;
     for (const auto& [label, bytes] : {std::make_pair("bf16", tot_bf16), std::make_pair("bf16x", tot_bf16x),
-                                       std::make_pair("df11", tot_df11)}) {
+                                       std::make_pair("df11", tot_df11), std::make_pair("best", tot_best)}) {
         const std::uint64_t used = model->header().find("quant") != nullptr &&
                                            model->header().find("quant")->find("scheme") != nullptr &&
                                            model->header().find("quant")->find("scheme")->str_or() == label
@@ -972,7 +995,9 @@ int cmd_compress(const Args& args) {
     json::Value quant = json::Value::object_of();
     quant.set("scheme", json::Value::string_of(to));
     quant.set("group", json::Value::number_of(32));
-    quant.set("policy", json::Value::string_of("matrices=" + to + ",embeddings=" + to + ",1d=" + to));
+    quant.set("policy", json::Value::string_of(to == "best"
+                                                    ? "smallest lossless coding per tensor (bf16x|df11|bf16)"
+                                                    : "matrices=" + to + ",embeddings=" + to + ",1d=" + to));
     header.set("quant", quant);
 
     std::uint64_t written = 0;
@@ -982,7 +1007,17 @@ int cmd_compress(const Args& args) {
             const TensorEntry* entry = model->find(name);
             if (entry == nullptr) continue;
             const std::vector<float> values = model->tensor_f32(name);
-            writer.add(quantize_tensor(name, values.data(), entry->shape, entry->ndim, to, 0));
+            if (to == "best") {
+                EncodedTensor pick = quantize_tensor(name, values.data(), entry->shape, entry->ndim, "df11", 0);
+                for (const char* alt : {"bf16x", "bf16"}) {
+                    EncodedTensor other =
+                        quantize_tensor(name, values.data(), entry->shape, entry->ndim, alt, 0);
+                    if (other.nbytes() < pick.nbytes()) pick = std::move(other);
+                }
+                writer.add(std::move(pick));
+            } else {
+                writer.add(quantize_tensor(name, values.data(), entry->shape, entry->ndim, to, 0));
+            }
             written += entry->n_elements();
             if (!args.has("quiet")) {
                 std::fprintf(stderr, "\r  %-40.40s", name.c_str());

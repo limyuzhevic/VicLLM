@@ -369,7 +369,12 @@ list of known speed gaps are in `docs/COMPRESSED_WEIGHTS.md`.
   buffered per row for prefill (`gemm_*`). Changing either means re-running
   `./build/tests codec codec-container` plus an ASan pass.
 * `vic compress FILE` prints measured bits/weight per tensor; with `--to` and
-  `-o` it re-encodes container-to-container.
+  `-o` it re-encodes container-to-container. `--to best` keeps the smallest of
+  bf16x/df11/bf16 per tensor (never worse than one scheme for the whole file).
+* `DType::ALIAS` deduplicates identical payloads (tied embeddings) at write
+  time: the second tensor is a directory entry pointing at the first one's
+  bytes, resolved into a normal entry when the directory is read. Nothing below
+  `VicModel::open` sees it. `vic info` prints how much it saved.
 * Trained weights concentrate exponents (`h(exp)` ~2.9 bits), random weights do
   not (~3.6), so demo models compress visibly worse than real ones. Expect
   ~1.37x (bf16x) and ~1.47x (df11) on a real checkpoint.

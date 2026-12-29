@@ -148,6 +148,38 @@ Three ways to close that gap, in order of expected payoff:
 None of the three changes the format's correctness story, so they are tracked
 here rather than guessed at.
 
+## Shared payloads (ALIAS)
+
+Tied embeddings and repeated blocks ship byte-identical tensors. The writer
+hashes each payload and, when it has already written those bytes, stores the
+second tensor as a directory entry with `dtype = ALIAS` and no payload; the
+reader resolves it into a second pointer at the same bytes before anything
+downstream looks at it, so the runtime, `verify` and the fused kernels never
+see the alias. `vic info` reports how many tensors are shared and how many
+bytes that saved.
+
+Qwen2.5-0.5B does not benefit: its checkpoint carries only
+`model.embed_tokens.weight` and the runtime already reuses it for `lm_head`, so
+there is nothing to deduplicate. The mechanism matters for checkpoints that do
+ship both (Llama 3.2 1B, Phi, Mistral), where it removes a full copy of the
+embedding matrix — 27% of the file on a small model.
+
+## Best of the lossless codings
+
+`vic compress --to best` codes each tensor with bf16x, df11 and plain bf16 and
+keeps whichever is smallest, which is never worse than any single scheme. On
+qwen05 the win over df11 alone is 0.1 MiB: DF11 wins on every large matrix and
+bf16x only wins on the small 1-D tensors, where DF11's 256-entry Huffman table
+costs more than it saves.
+
+The reason the gain is so small is that DF11 is already at the floor. It stores
+sign and mantissa as 8 literal bits and codes only the exponent, and the
+measured exponent entropy of this model is 2.911 bits/weight: 8 + 2.911 =
+10.911 bits/weight, which is exactly what the file measures. A lossless bf16
+container cannot go much below that without modelling mantissa bits that are
+statistically uniform. Further size reduction has to come from the lossy side
+(q8 at 8.50 bpw and +0.45% perplexity, q4 at 4.60 bpw and +27%).
+
 ## What this is not
 
 The 27B model the compression work was aimed at (Qwen3-27B, 54 GB of bf16)

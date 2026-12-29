@@ -86,6 +86,7 @@ const char* dtype_name(DType dtype) {
         case DType::BF16: return "bf16";
         case DType::BF16X: return "bf16x";
         case DType::DF11: return "df11";
+        case DType::ALIAS: return "alias";
     }
     return "?";
 }
@@ -499,6 +500,27 @@ VicWriter::~VicWriter() {
 void VicWriter::add(EncodedTensor tensor) {
     if (finished_) throw VicError("writer already finished");
     if (tensor.name.size() > 63) throw VicError("tensor name longer than 63 bytes: " + tensor.name);
+
+    // Tied embeddings and repeated layers ship byte-identical payloads. Write
+    // the bytes once and point the second entry at them.
+    char key[96];
+    std::uint32_t crc = crc32(tensor.data.data(), tensor.data.size());
+    crc = crc32(tensor.scales.data(), tensor.scales.size(), crc);
+    std::snprintf(key, sizeof key, "%u|%u|%u|%u|%u|%u|%u|%llu|%u", unsigned(tensor.dtype),
+                  unsigned(tensor.ndim), unsigned(tensor.shape[0]), unsigned(tensor.shape[1]),
+                  unsigned(tensor.shape[2]), unsigned(tensor.shape[3]), unsigned(tensor.group),
+                  static_cast<unsigned long long>(tensor.nbytes()), crc);
+    const auto hit = seen_.find(key);
+    if (hit != seen_.end()) {
+        TensorEntry entry;
+        entry.name = tensor.name;
+        entry.dtype = DType::ALIAS;
+        entry.offset = hit->second;  // resolved into the shared payload on read
+        entries_.push_back(std::move(entry));
+        return;
+    }
+    seen_.emplace(key, entries_.size());
+
     const std::uint64_t pad = (kTensorAlign - (cursor_ % kTensorAlign)) % kTensorAlign;
     cursor_ += pad;
     if (std::fseek(file_, static_cast<long>(data_offset_ + cursor_), SEEK_SET) != 0) {
@@ -517,8 +539,6 @@ void VicWriter::add(EncodedTensor tensor) {
     entry.offset = cursor_;
     entry.nbytes = tensor.nbytes();
     entry.scale_nbytes = static_cast<std::uint32_t>(tensor.scales.size());
-    std::uint32_t crc = crc32(tensor.data.data(), tensor.data.size());
-    crc = crc32(tensor.scales.data(), tensor.scales.size(), crc);
     entry.crc = crc;
     entries_.push_back(std::move(entry));
     cursor_ += tensor.nbytes();
@@ -531,8 +551,12 @@ WriteResult VicWriter::finish() {
     std::uint64_t params = 0;
     std::uint64_t fp16_bytes = 0;
     for (const auto& e : entries_) {
-        params += e.n_elements();
-        fp16_bytes += e.n_elements() * 2;
+        // An aliased entry carries no shape of its own; it still counts as a
+        // parameter of the model.
+        const std::uint64_t n = e.dtype == DType::ALIAS ? entries_[e.offset].n_elements()
+                                                        : e.n_elements();
+        params += n;
+        fp16_bytes += n * 2;
     }
 
     json::Value stats = json::Value::object_of();
@@ -764,7 +788,7 @@ std::unique_ptr<VicModel> VicModel::open(const std::string& path, const OpenOpti
         e.ndim = d[65];
         if (e.ndim > 4) throw CorruptModelError("bad tensor rank for " + e.name);
         e.dtype = static_cast<DType>(d[64]);
-        if (static_cast<int>(e.dtype) > static_cast<int>(DType::DF11)) {
+        if (static_cast<int>(e.dtype) > static_cast<int>(DType::ALIAS)) {
             throw CorruptModelError("bad tensor dtype for " + e.name);
         }
         e.group = get_u16(d + 66);
@@ -773,21 +797,52 @@ std::unique_ptr<VicModel> VicModel::open(const std::string& path, const OpenOpti
         e.nbytes = get_u64(d + 92);
         e.crc = get_u32(d + 100);
         e.scale_nbytes = get_u32(d + 104);
-        for (int k = 0; k < e.ndim; ++k) {
-            if (e.shape[k] == 0) throw CorruptModelError("zero-sized dimension for " + e.name);
-        }
-        if (e.scale_nbytes > e.nbytes) throw CorruptModelError("bad scale size for " + e.name);
-        if (e.offset + e.nbytes > model->data_region_bytes_) {
-            throw CorruptModelError("tensor '" + e.name + "' points outside the data region");
-        }
-        if ((e.dtype == DType::Q8 || e.dtype == DType::Q4) && e.group == 0) {
-            throw CorruptModelError("quantised tensor '" + e.name + "' has no group size");
+        if (e.dtype == DType::ALIAS) {
+            // offset carries the index of the tensor that owns the bytes.
+            if (e.nbytes != 0 || e.scale_nbytes != 0) {
+                throw CorruptModelError("alias entry '" + e.name + "' carries a payload");
+            }
+            if (e.offset >= model->entries_.size()) {
+                throw CorruptModelError("alias entry '" + e.name + "' points at a missing tensor");
+            }
+        } else {
+            for (int k = 0; k < e.ndim; ++k) {
+                if (e.shape[k] == 0) throw CorruptModelError("zero-sized dimension for " + e.name);
+            }
+            if (e.scale_nbytes > e.nbytes) throw CorruptModelError("bad scale size for " + e.name);
+            if (e.offset + e.nbytes > model->data_region_bytes_) {
+                throw CorruptModelError("tensor '" + e.name + "' points outside the data region");
+            }
+            if ((e.dtype == DType::Q8 || e.dtype == DType::Q4) && e.group == 0) {
+                throw CorruptModelError("quantised tensor '" + e.name + "' has no group size");
+            }
         }
         if (model->index_.count(e.name) != 0) throw CorruptModelError("duplicate tensor '" + e.name + "'");
-        model->param_count_ += e.n_elements();
         model->index_[e.name] = model->entries_.size();
         model->entries_.push_back(std::move(e));
     }
+
+    // Resolve aliases into a second pointer at shared bytes, so nothing below
+    // this point knows the tensor was deduplicated.
+    for (std::size_t i = 0; i < model->entries_.size(); ++i) {
+        TensorEntry& e = model->entries_[i];
+        if (e.dtype != DType::ALIAS) continue;
+        const TensorEntry& src = model->entries_[e.offset];
+        if (src.dtype == DType::ALIAS) {
+            throw CorruptModelError("alias entry '" + e.name + "' chains to another alias");
+        }
+        e.dtype = src.dtype;
+        e.ndim = src.ndim;
+        e.group = src.group;
+        e.shape = src.shape;
+        e.offset = src.offset;
+        e.nbytes = src.nbytes;
+        e.crc = src.crc;
+        e.scale_nbytes = src.scale_nbytes;
+        e.aliased = true;
+    }
+
+    for (const auto& e : model->entries_) model->param_count_ += e.n_elements();
 
     if (opts.cache_bytes != 0) {
         model->cache_budget_ = opts.cache_bytes;

@@ -108,6 +108,70 @@ const esc = (s) =>
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 
+/* Agent faces: a shape with eyes, drawn as SVG so they need no emoji font and
+   stay inside the black-and-white palette. The shape and fill come from the
+   seed, so an agent keeps the same face everywhere and across reloads. */
+const FACE_SHAPES = ['circle', 'squircle', 'hex', 'capsule', 'diamond', 'triangle', 'arch', 'pentagon'];
+
+function faceHash(seed) {
+  let h = 2166136261;
+  const text = String(seed || 'agent');
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function faceBody(shape) {
+  switch (shape) {
+    case 'circle': return '<circle cx="20" cy="20" r="15.5"/>';
+    case 'squircle': return '<rect x="4.5" y="4.5" width="31" height="31" rx="10.5"/>';
+    case 'hex': return '<path d="M20 4.5l13.4 7.75v15.5L20 35.5l-13.4-7.75v-15.5z"/>';
+    case 'capsule': return '<rect x="10.5" y="4.5" width="19" height="31" rx="9.5"/>';
+    case 'diamond': return '<path d="M20 4.5l15.5 15.5L20 35.5 4.5 20z"/>';
+    case 'triangle': return '<path d="M20 5.5l15 26H5z"/>';
+    case 'arch': return '<path d="M20 4.5c8.56 0 15.5 6.94 15.5 15.5v15.5h-31V20C4.5 11.44 11.44 4.5 20 4.5z"/>';
+    default: return '<path d="M20 4.5l14.7 10.7-5.6 17.3H10.9L5.3 15.2z"/>';
+  }
+}
+
+/* size in px; seed is the agent id, name or a stored "#n" */
+function agentFace(seed, size) {
+  const px = size || 34;
+  const h = faceHash(seed);
+  const shape = FACE_SHAPES[h % FACE_SHAPES.length];
+  const dark = ((h >>> 9) & 7) > 1;
+  const ink = '#0a0a0a';
+  const eye = dark ? '#ffffff' : ink;
+  // Shape, tilt, eye gap and eye size all come from the seed, so two agents
+  // that draw the same outline still read as different faces.
+  const dx = 4.9 + ((h >>> 21) % 5) * 0.42;
+  const ey = 18.4 + ((h >>> 25) % 4) * 0.5;
+  const r = 2.55 + ((h >>> 13) % 5) * 0.17;
+  const tilt = (((h >>> 3) % 7) - 3) * 7;
+  const delay = (((h >>> 17) % 600) / 100).toFixed(2);
+  return `<svg class="face" viewBox="0 0 40 40" width="${px}" height="${px}" aria-hidden="true" focusable="false">` +
+    `<g fill="${dark ? ink : '#ffffff'}" stroke="${ink}" stroke-width="${dark ? 3.4 : 1.7}" stroke-linejoin="round"` +
+    ` transform="rotate(${tilt} 20 20)">${faceBody(shape)}</g>` +
+    `<g class="face-eyes" fill="${eye}" style="animation-delay:${delay}s">` +
+    `<circle cx="${(20 - dx).toFixed(2)}" cy="${ey.toFixed(2)}" r="${r.toFixed(2)}"/>` +
+    `<circle cx="${(20 + dx).toFixed(2)}" cy="${ey.toFixed(2)}" r="${r.toFixed(2)}"/></g></svg>`;
+}
+
+/* A stored "#n" is a face the user picked; anything else (a legacy emoji)
+   falls back to the agent's identity so every agent gets its own shape. */
+function faceSeed(agent) {
+  if (!agent) return 'shell';
+  const stored = String(agent.emoji || '').trim();
+  if (/^#\d+$/.test(stored)) return stored;
+  return `${agent.name || 'agent'}|${String(agent.id || '').slice(-3)}`;
+}
+
+function agentName(agent) {
+  return agent && agent.name ? agent.name : 'agent';
+}
+
 function bytes(n) {
   const u = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
   let v = Number(n) || 0;

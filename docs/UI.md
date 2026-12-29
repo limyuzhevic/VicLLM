@@ -177,13 +177,20 @@ needs Python. The test suite compares the embedded copy with the files on disk,
 so editing `web/` without running `make assets` fails `make test` instead of
 silently serving an old UI.
 
-There is no framework and no build step. The look is monochrome glass: white
-and near-white paper, blurred translucent cards with hairline edges, black ink
-for text and for the one primary action on a screen, and a single soft shadow
-per surface instead of colour. The logo is a black orb with an orbiting ring.
-Emoji and the running-status dot are the only colour in the product. Everything
-degrades to opaque panels when `backdrop-filter` is missing, and the pages are
-built for `color-scheme: light`.
+There is no framework and no build step. The look is ink on paper: white and
+near-white paper, flat cards with a one-pixel hairline edge, black ink for text
+and for the one primary action on a screen. There is no glass anywhere — no
+`backdrop-filter`, no blur, no translucency, no drop shadows — and no colour
+outside the running-status dot. The logo is a black ring around an ink V. The
+pages are built for `color-scheme: light`.
+
+Agents are drawn, not emoji: `faceSVG` in `web/app.js` builds a geometric face
+from a seed (circle, squircle, hex, capsule, diamond, triangle, arch, pentagon,
+plus a per-seed tilt, eye gap and eye size), filled ink or paper with two eyes.
+The seed is the agent's own `#n` face if one was picked in the agent dialog,
+otherwise its name and id, so every agent keeps one stable face across the crew
+list, the chat bubbles and the Mika room. The gallery cards use the same idea
+with the model's initial.
 
 ## Platform notes
 

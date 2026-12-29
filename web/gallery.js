@@ -20,7 +20,7 @@
     const label = busy === model.id ? 'Starting…' : model.downloaded ? 'Download again' : 'Import';
     node.innerHTML = `
       <div class="gc-top">
-        <span class="gc-emoji" aria-hidden="true">${esc(model.emoji)}</span>
+        <span class="gc-glyph" aria-hidden="true">${esc((model.name || '?').trim().charAt(0))}</span>
         <div class="gc-title">
           <div class="gc-name">${esc(model.name)}</div>
           <div class="gc-repo">${esc(model.repo)}</div>

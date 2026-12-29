@@ -167,7 +167,7 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
       <div class="crew-room">
         <div class="room-head">
           <div class="room-tabs" role="tablist">
-            <button class="room-tab is-active" data-room="mika" role="tab">🫧 Mika</button>
+            <button class="room-tab is-active" data-room="mika" role="tab"><span id="mikaFace"></span> Mika</button>
             <span class="room-dm" id="roomDm" hidden></span>
           </div>
           <div class="room-tools">
@@ -191,7 +191,7 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
         <form class="composer crew-composer" id="crewComposer">
           <textarea id="crewInput" rows="1" placeholder="Say something to the crew&hellip;" spellcheck="false"></textarea>
           <div class="composer-bar">
-            <span class="crew-who" id="crewWho">🫧 Mika</span>
+            <span class="crew-who" id="crewWho"></span>
             <div class="grow"></div>
             <button type="button" class="stop" id="crewStop" hidden><span></span>Stop</button>
             <button type="submit" class="send" aria-label="Send">
@@ -397,12 +397,16 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
 <dialog class="sheet" id="crewDialog">
   <form method="dialog" class="sheet-inner" id="crewForm">
     <h3>New agent</h3>
-    <p class="sheet-sub">A name, an emoji and a personality. Permissions stay off until you grant them.</p>
+    <p class="sheet-sub">A name, a personality, and a face drawn from the name. Permissions stay off until you grant them.</p>
     <div class="crew-form-row">
-      <label class="field emoji-field">
-        <span>Emoji</span>
-        <input id="crewEmoji" value="🤖" maxlength="4" spellcheck="false">
-      </label>
+      <div class="field face-field">
+        <span>Face</span>
+        <div class="face-pick">
+          <span class="face-preview" id="crewFacePreview"></span>
+          <button type="button" class="ghost tiny" id="crewFaceShuffle">shuffle</button>
+        </div>
+        <input type="hidden" id="crewEmoji" value="">
+      </div>
       <label class="field">
         <span>Name</span>
         <input id="crewName" placeholder="Mika" spellcheck="false" required>
@@ -455,37 +459,36 @@ const char kui_app_css[] = R"VIC_CSS(/* Vic Studio - Paper.
    Layers: near-white canvas -> soft grey wash -> white cards. Plain CSS only. */
 
 :root {
-  --r-xl: 24px;
-  --r-lg: 18px;
-  --r-md: 14px;
-  --r-sm: 11px;
-  --sidebar-w: 292px;
-  --sidebar-mini: 78px;
+  --r-xl: 12px;
+  --r-lg: 10px;
+  --r-md: 8px;
+  --r-sm: 6px;
+  --sidebar-w: 280px;
+  --sidebar-mini: 64px;
   --ease: cubic-bezier(.22, .61, .36, 1);
   --ease-out: cubic-bezier(.16, 1, .3, 1);
 
-  --ink: #0b0b0c;
-  --ink-dim: rgba(11, 11, 12, .62);
-  --ink-faint: rgba(11, 11, 12, .44);
+  --ink: #0a0a0a;
+  --ink-dim: rgba(10, 10, 10, .60);
+  --ink-faint: rgba(10, 10, 10, .42);
   --paper: #ffffff;
-  --canvas: #f1f1f2;
-  --glass: rgba(255, 255, 255, .78);
-  --glass-strong: rgba(17, 17, 19, .06);
-  --glass-line: rgba(11, 11, 12, .10);
-  --glass-line-soft: rgba(11, 11, 12, .065);
-  --fill: rgba(17, 17, 19, .042);
-  --fill-strong: rgba(17, 17, 19, .075);
-  --shadow: 0 22px 50px rgba(17, 17, 19, .10);
-  --shadow-soft: 0 6px 20px rgba(17, 17, 19, .06);
+  --canvas: #ffffff;
+  --glass: #ffffff;
+  --glass-strong: #f3f3f3;
+  --glass-line: rgba(10, 10, 10, .18);
+  --glass-line-soft: rgba(10, 10, 10, .09);
+  --fill: #f6f6f6;
+  --fill-strong: #ebebeb;
+  --shadow: none;
+  --shadow-soft: none;
 
-  --accent: #0b0b0c;
+  --accent: #0a0a0a;
   --accent-2: #3f3f46;
   --accent-3: #71717a;
   --good: #0b0b0c;
   --bad: #0b0b0c;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 
-  --blur: blur(16px) saturate(120%);
   color-scheme: light;
 }
 
@@ -508,43 +511,24 @@ body {
 
 .defs { position: absolute; width: 0; height: 0; }
 
-/* ------------------------------------------------------------------ aurora */
+/* ---------------------------------------------------------------- backdrop */
 
+/* A hairline grid, drawn in ink on paper. No blur, no colour, no motion. */
 .aurora {
   position: fixed;
   inset: 0;
   z-index: 0;
-  overflow: hidden;
   pointer-events: none;
+  background-image:
+    linear-gradient(to right, rgba(10, 10, 10, .048) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(10, 10, 10, .048) 1px, transparent 1px);
+  background-size: 44px 44px;
+  background-position: -1px -1px;
+  -webkit-mask-image: radial-gradient(115% 95% at 50% 0%, #000 34%, transparent 82%);
+  mask-image: radial-gradient(115% 95% at 50% 0%, #000 34%, transparent 82%);
 }
 
-.blob {
-  position: absolute;
-  width: 80vmax;
-  height: 80vmax;
-  border-radius: 50%;
-  filter: blur(80px);
-  opacity: .5;
-  will-change: transform;
-}
-
-.b1 { top: -38vmax; left: -28vmax; opacity: .30; background: radial-gradient(circle at 42% 40%, rgba(17, 17, 19, .10), transparent 62%); animation: drift1 44s var(--ease) infinite alternate; }
-.b2 { top: -42vmax; right: -30vmax; opacity: .45; background: radial-gradient(circle at 55% 45%, rgba(17, 17, 19, .08), transparent 62%); animation: drift2 54s var(--ease) infinite alternate; }
-.b3 { bottom: -44vmax; left: -12vmax; opacity: .35; background: radial-gradient(circle at 50% 55%, rgba(17, 17, 19, .07), transparent 62%); animation: drift3 62s var(--ease) infinite alternate; }
-.b4 { bottom: -38vmax; right: -16vmax; opacity: .26; background: radial-gradient(circle at 45% 50%, rgba(17, 17, 19, .09), transparent 64%); animation: drift4 70s var(--ease) infinite alternate; }
-
-.veil {
-  position: absolute;
-  inset: 0;
-  background:
-    radial-gradient(120% 90% at 50% -10%, rgba(255, 255, 255, .9), transparent 62%),
-    radial-gradient(80% 60% at 50% 120%, rgba(17, 17, 19, .05), transparent 70%);
-}
-
-@keyframes drift1 { from { transform: translate3d(-6%, -4%, 0) scale(1); } to { transform: translate3d(14%, 8%, 0) scale(1.15); } }
-@keyframes drift2 { from { transform: translate3d(10%, 6%, 0) scale(1.1); } to { transform: translate3d(-10%, -8%, 0) scale(1); } }
-@keyframes drift3 { from { transform: translate3d(4%, 12%, 0) scale(.95); } to { transform: translate3d(-12%, -6%, 0) scale(1.2); } }
-@keyframes drift4 { from { transform: translate3d(-14%, 2%, 0) scale(1.05); } to { transform: translate3d(8%, -10%, 0) scale(.9); } }
+.blob, .veil { display: none; }
 
 /* ---------------------------------------------------------------- surfaces */
 
@@ -557,15 +541,6 @@ body {
 .transcript .turn.assistant .bubble {
   background: var(--paper);
   border: 1px solid var(--glass-line);
-  box-shadow: var(--shadow-soft);
-  -webkit-backdrop-filter: var(--blur);
-  backdrop-filter: var(--blur);
-}
-
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .glass, .sidebar, .composer, .model-card, .sheet-inner, .toast {
-    background: var(--paper);
-  }
 }
 
 /* ---------------------------------------------------------------- sidebar */
@@ -573,36 +548,22 @@ body {
 .sidebar {
   position: fixed;
   z-index: 20;
-  top: 14px;
-  left: 14px;
-  bottom: 14px;
+  top: 0;
+  left: 0;
+  bottom: 0;
   width: var(--sidebar-w);
-  border-radius: var(--r-xl);
   display: flex;
   flex-direction: column;
-  padding: 16px 14px 14px;
-  gap: 14px;
+  padding: 20px 14px 14px;
+  gap: 12px;
   overflow: hidden;
-  background: rgba(255, 255, 255, .82);
-  border: 1px solid var(--glass-line);
-  box-shadow: var(--shadow-soft);
-  transition: width .42s var(--ease-out), padding .42s var(--ease-out), transform .42s var(--ease-out);
+  background: var(--paper);
+  border: 0;
+  border-right: 1px solid var(--glass-line);
+  transition: width .28s var(--ease-out), padding .28s var(--ease-out), transform .28s var(--ease-out);
 }
 
-.sidebar::after {
-  /* slow specular sweep across the glass */
-  content: "";
-  position: absolute;
-  inset: -40% -120%;
-  background: linear-gradient(72deg, transparent 44%, rgba(17, 17, 19, .035) 50%, transparent 56%);
-  animation: sweep 14s linear infinite;
-  pointer-events: none;
-}
-
-@keyframes sweep {
-  0% { transform: translateX(-30%); }
-  55%, 100% { transform: translateX(30%); }
-}
+.sidebar::after { content: none; }
 
 .side-top {
   display: flex;
@@ -626,25 +587,14 @@ body {
   flex: none;
   width: 40px;
   height: 40px;
-  border-radius: 13px;
+  border-radius: 10px;
   display: grid;
   place-items: center;
   background: var(--paper);
-  border: 1px solid var(--glass-line);
-  box-shadow: var(--shadow-soft);
+  border: 1px solid var(--ink);
 }
 
-.brand-mark::before {
-  content: "";
-  position: absolute;
-  inset: -6px;
-  border-radius: 18px;
-  background: conic-gradient(from 0deg, transparent, rgba(17, 17, 19, .22), transparent 62%);
-  filter: blur(10px);
-  opacity: .55;
-  animation: spin 9s linear infinite;
-  z-index: -1;
-}
+.brand-mark::before { content: none; }
 
 @keyframes spin { to { transform: rotate(1turn); } }
 
@@ -698,7 +648,7 @@ body {
   transition: transform .18s var(--ease-out), box-shadow .3s, background .3s;
 }
 
-.newchat:hover { transform: translateY(-1px); box-shadow: var(--shadow); }
+.newchat:hover { border-color: var(--ink); }
 .newchat:active { transform: translateY(0) scale(.99); }
 .newchat svg { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor; stroke-width: 2.1; stroke-linecap: round; }
 
@@ -846,7 +796,7 @@ body {
 
 .is-ready .dot-live, .model-chip.is-ready .dot-live {
   background: var(--ink);
-  box-shadow: 0 0 0 3px rgba(17, 17, 19, .12);
+  box-shadow: 0 0 0 1px var(--ink);
 }
 
 .chip-body { display: flex; flex-direction: column; min-width: 0; }
@@ -892,12 +842,12 @@ body {
   position: relative;
   z-index: 10;
   height: 100%;
-  margin-left: calc(var(--sidebar-w) + 28px);
+  margin-left: var(--sidebar-w);
   transition: margin-left .42s var(--ease-out);
   overflow: hidden;
 }
 
-body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
+body.side-collapsed .main { margin-left: var(--sidebar-mini); }
 
 .view { position: absolute; inset: 0; display: none; }
 .view.is-active { display: block; animation: view-in .45s var(--ease-out); }
@@ -969,29 +919,19 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
 .orb-ring {
   position: absolute;
   border-radius: 50%;
-  border: 1px solid rgba(11, 11, 12, .10);
-  box-shadow: inset 0 0 26px rgba(17, 17, 19, .04);
+  border: 1px solid rgba(10, 10, 10, .14);
 }
 
-.orb-ring.r1 { inset: 0; animation: breathe 6s var(--ease) infinite; }
-.orb-ring.r2 { inset: 16px; border-color: rgba(11, 11, 12, .08); animation: breathe 6s var(--ease) infinite .5s; }
-.orb-ring.r3 { inset: 32px; border-color: rgba(11, 11, 12, .06); animation: breathe 6s var(--ease) infinite 1s; }
+.orb-ring.r1 { inset: 0; }
+.orb-ring.r2 { inset: 16px; border-color: rgba(10, 10, 10, .09); }
+.orb-ring.r3 { inset: 32px; border-color: rgba(10, 10, 10, .06); }
 
 @keyframes breathe {
-  0%, 100% { transform: scale(1); opacity: .55; }
-  50% { transform: scale(1.06); opacity: .95; }
+  0%, 100% { opacity: .55; }
+  50% { opacity: .95; }
 }
 
-.orb::before {
-  content: "";
-  position: absolute;
-  inset: 12%;
-  border-radius: 50%;
-  background: conic-gradient(from 210deg, rgba(17, 17, 19, .30), rgba(17, 17, 19, .06), rgba(17, 17, 19, .22), transparent 70%, rgba(17, 17, 19, .30));
-  filter: blur(20px);
-  opacity: .55;
-  animation: spin 12s linear infinite;
-}
+.orb::before { content: none; }
 
 .orb-core {
   position: relative;
@@ -1000,10 +940,8 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   border-radius: 50%;
   display: grid;
   place-items: center;
-  background:
-    radial-gradient(circle at 34% 26%, #ffffff, #f4f4f5 46%, #e7e7e9 78%, #dcdcdf);
-  border: 1px solid rgba(11, 11, 12, .12);
-  box-shadow: 0 18px 40px rgba(17, 17, 19, .16), inset 0 2px 4px rgba(255, 255, 255, .9), inset 0 -12px 24px rgba(17, 17, 19, .06);
+  background: var(--paper);
+  border: 1px solid var(--ink);
   transition: transform .5s var(--ease-out);
 }
 
@@ -1011,19 +949,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
 .orb:active .orb-core { transform: scale(.96); }
 .orb-core svg { width: 54px; height: 54px; }
 
-.orb-gloss {
-  position: absolute;
-  top: 22%;
-  left: 26%;
-  width: 26%;
-  height: 16%;
-  border-radius: 50%;
-  background: linear-gradient(180deg, rgba(255, 255, 255, .98), transparent);
-  filter: blur(3px);
-  opacity: .9;
-  transform: rotate(-18deg);
-  pointer-events: none;
-}
+.orb-gloss { display: none; }
 
 .orbit {
   position: absolute;
@@ -1040,7 +966,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   height: 7px;
   border-radius: 50%;
   background: var(--ink);
-  box-shadow: 0 0 0 3px rgba(17, 17, 19, .07);
+  box-shadow: 0 0 0 1px var(--ink);
 }
 
 .orbit i:nth-child(1) { top: -3px; left: 50%; }
@@ -1050,10 +976,10 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
 .orbit.rev i:nth-child(2) { top: 30%; left: -2px; width: 4px; height: 4px; }
 
 /* thinking state: dots speed up, core warms up */
-.orb.thinking::before { animation-duration: 3.2s; opacity: .95; }
 .orb.thinking .orbit { animation-duration: 3.6s; }
 .orb.thinking .orbit.rev { animation-duration: 5s; }
-.orb.thinking .orb-core { box-shadow: 0 22px 56px rgba(17, 17, 19, .26), inset 0 2px 4px rgba(255, 255, 255, .9), inset 0 -12px 26px rgba(17, 17, 19, .10); }
+.orb.thinking .orb-core { background: var(--ink); }
+.orb.thinking .orb-core svg { filter: invert(1); }
 .orb.pulse { animation: orb-pop .6s var(--ease-out); }
 
 @keyframes orb-pop {
@@ -1181,7 +1107,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
 
 .composer:focus-within {
   border-color: rgba(11, 11, 12, .28);
-  box-shadow: var(--shadow), 0 0 0 3px rgba(17, 17, 19, .06);
+  box-shadow: 0 0 0 1px var(--ink);
 }
 
 .composer textarea {
@@ -1209,7 +1135,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   gap: 8px;
   height: 34px;
   padding: 0 10px 0 12px;
-  border-radius: 999px;
+  border-radius: 7px;
   border: 1px solid var(--glass-line-soft);
   background: var(--fill);
   color: var(--ink-dim);
@@ -1250,7 +1176,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   gap: 7px;
   height: 34px;
   padding: 0 14px;
-  border-radius: 999px;
+  border-radius: 7px;
   border: 1px solid var(--glass-line);
   background: var(--fill);
   color: var(--ink);
@@ -1314,13 +1240,13 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   transition: transform .3s var(--ease-out), box-shadow .3s, border-color .3s;
 }
 
-.model-card:hover { transform: translateY(-2px); box-shadow: var(--shadow); border-color: rgba(11, 11, 12, .18); }
+.model-card:hover { border-color: var(--ink); }
 
 .model-card::after {
   content: "";
   position: absolute;
   inset: -60% -40%;
-  background: linear-gradient(64deg, transparent 45%, rgba(17, 17, 19, .04) 50%, transparent 55%);
+  background: none;
   opacity: 0;
   transition: opacity .4s;
   pointer-events: none;
@@ -1328,7 +1254,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
 
 .model-card:hover::after { opacity: 1; }
 
-.model-card.is-active { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink), var(--shadow-soft); }
+.model-card.is-active { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
 
 .mc-top { display: flex; align-items: flex-start; gap: 12px; }
 
@@ -1354,7 +1280,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   font-size: 11px;
   letter-spacing: .02em;
   padding: 3px 9px;
-  border-radius: 999px;
+  border-radius: 7px;
   border: 1px solid var(--glass-line);
   background: transparent;
   color: var(--ink-dim);
@@ -1370,7 +1296,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
 
 .progress {
   height: 5px;
-  border-radius: 999px;
+  border-radius: 7px;
   background: var(--fill-strong);
   overflow: hidden;
 }
@@ -1379,7 +1305,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   display: block;
   height: 100%;
   width: 0%;
-  border-radius: 999px;
+  border-radius: 7px;
   background: var(--ink);
   transition: width .45s var(--ease-out);
 }
@@ -1450,9 +1376,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
 }
 
 .sheet::backdrop {
-  background: rgba(240, 240, 241, .62);
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
+  background: rgba(10, 10, 10, .28);
 }
 
 .sheet-inner {
@@ -1503,7 +1427,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   cursor: pointer;
 }
 
-.field select:focus, .field textarea:focus { border-color: var(--ink); box-shadow: 0 0 0 3px rgba(17, 17, 19, .07); }
+.field select:focus, .field textarea:focus { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
 
 .field input {
   height: 44px;
@@ -1517,7 +1441,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   transition: border-color .2s, box-shadow .3s;
 }
 
-.field input:focus { border-color: var(--ink); box-shadow: 0 0 0 3px rgba(17, 17, 19, .07); }
+.field input:focus { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
 .field-note { margin: -4px 0 0; font-size: 12px; color: var(--ink-faint); }
 
 .sheet-error {
@@ -1559,7 +1483,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
 }
 
 .toast.out { animation: toast-out .3s var(--ease) forwards; }
-.toast .bar { flex: none; width: 3px; border-radius: 999px; background: var(--accent); align-self: stretch; }
+.toast .bar { flex: none; width: 3px; border-radius: 7px; background: var(--accent); align-self: stretch; }
 .toast.err .bar { background: var(--bad); }
 .toast.ok .bar { background: var(--good); }
 
@@ -1692,7 +1616,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
 }
 
 .key-dot { width: 8px; height: 8px; border-radius: 50%; background: rgba(11, 11, 12, .22); }
-.key-dot.on { background: var(--ink); box-shadow: 0 0 0 3px rgba(17, 17, 19, .10); }
+.key-dot.on { background: var(--ink); box-shadow: 0 0 0 2px rgba(10, 10, 10, .18); }
 .key-dot.off { background: transparent; border: 1px solid rgba(11, 11, 12, .35); }
 
 .key-name {
@@ -1780,11 +1704,8 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   box-shadow: 0 0 0 1px var(--ink), var(--shadow-soft);
 }
 .crew-card.is-off { opacity: .5; }
-.crew-emoji {
-  font-size: 24px;
-  line-height: 1;
-  filter: drop-shadow(0 2px 4px rgba(17, 17, 19, .18));
-}
+.crew-face { flex: none; display: grid; place-items: center; }
+.crew-face .face { display: block; }
 .crew-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .crew-name { font-weight: 650; font-size: 14px; letter-spacing: .01em; }
 .crew-tag { font-size: 12px; color: var(--ink-faint); }
@@ -1794,7 +1715,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   letter-spacing: .04em;
   text-transform: uppercase;
   padding: 2px 6px;
-  border-radius: 999px;
+  border-radius: 7px;
   border: 1px solid var(--glass-line);
   color: var(--ink-faint);
 }
@@ -1827,7 +1748,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   font: inherit;
   font-size: 13px;
   padding: 6px 12px;
-  border-radius: 999px;
+  border-radius: 7px;
   cursor: pointer;
 }
 .room-tab.is-active {
@@ -1841,7 +1762,7 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   gap: 6px;
   font-size: 13px;
   padding: 5px 11px;
-  border-radius: 999px;
+  border-radius: 7px;
   border: 1px solid var(--ink);
   background: var(--ink);
   color: #fff;
@@ -1869,11 +1790,6 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
 .crew-turn .avatar {
   width: 30px; height: 30px;
   display: grid; place-items: center;
-  border-radius: 10px;
-  font-size: 16px;
-  background: var(--ink);
-  border: 1px solid var(--ink);
-  color: #fff;
   flex: none;
 }
 .crew-turn .bubble {
@@ -2037,9 +1953,19 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   min-width: 0;
 }
 
-.gc-emoji {
-  font-size: 20px;
-  line-height: 1;
+/* a gallery entry is a shape with its initial, not an emoji glyph */
+.gc-glyph {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--ink);
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 650;
+  text-transform: uppercase;
+  background: var(--paper);
 }
 
 .gc-title {
@@ -2073,6 +1999,84 @@ body.side-collapsed .main { margin-left: calc(var(--sidebar-mini) + 28px); }
   display: flex;
   justify-content: flex-end;
   margin-top: auto;
+}
+
+/* ------------------------------------------------------------------- faces */
+
+/* Agent faces are SVG shapes with eyes, seeded from the agent name. They keep
+   the palette strictly ink-on-paper and need no emoji font. */
+.face { display: block; overflow: visible; }
+.face-eyes {
+  transform-origin: 20px 19px;
+  animation: face-blink 7.4s var(--ease) infinite;
+}
+
+@keyframes face-blink {
+  0%, 93%, 100% { transform: scaleY(1); }
+  96% { transform: scaleY(.08); }
+}
+
+.face-you {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  border: 1px solid var(--glass-line);
+  font-size: 10px;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+  background: var(--paper);
+}
+
+.room-emoji, .tool-emoji, .audit-emoji {
+  display: inline-grid;
+  place-items: center;
+  vertical-align: -4px;
+  margin-right: 6px;
+}
+
+.crew-who {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#mikaFace { display: inline-grid; place-items: center; vertical-align: -4px; margin-right: 5px; }
+.mika-face { display: inline-grid; place-items: center; }
+
+/* face picker in the new-agent sheet */
+.face-field { min-width: 0; }
+.face-pick {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  padding: 0 10px;
+  border: 1px solid var(--glass-line);
+  border-radius: var(--r-md);
+}
+
+.face-preview {
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  border: 1px solid var(--glass-line-soft);
+  background: var(--paper);
+}
+
+.ghost.tiny {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  margin-left: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .face-eyes { animation: none; }
 }
 )VIC_CSS";
 const char kui_app_js[] = R"VIC_JS(/* Vic Studio - UI logic. Vanilla JS, no framework, no build step.
@@ -2184,6 +2188,70 @@ const esc = (s) =>
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+
+/* Agent faces: a shape with eyes, drawn as SVG so they need no emoji font and
+   stay inside the black-and-white palette. The shape and fill come from the
+   seed, so an agent keeps the same face everywhere and across reloads. */
+const FACE_SHAPES = ['circle', 'squircle', 'hex', 'capsule', 'diamond', 'triangle', 'arch', 'pentagon'];
+
+function faceHash(seed) {
+  let h = 2166136261;
+  const text = String(seed || 'agent');
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function faceBody(shape) {
+  switch (shape) {
+    case 'circle': return '<circle cx="20" cy="20" r="15.5"/>';
+    case 'squircle': return '<rect x="4.5" y="4.5" width="31" height="31" rx="10.5"/>';
+    case 'hex': return '<path d="M20 4.5l13.4 7.75v15.5L20 35.5l-13.4-7.75v-15.5z"/>';
+    case 'capsule': return '<rect x="10.5" y="4.5" width="19" height="31" rx="9.5"/>';
+    case 'diamond': return '<path d="M20 4.5l15.5 15.5L20 35.5 4.5 20z"/>';
+    case 'triangle': return '<path d="M20 5.5l15 26H5z"/>';
+    case 'arch': return '<path d="M20 4.5c8.56 0 15.5 6.94 15.5 15.5v15.5h-31V20C4.5 11.44 11.44 4.5 20 4.5z"/>';
+    default: return '<path d="M20 4.5l14.7 10.7-5.6 17.3H10.9L5.3 15.2z"/>';
+  }
+}
+
+/* size in px; seed is the agent id, name or a stored "#n" */
+function agentFace(seed, size) {
+  const px = size || 34;
+  const h = faceHash(seed);
+  const shape = FACE_SHAPES[h % FACE_SHAPES.length];
+  const dark = ((h >>> 9) & 7) > 1;
+  const ink = '#0a0a0a';
+  const eye = dark ? '#ffffff' : ink;
+  // Shape, tilt, eye gap and eye size all come from the seed, so two agents
+  // that draw the same outline still read as different faces.
+  const dx = 4.9 + ((h >>> 21) % 5) * 0.42;
+  const ey = 18.4 + ((h >>> 25) % 4) * 0.5;
+  const r = 2.55 + ((h >>> 13) % 5) * 0.17;
+  const tilt = (((h >>> 3) % 7) - 3) * 7;
+  const delay = (((h >>> 17) % 600) / 100).toFixed(2);
+  return `<svg class="face" viewBox="0 0 40 40" width="${px}" height="${px}" aria-hidden="true" focusable="false">` +
+    `<g fill="${dark ? ink : '#ffffff'}" stroke="${ink}" stroke-width="${dark ? 3.4 : 1.7}" stroke-linejoin="round"` +
+    ` transform="rotate(${tilt} 20 20)">${faceBody(shape)}</g>` +
+    `<g class="face-eyes" fill="${eye}" style="animation-delay:${delay}s">` +
+    `<circle cx="${(20 - dx).toFixed(2)}" cy="${ey.toFixed(2)}" r="${r.toFixed(2)}"/>` +
+    `<circle cx="${(20 + dx).toFixed(2)}" cy="${ey.toFixed(2)}" r="${r.toFixed(2)}"/></g></svg>`;
+}
+
+/* A stored "#n" is a face the user picked; anything else (a legacy emoji)
+   falls back to the agent's identity so every agent gets its own shape. */
+function faceSeed(agent) {
+  if (!agent) return 'shell';
+  const stored = String(agent.emoji || '').trim();
+  if (/^#\d+$/.test(stored)) return stored;
+  return `${agent.name || 'agent'}|${String(agent.id || '').slice(-3)}`;
+}
+
+function agentName(agent) {
+  return agent && agent.name ? agent.name : 'agent';
+}
 
 function bytes(n) {
   const u = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
@@ -3212,10 +3280,12 @@ function crewTurn(message) {
   node.className = 'turn crew-turn';
   const who = message.role === 'user' ? { name: 'you', emoji: '', color: '' } : message;
   const agent = message.agent ? crewAgent(message.agent) : null;
-  const color = '#0b0b0c';
   const tool = message.role === 'tool';
+  const face = who.name === 'you'
+    ? '<span class="face-you">you</span>'
+    : agentFace(agent ? faceSeed(agent) : faceSeed(who), 30);
   node.innerHTML = `
-    <div class="avatar" style="--accent:${esc(color)}">${esc(who.emoji || '🙂')}</div>
+    <div class="avatar">${face}</div>
     <div class="bubble${tool ? ' tool' : ''}">
       <div class="turn-head">
         <span class="who">${esc(who.name || 'agent')}</span>
@@ -3252,7 +3322,7 @@ function crewRenderList() {
     card.className = `crew-card${crew.room === agent.id ? ' is-active' : ''}${agent.enabled ? '' : ' is-off'}`;
     card.style.setProperty('--accent', '#0b0b0c');
     card.innerHTML = `
-      <span class="crew-emoji">${esc(agent.emoji)}</span>
+      <span class="crew-face">${agentFace(faceSeed(agent), 38)}</span>
       <span class="crew-body">
         <span class="crew-name">${esc(agent.name)}</span>
         <span class="crew-tag">${esc(agent.tagline || 'no tagline')}</span>
@@ -3283,14 +3353,14 @@ function crewSetRoom(room) {
   const agent = crewAgent(room);
   if (agent) {
     dm.hidden = false;
-    dm.innerHTML = `<span class="room-emoji">${esc(agent.emoji)}</span> ${esc(agent.name)}`;
+    dm.innerHTML = `<span class="room-emoji">${agentFace(faceSeed(agent), 20)}</span> ${esc(agent.name)}`;
     dm.style.setProperty('--accent', '#0b0b0c');
     crewEls.note().innerHTML = agent.perms.container
       ? `Direct line. ${esc(agent.name)} can run commands in its own container${
           agent.perms.approval ? ' — you approve each one' : ''
         }. Workspace: <code>${esc(agent.workspace || '')}</code>`
       : `Direct line. ${esc(agent.name)} has no container; it can still write in its own workspace.`;
-    crewEls.who().textContent = `${agent.emoji} ${agent.name}`;
+    crewEls.who().innerHTML = `${agentFace(faceSeed(agent), 18)} <span>${esc(agent.name)}</span>`;
     crewEls.input().placeholder = `Message ${agent.name}…`;
     crewEls.shell().hidden = !agent.perms.container;
     crewEls.shellCmd().placeholder = `run in ${agent.name}'s container…`;
@@ -3298,7 +3368,7 @@ function crewSetRoom(room) {
     dm.hidden = true;
     crewEls.note().textContent =
       'Mika is the shared room: every agent answers in turn, and they all share one machine.';
-    crewEls.who().textContent = '🫧 Mika';
+    crewEls.who().innerHTML = `${agentFace('mika', 18)} <span>Mika</span>`;
     crewEls.input().placeholder = 'Say something to the crew…';
     crewEls.shell().hidden = true;
   }
@@ -3499,7 +3569,7 @@ function crewToolCard(agent, command, waiting, reason) {
   card.className = 'tool-card';
   card.innerHTML = `
     <div class="tool-head">
-      <span class="tool-emoji">${esc(agent?.emoji || '🖥️')}</span>
+      <span class="tool-emoji">${agentFace(faceSeed(agent), 18)}</span>
       <span class="tool-title">${esc(agent?.name || 'agent')} wants to run</span>
       <code class="tool-cmd">${esc(command)}</code>
     </div>
@@ -3578,7 +3648,7 @@ async function crewParallel() {
   try {
     const data = await api('/api/agents/parallel', { method: 'POST', body: { command } });
     const lines = (data.results || [])
-      .map((r) => `${r.emoji} ${r.name}: ${r.ok ? 'ok' : 'failed'}${r.output ? ` — ${r.output.trim().split('\n')[0]}` : r.error ? ` — ${r.error}` : ''}`)
+      .map((r) => `${r.name}: ${r.ok ? 'ok' : 'failed'}${r.output ? ` — ${r.output.trim().split('\n')[0]}` : r.error ? ` — ${r.error}` : ''}`)
       .join('\n');
     window.alert(`Ran on ${data.results.length} machines in parallel:\n\n${lines}`);
   } catch (err) {
@@ -3597,7 +3667,7 @@ async function crewAudit() {
       row.className = `audit-row ${entry.ok ? 'ok' : 'bad'}`;
       row.innerHTML = `
         <span class="audit-time">${esc((entry.at || '').replace('T', ' ').replace('Z', ''))}</span>
-        <span class="audit-emoji">${esc(agent ? agent.emoji : '🖥️')}</span>
+        <span class="audit-emoji">${agentFace(faceSeed(agent), 18)}</span>
         <span class="audit-agent">${esc(agent ? agent.name : entry.agent)}</span>
         <span class="audit-action">${esc(entry.action)}</span>
         <code class="audit-detail">${esc(entry.detail)}</code>
@@ -3612,9 +3682,20 @@ async function crewAudit() {
   }
 }
 
+function crewFaceSeed() {
+  const typed = $('#crewEmoji').value.trim();
+  return typed || $('#crewName').value.trim() || 'agent';
+}
+
+function crewFacePreview() {
+  const box = $('#crewFacePreview');
+  if (box) box.innerHTML = agentFace(crewFaceSeed(), 40);
+}
+
 function crewNewAgent() {
   $('#crewName').value = '';
-  $('#crewEmoji').value = '🤖';
+  $('#crewEmoji').value = '';
+  crewFacePreview();
   $('#crewTagline').value = '';
   $('#crewPersona').value = '';
   $('#permContainer').checked = false;
@@ -3629,7 +3710,7 @@ async function crewCreate(event) {
   event.preventDefault();
   const body = {
     name: $('#crewName').value.trim(),
-    emoji: $('#crewEmoji').value.trim() || '🤖',
+    emoji: $('#crewEmoji').value.trim(),
     tagline: $('#crewTagline').value.trim(),
     persona: $('#crewPersona').value.trim() || `You are ${$('#crewName').value.trim()}. Answer briefly.`,
     perms: {
@@ -3644,7 +3725,7 @@ async function crewCreate(event) {
   try {
     await api('/api/agents', { method: 'POST', body });
     crewEls.dialog().close();
-    toast(`${body.emoji} ${body.name} joined the crew`);
+    toast(`${body.name} joined the crew`);
     await crewRefresh();
   } catch (err) {
     const box = $('#crewError');
@@ -3678,6 +3759,15 @@ function wireCrew() {
     tab.addEventListener('click', () => crewSetRoom('mika'));
   });
   $('#crewAddBtn').addEventListener('click', crewNewAgent);
+  $('#crewName').addEventListener('input', crewFacePreview);
+  $('#crewFaceShuffle').addEventListener('click', () => {
+    const current = parseInt(($('#crewEmoji').value || '').replace(/^#/, ''), 10) || 0;
+    $('#crewEmoji').value = `#${(current + 7) % 64}`;
+    crewFacePreview();
+  });
+  const mika = $('#mikaFace');
+  if (mika) mika.innerHTML = agentFace('mika', 18);
+  crewEls.who().innerHTML = `${agentFace('mika', 18)} <span>Mika</span>`;
   $('#crewForm').addEventListener('submit', crewCreate);
   $('#crewCancel').addEventListener('click', () => crewEls.dialog().close());
   $('#crewClearBtn').addEventListener('click', crewClear);
@@ -3715,7 +3805,7 @@ const char kui_gallery_js[] = R"VIC_GALLERY_JS(// Model gallery: a curated list 
     const label = busy === model.id ? 'Starting…' : model.downloaded ? 'Download again' : 'Import';
     node.innerHTML = `
       <div class="gc-top">
-        <span class="gc-emoji" aria-hidden="true">${esc(model.emoji)}</span>
+        <span class="gc-glyph" aria-hidden="true">${esc((model.name || '?').trim().charAt(0))}</span>
         <div class="gc-title">
           <div class="gc-name">${esc(model.name)}</div>
           <div class="gc-repo">${esc(model.repo)}</div>

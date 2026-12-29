@@ -161,7 +161,7 @@
       <div class="crew-room">
         <div class="room-head">
           <div class="room-tabs" role="tablist">
-            <button class="room-tab is-active" data-room="mika" role="tab">🫧 Mika</button>
+            <button class="room-tab is-active" data-room="mika" role="tab"><span id="mikaFace"></span> Mika</button>
             <span class="room-dm" id="roomDm" hidden></span>
           </div>
           <div class="room-tools">
@@ -185,7 +185,7 @@
         <form class="composer crew-composer" id="crewComposer">
           <textarea id="crewInput" rows="1" placeholder="Say something to the crew&hellip;" spellcheck="false"></textarea>
           <div class="composer-bar">
-            <span class="crew-who" id="crewWho">🫧 Mika</span>
+            <span class="crew-who" id="crewWho"></span>
             <div class="grow"></div>
             <button type="button" class="stop" id="crewStop" hidden><span></span>Stop</button>
             <button type="submit" class="send" aria-label="Send">
@@ -391,12 +391,16 @@
 <dialog class="sheet" id="crewDialog">
   <form method="dialog" class="sheet-inner" id="crewForm">
     <h3>New agent</h3>
-    <p class="sheet-sub">A name, an emoji and a personality. Permissions stay off until you grant them.</p>
+    <p class="sheet-sub">A name, a personality, and a face drawn from the name. Permissions stay off until you grant them.</p>
     <div class="crew-form-row">
-      <label class="field emoji-field">
-        <span>Emoji</span>
-        <input id="crewEmoji" value="🤖" maxlength="4" spellcheck="false">
-      </label>
+      <div class="field face-field">
+        <span>Face</span>
+        <div class="face-pick">
+          <span class="face-preview" id="crewFacePreview"></span>
+          <button type="button" class="ghost tiny" id="crewFaceShuffle">shuffle</button>
+        </div>
+        <input type="hidden" id="crewEmoji" value="">
+      </div>
       <label class="field">
         <span>Name</span>
         <input id="crewName" placeholder="Mika" spellcheck="false" required>
