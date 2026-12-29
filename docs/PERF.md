@@ -16,6 +16,7 @@ vic demo -o /tmp/dense_f16.vic ... --scheme f16
 vic demo -o /tmp/dense_f32.vic ... --scheme f32
 vic demo -o /tmp/moe8.vic      --hidden 512 --layers 6 --ffn 512 --experts 8 --scheme q4
 vic bench /tmp/dense_f16.vic --prompt-len 512
+
 ```
 
 ## Phase 4: stream half weights, group MoE prefill
@@ -100,7 +101,46 @@ against a reference buffer that the previous row had overwritten, which is why
 `vic ax --bench` used to print `MISMATCH` next to correct q4 kernels. Each
 kernel family now keeps its own reference.)
 
-## Correctness of both changes
+## Device offload: correctness, and a speed gate
+
+There is no GPU in this container, but OpenCL has a portable software
+implementation, so the offload path can be *exercised* even when it cannot be
+made fast:
+
+```
+apt-get install -y pocl-opencl-icd ocl-icd-libopencl1
+make -j ARCH= BUILD=build-gpu AX_GPU=1
+VIC_AX_GPU=1 ./build-gpu/tests gpu            # 65/65 checks
+VIC_AX_GPU=1 ./build-gpu/tests forward        # 333/333
+VIC_AX_GPU=1 ./build-gpu/tests architectures  # 87/87
+```
+
+With `VIC_AX_GPU=1` every q4/q8 matmul of every test model goes through the
+OpenCL kernels, and the results match the CPU `--precision fp32` path to
+`7.7e-7` on logits whose magnitude is 1.7 - that is fp32 summation order, not
+drift. Before this, the offload path had never run in CI at all.
+
+POCL is a CPU implementation, and it is *slow*: one 512x2048 q8 GEMV takes
+0.44 ms against 0.08 ms for the AVX-512 kernels (0.18x), and a 128-token prompt
+prefill drops from 2115 to 188 tok/s. That would have been the default on any
+machine with a CPU OpenCL runtime installed (POCL ships with many distros,
+Intel's CPU runtime with its drivers), because the self-test only checked
+*correctness*.
+
+So the backend is now timed before it is trusted. At init it runs one
+512x2048 q8 GEMV on the backend and on the selected CPU kernel, and keeps the
+backend only if it is at least 10% faster:
+
+```
+gpu : opencl - slower than the cpu kernels: 0.18x the cpu gemv (0.442 ms vs 0.081 ms); not used (VIC_AX_GPU=1 forces it)
+```
+
+`VIC_AX_GPU=1` forces it on (driver bring-up, and the test run above),
+`VIC_AX_GPU=0` turns the backend off. With the gate in place a build with
+OpenCL and a slow driver benchmarks exactly like the CPU build (2122 vs 2115
+tok/s prefill on the q8 demo) and produces bit-identical logits.
+
+## Correctness of the CPU changes
 
 - `vic-ax wide/blocked prefill kernels` checks `gemv_f16` and `gemm_f16` against
   the scalar reference on every tier the host supports (scalar, AVX2, AVX-512,
@@ -113,9 +153,8 @@ kernel family now keeps its own reference.)
 
 ## Where the remaining time goes
 
-`vic ax` on this host reports `gpu: none - not built` and
-`npu: none (2 validated of 2 discovered)`: there is no GPU or NPU here, so the
-device backends are validated but unmeasured in this log. The CPU numbers above
-are bandwidth bound - decode reads the whole weight file once per token (39 MiB
+`vic ax` on this host reports `npu: none (2 validated of 2 discovered)`: there is
+no NPU here, so the plugin ABI is validated (both built-in backends, against the
+scalar oracle) but unmeasured. The CPU numbers above are bandwidth bound - decode reads the whole weight file once per token (39 MiB
 at 688 tok/s is ~27 GB/s of effective traffic on two cores), which is why the
 f16 change helped and why q4 stays fastest per token when the model is large.

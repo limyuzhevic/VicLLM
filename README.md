@@ -178,8 +178,9 @@ bench/run_kv_quality.sh model.vic                    # KV perplexity sweep
 VIC_AX_WIDE=0 ./build/vic bench model.vic            # A/B against phase-1 kernels
 ```
 
-`VIC_AX`, `VIC_AX_PRECISION`, `VIC_AX_THREADS`, `VIC_AX_WIDE` and
-`VIC_NPU_PLUGIN` do the same through the environment. The default worker count is the number of physical cores (SMT
+`VIC_AX`, `VIC_AX_PRECISION`, `VIC_AX_THREADS`, `VIC_AX_WIDE`, `VIC_AX_F16`,
+`VIC_MOE_GROUPED`, `VIC_AX_GPU` and `VIC_NPU_PLUGIN` do the same through the
+environment. The default worker count is the number of physical cores (SMT
 siblings make these small GEMVs slower), bounded by any cgroup CPU quota.
 
 The GPU backend has two providers behind one interface. On macOS the Metal
@@ -191,7 +192,20 @@ loaded through `dlopen` so the default build keeps its no-dependency promise.
 
 Both providers are gated the same way: on first use they run every kernel
 against the scalar CPU reference, and a mismatch, a failed kernel build or a
-missing device simply leaves the CPU kernels in charge.
+missing device simply leaves the CPU kernels in charge. They are also **timed**:
+one 512x2048 q8 GEMV on the device and on the CPU, and the device is kept only
+if it is at least 10% faster. Correctness alone is not a reason to offload -
+POCL and Intel's CPU OpenCL runtime pass the self-test and then run five to ten
+times slower than the AVX kernels, which used to make any machine with a CPU
+OpenCL driver installed slower by default. `vic ax` prints the ratio:
+
+```
+gpu       : metal - ready, <ratio>x the cpu gemv (<ms> vs <ms>)
+gpu       : opencl - slower than the cpu kernels: 0.18x the cpu gemv (0.442 ms vs 0.081 ms); not used
+```
+
+`VIC_AX_GPU=1` forces a provider on (driver bring-up, or `VIC_AX_GPU=1
+./build/tests gpu` to validate one), `VIC_AX_GPU=0` turns it off.
 
 There is **no CUDA, ROCm, Vulkan, SYCL or DirectML backend**. `--device cuda`,
 `--device rocm`, `--device vulkan`, `--device opencl` and `--device metal` are

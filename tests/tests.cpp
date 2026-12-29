@@ -1136,6 +1136,11 @@ void test_gpu_backend() {
     for (std::size_t i = 0; i < x.size(); ++i) x[i] = float(static_cast<int>(i % 11) - 5);
 
     if (!gpu.ready) {
+        // No provider, or one the speed gate turned down: every entry point
+        // declines instead of computing garbage. Say which, so a CI run on a
+        // machine with OpenCL (POCL) explains itself; VIC_AX_GPU=1 forces the
+        // backend on and runs the real checks below.
+        if (gpu.compiled && !gpu.reason.empty()) std::cerr << "  note: gpu " << gpu.api << ": " << gpu.reason << "\n";
         // No provider: every entry point declines instead of computing garbage.
         std::vector<float> y(static_cast<std::size_t>(tokens) * out_dim, 0.0f);
         CHECK(!ax::gpu_gemv_q4(q4.data(), scales.data(), x.data(), y.data(), out_dim, in_dim, group));

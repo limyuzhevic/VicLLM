@@ -105,6 +105,15 @@ determinism, context overflow.
   `linear`, `llama3`, `yarn`, `dynamic`; anything else is an error. New variants
   go into `build_rope_table` in `model.cpp` and need a case in
   `test_rope_scaling`.
+* **A GPU backend must be faster, not just correct**: `accept_backend` in
+  `ax_gpu.cpp` runs the self-test *and* times one 512x2048 q8 GEMV against the
+  selected CPU kernel, refusing anything under 1.1x. Without that gate a CPU
+  OpenCL driver (POCL, Intel's CPU runtime) silently becomes the default and
+  costs 5-10x. `VIC_AX_GPU=1` forces it on for driver bring-up, `=0` disables
+  it. To exercise the offload path on a machine with no GPU:
+  `apt-get install pocl-opencl-icd`, `make AX_GPU=1`, then
+  `VIC_AX_GPU=1 ./build/tests gpu` (65 checks, every kernel against the scalar
+  reference).
 * **Vic-AX validates before it trusts**: `select_isa`/`init_once` run each tier
   on synthetic q4/q8/f32/RMSNorm data and compare with the scalar kernel. Never
   select a tier without validation; a kernel bug must degrade to scalar, not to

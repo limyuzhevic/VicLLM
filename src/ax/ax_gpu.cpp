@@ -11,7 +11,10 @@
 // wrong result can only cost speed, never accuracy.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -555,21 +558,124 @@ bool verify_backend(const GpuBackend& be) {
     return true;
 }
 
+// A correct backend can still be the wrong choice: POCL and Intel's CPU OpenCL
+// runtime pass the self-test and then run ten times slower than the AVX kernels
+// they replace. Time one q8 GEMV on both and keep the backend only if it wins.
+// VIC_AX_GPU=1 forces it on (driver bring-up), VIC_AX_GPU=0 turns it off.
+enum class Force { Auto, On, Off };
+
+Force force_mode() {
+    static const Force mode = [] {
+        const char* v = std::getenv("VIC_AX_GPU");
+        if (v == nullptr) return Force::Auto;
+        if (v[0] == '0' || v[0] == 'n' || v[0] == 'N') return Force::Off;
+        if (v[0] == '1' || v[0] == 'y' || v[0] == 'Y') return Force::On;
+        return Force::Auto;
+    }();
+    return mode;
+}
+
+struct Speed {
+    double gpu_ms = 0.0;
+    double cpu_ms = 0.0;
+};
+
+Speed compare_gemv(const GpuBackend& be) {
+    const int out_dim = 512, in_dim = 2048, group = 32, groups = in_dim / group;
+    std::vector<std::int8_t> q8(static_cast<std::size_t>(out_dim) * in_dim);
+    std::vector<std::uint16_t> scales(static_cast<std::size_t>(out_dim) * groups);
+    std::vector<float> x(static_cast<std::size_t>(in_dim)), y(static_cast<std::size_t>(out_dim));
+    for (std::size_t i = 0; i < q8.size(); ++i) {
+        q8[i] = static_cast<std::int8_t>((static_cast<int>(i * 53) % 255) - 127);
+    }
+    for (std::size_t i = 0; i < scales.size(); ++i) scales[i] = float_to_half(0.004f + 0.0005f * float(i % 7));
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = float(static_cast<int>(i % 11) - 5) * 0.1f;
+
+    // Run until the measurement is long enough to be stable: one GEMV is tens of
+    // microseconds on the CPU, which is inside timer noise.
+    auto time_it = [&](auto fn) {
+        const auto t0 = std::chrono::steady_clock::now();
+        int reps = 0;
+        do {
+            fn();
+            ++reps;
+        } while (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() < 20.0 &&
+                 reps < 2000);
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
+    };
+
+    Speed speed;
+    // First call uploads the weights and builds the program; time the steady
+    // state, which is what every later matmul sees.
+    if (!be.gemv_q8(q8.data(), scales.data(), x.data(), y.data(), out_dim, in_dim, group)) return speed;
+    speed.gpu_ms = time_it([&] {
+        be.gemv_q8(q8.data(), scales.data(), x.data(), y.data(), out_dim, in_dim, group);
+    });
+
+    const Kernels& k = kernels();
+    const auto cpu = [&] {
+        if (k.gemv_q8_f32 != nullptr) {
+            k.gemv_q8_f32(q8.data(), scales.data(), x.data(), y.data(), out_dim, in_dim, group);
+        } else {
+            scalar_kernels().gemv_q8_f32(q8.data(), scales.data(), x.data(), y.data(), out_dim, in_dim, group);
+        }
+    };
+    cpu();
+    speed.cpu_ms = time_it(cpu);
+
+    if (be.forget != nullptr) {
+        be.forget(q8.data(), q8.size());
+        be.forget(scales.data(), scales.size() * sizeof(std::uint16_t));
+    }
+    return speed;
+}
+
+// Fills g_status and returns whether the backend may be used.
+bool accept_backend(const GpuBackend& be) {
+    const Force force = force_mode();
+    if (force == Force::Off) {
+        g_status.reason = "disabled by VIC_AX_GPU=0";
+        return false;
+    }
+    if (!verify_backend(be)) {
+        g_status.reason = "self-test failed (GPU output != CPU reference)";
+        return false;
+    }
+    if (force == Force::On) {
+        g_status.reason = "ready (forced by VIC_AX_GPU=1)";
+        return true;
+    }
+    const Speed speed = compare_gemv(be);
+    if (speed.gpu_ms <= 0.0 || speed.cpu_ms <= 0.0) {
+        g_status.reason = "ready (speed not measured)";
+        return true;
+    }
+    const double ratio = speed.cpu_ms / speed.gpu_ms;
+    char text[160];
+    std::snprintf(text, sizeof(text), "%.2fx the cpu gemv (%.3f ms vs %.3f ms)", ratio, speed.gpu_ms,
+                  speed.cpu_ms);
+    if (ratio < 1.1) {
+        g_status.reason = std::string("slower than the cpu kernels: ") + text +
+                          "; not used (VIC_AX_GPU=1 forces it)";
+        return false;
+    }
+    g_status.reason = std::string("ready, ") + text;
+    return true;
+}
+
 void init() {
     if (g_status.compiled) return;
     g_status.compiled = true;
 
 #if defined(VIC_AX_METAL)
     if (init_metal()) {
-        if (!verify_backend(g_backend)) {
-            g_status.reason = "metal: self-test failed (GPU output != CPU reference)";
+        if (!accept_backend(g_backend)) {
             g_backend = GpuBackend{};
             return;
         }
         g_backend_set = true;
         g_status.ready = true;
         g_status.prefill = true;
-        g_status.reason = "ready";
         return;
     }
 #endif
@@ -578,15 +684,13 @@ void init() {
     if (!init_opencl()) return;
     g_backend = GpuBackend{"opencl", opencl_gemv_q4, opencl_gemv_q8, opencl_gemv_f32, opencl_gemm_q4, opencl_gemm_q8,
                            opencl_forget};
-    if (!verify_backend(g_backend)) {
-        g_status.reason = "self-test failed (GPU output != CPU reference)";
+    if (!accept_backend(g_backend)) {
         g_backend = GpuBackend{};
         return;
     }
     g_backend_set = true;
     g_status.ready = true;
     g_status.prefill = true;
-    g_status.reason = "ready";
 #elif !defined(VIC_AX_METAL)
     g_status.reason = "not built (make AX_GPU=1, or build on macOS for Metal)";
 #endif

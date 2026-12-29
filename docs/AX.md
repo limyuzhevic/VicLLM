@@ -74,6 +74,17 @@ is fetched once per four tokens instead of once per token. Decode traffic is
 halved and the f32 weight cache is no longer involved; `VIC_AX_F16=0` restores
 the dequantise-to-f32 path. Numbers: [PERF.md](PERF.md).
 
+### Choosing a device
+
+A provider has to pass two gates, in order. `verify_backend` runs every entry
+point on a synthetic layer and compares with the scalar kernels; then
+`compare_gemv` times one 512x2048 q8 GEMV on the device and on the selected CPU
+kernel, and the device is used only if it is at least 10% faster. Correctness
+alone is not enough: POCL and Intel's CPU OpenCL runtime are correct and five to
+ten times slower than the AVX kernels. `VIC_AX_GPU=1` forces the backend on
+(driver bring-up), `VIC_AX_GPU=0` turns it off, and `vic ax` prints the measured
+ratio either way. Numbers: [PERF.md](PERF.md).
+
 ### Attention helpers
 
 `dot_f32`, `axpy_f32` and the single-row dequantisers `dequant_f16`,
