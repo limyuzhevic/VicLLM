@@ -1700,6 +1700,7 @@ void test_studio() {
     options.models_dir = (std::filesystem::path(server_home) / "models").string();
     options.kv_quant = "q8";
     options.autoload = false;
+    options.self = "build/vic";  // the MCP page offers this binary as a server
     Studio studio(options);
     std::string start_error;
     CHECK(studio.start(&start_error));
@@ -1747,6 +1748,45 @@ void test_studio() {
     const HttpReply box_reply = http_call(port, "POST", "/api/box/run", json::dump(box_body));
     CHECK(box_reply.status == 200);                                        // a stream, always
     CHECK(box_reply.body.find("\"type\":\"error\"") != std::string::npos);  // either not root or no image
+    // ---- the MCP registry and a probe that really starts the server
+    const HttpReply mcp_reply = http_call(port, "GET", "/api/mcp");
+    CHECK(mcp_reply.status == 200);
+    json::Value mcp = json::parse(mcp_reply.body);
+    CHECK(mcp.find("servers")->array.size() == 1);
+    CHECK(mcp.find("servers")->array[0].find("builtin")->bool_or(false));
+    CHECK(mcp.find("servers")->array[0].find("command")->str_or("") == "build/vic");
+    CHECK(mcp.find("client")->find("command")->str_or("") == "build/vic");
+    CHECK(mcp.find("registry")->str_or("").find("mcp.json") != std::string::npos);
+    const std::string builtin_id = mcp.find("servers")->array[0].find("id")->str_or("");
+    if (std::filesystem::exists("build/vic")) {
+        const HttpReply probe_reply = http_call(port, "POST", "/api/mcp/" + builtin_id + "/probe");
+        CHECK(probe_reply.status == 200);
+        const json::Value probe = json::parse(probe_reply.body);
+        CHECK(probe.find("ok")->bool_or(false));
+        CHECK(probe.find("protocol")->str_or("") == "2025-06-18");
+        CHECK(probe.find("tools")->array.size() == 4);
+    } else {
+        std::cout << "  (skipping the MCP probe: build/vic is not built yet)\n";
+    }
+    json::Value ghost = json::Value::object_of();
+    ghost.set("name", json::Value::string_of("Ghost"));
+    ghost.set("command", json::Value::string_of("build/vic-nope"));
+    const HttpReply mcp_added = http_call(port, "POST", "/api/mcp", json::dump(ghost));
+    CHECK(mcp_added.status == 200);
+    const json::Value after_add = json::parse(mcp_added.body);
+    CHECK(after_add.find("servers")->array.size() == 2);
+    const std::string ghost_id = after_add.find("servers")->array[1].find("id")->str_or("");
+    CHECK(!ghost_id.empty());
+    const HttpReply ghost_probe = http_call(port, "POST", "/api/mcp/" + ghost_id + "/probe");
+    CHECK(ghost_probe.status == 200);
+    CHECK(ghost_probe.body.find("\"ok\":false") != std::string::npos);
+    CHECK(http_call(port, "DELETE", "/api/mcp/" + ghost_id).status == 200);
+    CHECK(json::parse(http_call(port, "GET", "/api/mcp").body).find("servers")->array.size() == 1);
+    CHECK(http_call(port, "DELETE", "/api/mcp/" + builtin_id).status == 400);  // stays
+    CHECK(http_call(port, "POST", "/api/mcp", "{}").status == 400);
+    CHECK(http_call(port, "GET", "/api/mcp/nothing").status == 404);
+    CHECK(http_call(port, "PUT", "/api/mcp").status == 405);
+
     // rebinding guard: a loopback-bound server refuses a foreign Host header
     CHECK(http_call(port, "GET", "/api/state", "", "evil.example.com").status == 403);
     CHECK(http_call(port, "GET", "/api/state", "", "127.0.0.1:" + std::to_string(port)).status == 200);
@@ -3893,6 +3933,140 @@ void test_checkpoints() {
     fs::remove_all(root);
 }
 
+
+void test_mcp() {
+    std::cout << "vic mcp\n";
+    namespace fs = std::filesystem;
+    const fs::path home = fs::path(temp_path("vic_mcp_home"));
+    fs::remove_all(home);
+    fs::create_directories(home);
+    const fs::path models = home / "models";
+    fs::create_directories(models);
+    // A registry entry plus a loose .vic in the models directory: the tool must
+    // find both without opening either.
+    const std::string loose = (models / "loose.vic").string();
+    write_file(loose, "not really a model");
+    json::Value registry = json::Value::object_of();
+    json::Value list = json::Value::array_of();
+    json::Value entry = json::Value::object_of();
+    entry.set("id", json::Value::string_of("mtest"));
+    entry.set("name", json::Value::string_of("registered"));
+    entry.set("path", json::Value::string_of(loose));
+    list.array.push_back(std::move(entry));
+    registry.set("models", std::move(list));
+    write_file((home / "models.json").string(), json::dump(registry, 2));
+
+    McpOptions options;
+    options.home = home.string();
+    options.models_dir = models.string();
+    McpSession session(options);
+
+    // ---- the handshake
+    const json::Value init = json::parse(session.handle(
+        R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}})"));
+    CHECK(init.find("jsonrpc")->str_or("") == "2.0");
+    CHECK(init.find("id")->num_or(0) == 1);
+    const json::Value* result = init.find("result");
+    CHECK(result != nullptr);
+    CHECK(result->find("protocolVersion")->str_or("") == std::string(McpSession::kProtocolVersion));
+    CHECK(result->find("serverInfo")->find("name")->str_or("") == "vic");
+    CHECK(result->find("capabilities")->find("tools") != nullptr);
+    // Notifications are never answered.
+    CHECK(session.handle(R"({"jsonrpc":"2.0","method":"notifications/initialized"})").empty());
+    CHECK(session.handle(R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})").empty());
+
+    // ---- tools/list
+    const json::Value tools = json::parse(session.handle(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})"));
+    const json::Value* tool_list = tools.find("result")->find("tools");
+    CHECK(tool_list != nullptr && tool_list->is_array());
+    CHECK(tool_list->array.size() == 4);
+    std::vector<std::string> names;
+    for (const json::Value& tool : tool_list->array) {
+        names.push_back(tool.find("name")->str_or(""));
+        CHECK(tool.find("description")->str_or("").size() > 10);
+        CHECK(tool.find("inputSchema") != nullptr);
+        CHECK(tool.find("inputSchema")->find("type")->str_or("") == "object");
+    }
+    CHECK(std::find(names.begin(), names.end(), "vic_version") != names.end());
+    CHECK(std::find(names.begin(), names.end(), "vic_models") != names.end());
+    CHECK(std::find(names.begin(), names.end(), "vic_chat") != names.end());
+    CHECK(std::find(names.begin(), names.end(), "vic_convert") != names.end());
+
+    // ---- tools/call: the model list and the build report
+    const json::Value models_reply = json::parse(session.handle(
+        R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vic_models","arguments":{}}})"));
+    const json::Value* content = models_reply.find("result")->find("content");
+    CHECK(content != nullptr && content->array.size() == 1);
+    const std::string model_text = content->array[0].find("text")->str_or("");
+    CHECK(model_text.find("registered") != std::string::npos);
+    CHECK(model_text.find("loose.vic") != std::string::npos);
+    CHECK(!models_reply.find("result")->find("isError")->bool_or(true));
+
+    const json::Value version_reply = json::parse(session.handle(
+        R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vic_version","arguments":{}}})"));
+    const std::string version_text = version_reply.find("result")->find("content")->array[0].find("text")->str_or("");
+    CHECK(version_text.find("VicLLM") != std::string::npos);
+    CHECK(version_text.find(home.string()) != std::string::npos);
+
+    // A tool that fails reports it in the result, not as a protocol error.
+    const json::Value missing = json::parse(session.handle(
+        R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"vic_chat","arguments":{"prompt":"hi"}}})"));
+    CHECK(missing.find("error") == nullptr);
+    CHECK(missing.find("result")->find("isError")->bool_or(false));
+    CHECK(missing.find("result")->find("content")->array[0].find("text")->str_or("").find("no model") != std::string::npos);
+
+    const json::Value unknown_tool = json::parse(session.handle(
+        R"({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nope","arguments":{}}})"));
+    CHECK(unknown_tool.find("result")->find("isError")->bool_or(false));
+
+    // ---- protocol errors
+    const json::Value unknown_method = json::parse(session.handle(R"({"jsonrpc":"2.0","id":7,"method":"resources/list"})"));
+    CHECK(unknown_method.find("error")->find("code")->int_or(0) == -32601);
+    const json::Value bad_json = json::parse(session.handle("{not json"));
+    CHECK(bad_json.find("error")->find("code")->int_or(0) == -32700);
+    const json::Value ping = json::parse(session.handle(R"({"jsonrpc":"2.0","id":8,"method":"ping"})"));
+    CHECK(ping.find("result") != nullptr);
+
+    // ---- the registry the studio manages
+    McpServerStore store((home / "mcp.json").string(), "build/vic");
+    CHECK(store.servers().size() == 1);
+    CHECK(store.servers()[0].builtin);
+    CHECK(store.servers()[0].command == "build/vic");
+    CHECK(store.servers()[0].args.size() == 1 && store.servers()[0].args[0] == "mcp");
+    const std::string builtin_id = store.servers()[0].id;
+    std::string error;
+    CHECK(!store.add("Ghost", "", {}, &error));
+    CHECK(!error.empty());
+    CHECK(store.add("Ghost", "/bin/false", {"--x"}, &error));
+    CHECK(store.servers().size() == 2);
+    const std::string ghost_id = store.servers()[1].id;
+    CHECK(store.find(ghost_id) != nullptr);
+    CHECK(store.find(ghost_id)->args.size() == 1);
+    // Built-in stays, a user entry can go.
+    CHECK(!store.remove(builtin_id));
+    CHECK(store.remove(ghost_id));
+    CHECK(store.servers().size() == 1);
+    McpServerStore reopened((home / "mcp.json").string(), "build/vic");
+    CHECK(reopened.servers().size() == 1);  // seeded once, not again
+    CHECK(reopened.servers()[0].builtin);
+
+    // ---- probing a real server: this binary, spoken to over stdio
+    if (fs::exists("build/vic")) {
+        const McpProbe probe = probe_mcp_server({"build/vic", "mcp", "--home", home.string()}, 20000);
+        CHECK(probe.ok);
+        CHECK(probe.protocol == McpSession::kProtocolVersion);
+        CHECK(probe.server_name == "vic");
+        CHECK(probe.tools.size() == 4);
+        CHECK(probe.elapsed_ms >= 0);
+        // A command that is not there fails with a reason, not a hang.
+        const McpProbe missing_probe = probe_mcp_server({"build/vic-does-not-exist", "mcp"}, 5000);
+        CHECK(!missing_probe.ok);
+        CHECK(!missing_probe.error.empty());
+    } else {
+        std::cout << "  (skipping the stdio probe: build/vic is not built yet)\n";
+    }
+}
+
 void test_gallery() {
     std::cout << "vic gallery\n";
     namespace fs = std::filesystem;
@@ -4184,6 +4358,7 @@ int main(int argc, char** argv) {
         {"agents", test_agents},
         {"checkpoints", test_checkpoints},
         {"gallery", test_gallery},
+        {"mcp", test_mcp},
         {"box", test_box},
         {"architectures", test_architectures},
         {"devices", test_devices},

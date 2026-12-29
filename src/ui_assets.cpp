@@ -76,6 +76,10 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
       <svg viewBox="0 0 24 24"><path d="M12 3 21 8v8l-9 5-9-5V8z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>
       <span>Models</span>
     </button>
+    <button class="nav-item" data-view="mcp">
+      <svg viewBox="0 0 24 24"><path d="M9 7V4.8a2.2 2.2 0 0 1 4.4 0V10"/><path d="M15 17v2.2a2.2 2.2 0 0 1-4.4 0V14"/><rect x="4" y="7" width="6" height="10" rx="2"/><rect x="14" y="7" width="6" height="10" rx="2"/></svg>
+      <span>MCP Servers</span>
+    </button>
     <button class="nav-item" data-view="api">
       <svg viewBox="0 0 24 24"><circle cx="8.5" cy="12" r="3.6"/><path d="M12.1 12H21M17.2 12v3.1M20 12v2.4"/></svg>
       <span>API Keys</span>
@@ -349,6 +353,33 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
     <pre class="console" id="boxConsole" aria-live="polite"></pre>
   </section>
 
+  <section class="view view-mcp" id="view-mcp">
+    <header class="page-head">
+      <div>
+        <h2>MCP Servers</h2>
+        <p>Model Context Protocol servers on this machine. A client starts the command; nothing listens on a port.</p>
+      </div>
+      <button class="primary" id="newMcpBtn">
+        <svg viewBox="0 0 24 24" class="plus"><path d="M12 5v14M5 12h14"/></svg>
+        Add server
+      </button>
+    </header>
+
+    <div class="mcp-note" id="mcpNote">
+      <p>
+        <strong>This binary is already a server.</strong>
+        <code id="mcpSelf">vic mcp</code> talks JSON-RPC 2.0 over stdio and offers
+        <code>vic_version</code>, <code>vic_models</code>, <code>vic_chat</code> and
+        <code>vic_convert</code> - the models, the tokens and the CPU stay here.
+      </p>
+      <p class="field-note">Point Claude Desktop or Claude Code at the command above. Test starts a server and asks for its tools.</p>
+    </div>
+
+    <div class="mcp-list" id="mcpList"></div>
+    <div class="empty-inline" id="mcpEmpty" hidden>No servers yet. Add one, or keep the built-in Vic tools.</div>
+    <p class="field-note" id="mcpRegistry"></p>
+  </section>
+
   <section class="view view-api" id="view-api">
     <header class="page-head">
       <div>
@@ -405,6 +436,30 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
     <div class="sheet-actions">
       <button type="button" class="ghost" id="addCancel">Cancel</button>
       <button type="submit" class="primary" id="addConfirm">Add model</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="sheet" id="mcpDialog">
+  <form method="dialog" class="sheet-inner" id="mcpForm">
+    <h3>Add an MCP server</h3>
+    <p class="sheet-sub">The command a client would run. It stays on this machine.</p>
+    <label class="field">
+      <span>Name</span>
+      <input id="mcpName" placeholder="Notes" spellcheck="false" autocomplete="off">
+    </label>
+    <label class="field">
+      <span>Command</span>
+      <input id="mcpCommandInput" placeholder="/usr/local/bin/mcp-notes" spellcheck="false" required>
+    </label>
+    <label class="field">
+      <span>Arguments</span>
+      <input id="mcpArgs" placeholder="--root ~/notes" spellcheck="false">
+    </label>
+    <p class="sheet-error" id="mcpError" hidden></p>
+    <div class="sheet-actions">
+      <button type="button" class="ghost" id="mcpCancel">Cancel</button>
+      <button type="submit" class="primary" id="mcpConfirm">Add server</button>
     </div>
   </form>
 </dialog>
@@ -496,6 +551,7 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
 <script src="/app.js" defer></script>
 <script src="/crew.js" defer></script>
 <script src="/gallery.js" defer></script>
+<script src="/mcp.js" defer></script>
 </body>
 </html>
 )VIC_INDEX";
@@ -2393,6 +2449,73 @@ body.app-mode .page-head h2 { font-size: 26px; }
 
 /* Any "invert on hover" pair has to read the palette, never white-on-white. */
 .row-btn.danger:hover { background: var(--ink); color: var(--paper); }
+
+/* MCP servers: one card per command, with the tools a probe actually found. */
+.view-mcp { max-width: 980px; margin: 0 auto; }
+.mcp-note {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 16px;
+  padding: 16px 18px;
+  margin-bottom: 18px;
+}
+.mcp-note p { margin: 0 0 6px; font-size: 14px; line-height: 1.55; }
+.mcp-note p:last-child { margin-bottom: 0; }
+.mcp-note code { font-family: var(--mono, monospace); font-size: 12.5px; }
+.mcp-list { display: flex; flex-direction: column; gap: 12px; }
+.mcp-card {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--paper);
+  padding: 14px 16px;
+}
+.mcp-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.mcp-title { display: flex; align-items: center; gap: 8px; font-size: 15px; }
+.mcp-actions { display: flex; gap: 6px; }
+.mcp-cmd {
+  display: inline-block;
+  margin-top: 8px;
+  font-family: var(--mono, monospace);
+  font-size: 12.5px;
+  color: var(--muted);
+  background: var(--hover);
+  border-radius: 8px;
+  padding: 5px 9px;
+  overflow-wrap: anywhere;
+}
+.mcp-result { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; color: var(--muted); }
+.mcp-status {
+  font-size: 11px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 2px 8px;
+  color: var(--muted);
+}
+.mcp-status.good,
+.mcp-status.bad { border-color: currentColor; color: var(--ink); }
+.mcp-result.is-bad span:last-child { color: var(--ink); }
+.mcp-tools { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.mcp-tool {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 6px 9px;
+  max-width: 44ch;
+}
+.mcp-tool code { font-family: var(--mono, monospace); font-size: 12px; }
+.mcp-tool em { font-style: normal; font-size: 11.5px; color: var(--muted); }
+.tag {
+  font-size: 11px;
+  letter-spacing: .04em;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 1px 8px;
+  color: var(--muted);
+}
 )VIC_CSS";
 const char kui_app_js[] = R"VIC_JS(/* Vic Studio - UI logic. Vanilla JS, no framework, no build step.
    Talks to the local Vic Studio server: /api/state, /api/models, /api/chats and
@@ -2529,7 +2652,7 @@ function preferredTheme() {
 
 /* --------------------------------------------------------------- top bar */
 
-const VIEW_TITLES = { agent: 'Chat', crew: 'Agents', models: 'Models', api: 'API Keys', sandbox: 'Sandbox' };
+const VIEW_TITLES = { agent: 'Chat', crew: 'Agents', models: 'Models', mcp: 'MCP Servers', api: 'API Keys', sandbox: 'Sandbox' };
 
 function renderTopbar() {
   if (!els.topTitle) return;
@@ -2859,6 +2982,7 @@ function syncUrl() {
   else if (state.view === 'models') params.set('view', 'models');
   else if (state.view === 'sandbox') params.set('view', 'sandbox');
   else if (state.view === 'api') params.set('view', 'api');
+  else if (state.view === 'mcp') params.set('view', 'mcp');
   else params.delete('view');
   if (state.chat && state.chat.id) params.set('chat', state.chat.id);
   else params.delete('chat');
@@ -2881,6 +3005,7 @@ function setView(view) {
   renderTopbar();
   if (view === 'crew' && typeof crewRefresh === 'function') crewRefresh();
   if (view === 'models' && typeof refreshGallery === 'function') refreshGallery();
+  if (view === 'mcp' && typeof mcpRefresh === 'function') mcpRefresh();
 }
 
 function setCollapsed(collapsed) {
@@ -3643,6 +3768,7 @@ async function boot() {
   else if (params.get('view') === 'models') setView('models');
   else if (params.get('view') === 'sandbox') setView('sandbox');
   else if (params.get('view') === 'api') setView('api');
+  else if (params.get('view') === 'mcp') setView('mcp');
   if (linkedChat) openChat(linkedChat);
   if (params0.get('app') === '1') {
     const back = document.getElementById('appBack');
@@ -4425,6 +4551,193 @@ const char kui_gallery_js[] = R"VIC_GALLERY_JS(// Model gallery: a curated list 
   document.addEventListener('DOMContentLoaded', refreshGallery);
 })();
 )VIC_GALLERY_JS";
+const char kui_mcp_js[] = R"VIC_MCP_JS(/* MCP Servers: what this machine serves, and a Test that really starts it.
+   The list comes from /api/mcp; a probe spawns the command and speaks the
+   handshake, so what shows here is what a client would see. */
+
+let mcpState = { servers: [], client: null, registry: '' };
+const mcpProbes = new Map();
+
+const mcpEl = (id) => document.getElementById(id);
+
+function mcpCommandLine(server) {
+  return [server.command].concat(server.args || []).join(' ');
+}
+
+function mcpSlug(name) {
+  return (
+    String(name || 'server')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'server'
+  );
+}
+
+function mcpClientConfig(server) {
+  const entry = { command: server.builtin && mcpState.client ? mcpState.client.command : server.command, args: server.args || [] };
+  return JSON.stringify({ mcpServers: { [mcpSlug(server.name)]: entry } }, null, 2);
+}
+
+function mcpToolChips(tools) {
+  if (!tools.length) return '<span class="field-note">The server listed no tools.</span>';
+  return `<div class="mcp-tools">${tools
+    .map(
+      (tool) =>
+        `<span class="mcp-tool" title="${esc(tool.description || '')}"><code>${esc(tool.name)}</code>${
+          tool.description ? `<em>${esc(tool.description)}</em>` : ''
+        }</span>`,
+    )
+    .join('')}</div>`;
+}
+
+function mcpProbeHtml(probe) {
+  if (!probe) return '';
+  if (!probe.ok) {
+    return `<div class="mcp-result is-bad"><span class="mcp-status bad">Failed</span><span>${esc(
+      probe.error || 'no answer',
+    )}</span></div>`;
+  }
+  const name = [probe.server && probe.server.name, probe.server && probe.server.version].filter(Boolean).join(' ');
+  return `<div class="mcp-result">
+      <span class="mcp-status good">Ready</span>
+      <span>${esc(probe.protocol || '')}${name ? ` · ${esc(name)}` : ''} · ${probe.elapsed_ms} ms · ${
+        (probe.tools || []).length
+      } tool${(probe.tools || []).length === 1 ? '' : 's'}</span>
+    </div>
+    ${mcpToolChips(probe.tools || [])}`;
+}
+
+function renderMcp() {
+  const list = mcpEl('mcpList');
+  if (!list) return;
+  const servers = mcpState.servers || [];
+  list.innerHTML = servers
+    .map((server) => {
+      const probe = mcpProbes.get(server.id);
+      return `<article class="mcp-card" data-id="${esc(server.id)}">
+        <div class="mcp-head">
+          <div class="mcp-title">
+            <strong>${esc(server.name)}</strong>
+            ${server.builtin ? '<span class="tag">built in</span>' : ''}
+          </div>
+          <div class="mcp-actions">
+            <button class="ghost small" data-act="probe">Test</button>
+            <button class="ghost small" data-act="copy">Copy config</button>
+            ${server.builtin ? '' : '<button class="ghost small danger" data-act="remove">Remove</button>'}
+          </div>
+        </div>
+        <code class="mcp-cmd">${esc(mcpCommandLine(server))}</code>
+        ${probe === 'pending' ? '<div class="mcp-result"><span class="mcp-status">Starting…</span></div>' : mcpProbeHtml(probe)}
+      </article>`;
+    })
+    .join('');
+  mcpEl('mcpEmpty').hidden = servers.length > 0;
+  const note = mcpEl('mcpSelf');
+  if (note && mcpState.client && mcpState.client.command) {
+    note.textContent = `${mcpState.client.command} mcp`;
+  }
+  const registry = mcpEl('mcpRegistry');
+  if (registry && mcpState.registry) registry.textContent = `Servers are recorded in ${mcpState.registry}.`;
+}
+
+async function mcpRefresh() {
+  try {
+    const data = await api('/api/mcp');
+    mcpState = { servers: data.servers || [], client: data.client || null, registry: data.registry || '' };
+    renderMcp();
+  } catch (err) {
+    toast(`Could not read the MCP servers: ${err.message}`, 'err');
+  }
+}
+
+async function mcpProbe(id, button) {
+  mcpProbes.set(id, 'pending');
+  renderMcp();
+  if (button) button.disabled = true;
+  try {
+    const probe = await api(`/api/mcp/${encodeURIComponent(id)}/probe`, { method: 'POST' });
+    mcpProbes.set(id, probe);
+    if (!probe.ok) toast(`Server did not answer: ${probe.error}`, 'err', 6000);
+  } catch (err) {
+    mcpProbes.set(id, { ok: false, error: err.message, tools: [] });
+    toast(err.message, 'err');
+  }
+  renderMcp();
+}
+
+async function mcpRemove(id) {
+  try {
+    const data = await api(`/api/mcp/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    mcpState.servers = data.servers || [];
+    mcpProbes.delete(id);
+    renderMcp();
+    toast('Server removed');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+async function mcpCopyConfig(server) {
+  const text = mcpClientConfig(server);
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`Config for ${server.name} copied`);
+  } catch (_) {
+    // Clipboard access needs a secure context; show the JSON instead.
+    window.prompt('Copy this client config', text);
+  }
+}
+
+(function mcpPage() {
+  document.addEventListener('DOMContentLoaded', () => {
+    const list = mcpEl('mcpList');
+    if (list) {
+      list.addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-act]');
+        if (!button) return;
+        const card = button.closest('.mcp-card');
+        const server = mcpState.servers.find((item) => item.id === card.dataset.id);
+        if (!server) return;
+        if (button.dataset.act === 'probe') mcpProbe(server.id, button);
+        if (button.dataset.act === 'copy') mcpCopyConfig(server);
+        if (button.dataset.act === 'remove') mcpRemove(server.id);
+      });
+    }
+
+    const dialog = mcpEl('mcpDialog');
+    const form = mcpEl('mcpForm');
+    const error = mcpEl('mcpError');
+    mcpEl('newMcpBtn')?.addEventListener('click', () => {
+      error.hidden = true;
+      mcpEl('mcpName').value = '';
+      mcpEl('mcpCommandInput').value = '';
+      mcpEl('mcpArgs').value = '';
+      dialog.showModal();
+      mcpEl('mcpCommandInput').focus();
+    });
+    mcpEl('mcpCancel')?.addEventListener('click', () => dialog.close());
+    form?.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const command = mcpEl('mcpCommandInput').value.trim();
+      if (!command) return;
+      try {
+        const data = await api('/api/mcp', {
+          method: 'POST',
+          body: { name: mcpEl('mcpName').value.trim(), command, args: mcpEl('mcpArgs').value.trim() },
+        });
+        mcpState.servers = data.servers || [];
+        dialog.close();
+        renderMcp();
+        toast('Server added');
+      } catch (err) {
+        error.hidden = false;
+        error.textContent = err.message;
+      }
+    });
+  });
+  window.mcpRefresh = mcpRefresh;
+})();
+)VIC_MCP_JS";
 const char kui_logo_svg[] = R"VIC_LOGO(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
   <defs>
     <linearGradient id="v" x1="0" y1="0" x2="1" y2="1">
@@ -4453,5 +4766,6 @@ const char* ui_app_css() { return kui_app_css; }
 const char* ui_app_js() { return kui_app_js; }
 const char* ui_crew_js() { return kui_crew_js; }
 const char* ui_gallery_js() { return kui_gallery_js; }
+const char* ui_mcp_js() { return kui_mcp_js; }
 const char* ui_logo_svg() { return kui_logo_svg; }
 }  // namespace vic

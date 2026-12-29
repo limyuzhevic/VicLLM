@@ -70,6 +70,10 @@
       <svg viewBox="0 0 24 24"><path d="M12 3 21 8v8l-9 5-9-5V8z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>
       <span>Models</span>
     </button>
+    <button class="nav-item" data-view="mcp">
+      <svg viewBox="0 0 24 24"><path d="M9 7V4.8a2.2 2.2 0 0 1 4.4 0V10"/><path d="M15 17v2.2a2.2 2.2 0 0 1-4.4 0V14"/><rect x="4" y="7" width="6" height="10" rx="2"/><rect x="14" y="7" width="6" height="10" rx="2"/></svg>
+      <span>MCP Servers</span>
+    </button>
     <button class="nav-item" data-view="api">
       <svg viewBox="0 0 24 24"><circle cx="8.5" cy="12" r="3.6"/><path d="M12.1 12H21M17.2 12v3.1M20 12v2.4"/></svg>
       <span>API Keys</span>
@@ -343,6 +347,33 @@
     <pre class="console" id="boxConsole" aria-live="polite"></pre>
   </section>
 
+  <section class="view view-mcp" id="view-mcp">
+    <header class="page-head">
+      <div>
+        <h2>MCP Servers</h2>
+        <p>Model Context Protocol servers on this machine. A client starts the command; nothing listens on a port.</p>
+      </div>
+      <button class="primary" id="newMcpBtn">
+        <svg viewBox="0 0 24 24" class="plus"><path d="M12 5v14M5 12h14"/></svg>
+        Add server
+      </button>
+    </header>
+
+    <div class="mcp-note" id="mcpNote">
+      <p>
+        <strong>This binary is already a server.</strong>
+        <code id="mcpSelf">vic mcp</code> talks JSON-RPC 2.0 over stdio and offers
+        <code>vic_version</code>, <code>vic_models</code>, <code>vic_chat</code> and
+        <code>vic_convert</code> - the models, the tokens and the CPU stay here.
+      </p>
+      <p class="field-note">Point Claude Desktop or Claude Code at the command above. Test starts a server and asks for its tools.</p>
+    </div>
+
+    <div class="mcp-list" id="mcpList"></div>
+    <div class="empty-inline" id="mcpEmpty" hidden>No servers yet. Add one, or keep the built-in Vic tools.</div>
+    <p class="field-note" id="mcpRegistry"></p>
+  </section>
+
   <section class="view view-api" id="view-api">
     <header class="page-head">
       <div>
@@ -399,6 +430,30 @@
     <div class="sheet-actions">
       <button type="button" class="ghost" id="addCancel">Cancel</button>
       <button type="submit" class="primary" id="addConfirm">Add model</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="sheet" id="mcpDialog">
+  <form method="dialog" class="sheet-inner" id="mcpForm">
+    <h3>Add an MCP server</h3>
+    <p class="sheet-sub">The command a client would run. It stays on this machine.</p>
+    <label class="field">
+      <span>Name</span>
+      <input id="mcpName" placeholder="Notes" spellcheck="false" autocomplete="off">
+    </label>
+    <label class="field">
+      <span>Command</span>
+      <input id="mcpCommandInput" placeholder="/usr/local/bin/mcp-notes" spellcheck="false" required>
+    </label>
+    <label class="field">
+      <span>Arguments</span>
+      <input id="mcpArgs" placeholder="--root ~/notes" spellcheck="false">
+    </label>
+    <p class="sheet-error" id="mcpError" hidden></p>
+    <div class="sheet-actions">
+      <button type="button" class="ghost" id="mcpCancel">Cancel</button>
+      <button type="submit" class="primary" id="mcpConfirm">Add server</button>
     </div>
   </form>
 </dialog>
@@ -490,5 +545,6 @@
 <script src="/app.js" defer></script>
 <script src="/crew.js" defer></script>
 <script src="/gallery.js" defer></script>
+<script src="/mcp.js" defer></script>
 </body>
 </html>

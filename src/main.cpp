@@ -21,7 +21,9 @@
 #include "convert.hpp"
 #include "studio.hpp"
 #include "json.hpp"
+#include "mcp.hpp"
 #include "model.hpp"
+#include "plat.hpp"
 #include "tokenizer.hpp"
 #include "vic.hpp"
 
@@ -111,6 +113,7 @@ void usage() {
         "  kv       FILE              KV-cache quantisation study (f32/f16/q8/q4, groups)\n"
         "  ui                         Start Vic Studio, the local UI (see docs/UI.md)\n"
         "  box SUBCOMMAND             Container engine for agent sandboxes (see docs/BOX.md)\n"
+        "  mcp                        Serve this machine's models over MCP on stdio (see docs/MCP.md)\n"
         "\n"
         "global options:\n"
         "  --isa NAME                force kernel tier: scalar|avx2|avx512|vnni|neon|auto\n"
@@ -1390,7 +1393,14 @@ int main(int argc, char** argv) {
             so.ctx = static_cast<int>(args.get_int("ctx", so.ctx));
             so.open_browser = args.has("open");
             so.autoload = !args.has("no-autoload");
+            so.self = plat::executable_path();
             return run_studio(so);
+        }
+        if (command == "mcp") {
+            McpOptions mo;
+            mo.home = args.get("home");
+            mo.models_dir = args.get("models");
+            return run_mcp_stdio(mo);
         }
         if (command == "convert") return cmd_convert(args);
         if (command == "demo") return cmd_demo(args);

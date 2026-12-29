@@ -336,6 +336,7 @@ vic ax [FILE] [--bench]                    Vic-AX features, tiers, microbenchmar
 vic kv       FILE [--prompt-len N]         KV-cache precision/group sweep
 vic ui [--port N] [--open]                 Vic Studio, the local UI
 vic box build|import|run|images|ps|rm ...  containers for agents (docs/BOX.md)
+vic mcp                                    MCP server on stdio: your models for any agent (docs/MCP.md)
 ```
 
 Global options: `--isa scalar|avx2|avx512|vnni|neon|auto`, `--precision int8|fp32|auto`,
@@ -366,8 +367,8 @@ Same HTTP API, no framework, cross-platform sockets: see [docs/UI.md](docs/UI.md
 for the endpoints, the state layout in `~/.vic/studio`, the options and the
 notes on Windows/macOS.
 
-The rail is the workspace: **New chat** at the top, then Agents, Models, API
-Keys and Sandbox, then your recent chats, and a moon/sun switch that flips the
+The rail is the workspace: **New chat** at the top, then Agents, Models, MCP
+Servers, API Keys and Sandbox, then your recent chats, and a moon/sun switch that flips the
 studio between the light and dark palette (remembered per browser). A thin bar
 over every page shows where you are and the title of the open chat.
 
@@ -392,6 +393,16 @@ SHA-256 hashes; they can be renamed, disabled and revoked from the same page.
 Details: [docs/API.md](docs/API.md).
 
 ![API](docs/ui/api.png)
+
+The **MCP Servers** tab is the other way round: it hands *your* models to an
+agent you already run. `vic mcp` is a Model Context Protocol server on stdio -
+one command, no port, no key - exposing `vic_models`, `vic_chat` and
+`vic_convert`. The page shows the absolute command to paste into Claude Desktop
+or Claude Code, keeps a registry of the other MCP servers on this machine, and
+**Test** starts a server and asks it for its tools. Details:
+[docs/MCP.md](docs/MCP.md).
+
+![MCP](docs/ui/mcp.png)
 
 ```python
 from openai import OpenAI

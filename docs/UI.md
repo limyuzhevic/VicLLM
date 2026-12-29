@@ -69,13 +69,22 @@ reached the search says so and the curated gallery still works offline.
 
 ![Models](ui/models.png)
 
-The rail is the workspace: **New chat** at the top, then Agents, Models, API
-Keys and Sandbox, then the recent chats (each row renames or deletes through the
+The rail is the workspace: **New chat** at the top, then Agents, Models, MCP
+Servers, API Keys and Sandbox, then the recent chats (each row renames or deletes through the
 same `/api/chats/:id` calls), and a moon/sun switch at the foot that flips the
 whole studio between the light and dark palette. The choice is remembered in
 `localStorage` as `vic.theme`, and a first visit follows the system setting. A
 65px bar over every page carries the current page, the open chat's title and
 the connection pill; chat titles ride along as the breadcrumb.
+
+**MCP Servers page.** The inverse of the API page: instead of your model going
+out to a client, an agent you already run comes to your models. Each card is an
+MCP server as a command - `vic mcp` for this binary, or anything else on the
+machine - with **Test** (start it, say hello, list its tools), **Copy config**
+(the `mcpServers` JSON a client reads) and **Remove**. The first run seeds the
+built-in entry in `~/.vic/studio/mcp.json`; see [MCP.md](MCP.md).
+
+![MCP](ui/mcp.png)
 
 **Chat page.** A wireframe orb, "What's on your mind?", the composer, and three
 suggestion cards (write, explore, build) that put a starter prompt in the box.
@@ -155,6 +164,9 @@ The UI is a thin client over a small JSON API, so scripts can use it too.
 | `POST` | `/api/mika/chat` | stream the whole crew answering in turn |
 | `GET` / `POST` | `/api/keys` | list keys / create one (returns the secret once) |
 | `PATCH` / `DELETE` | `/api/keys/{id}` | rename or enable/disable, revoke |
+| `GET` / `POST` | `/api/mcp` | MCP servers on this machine / add one (`{"name", "command", "args"}`) |
+| `DELETE` | `/api/mcp/{id}` | remove an added server; the built-in one answers `400` |
+| `POST` | `/api/mcp/{id}/probe` | start the server, handshake, list its tools |
 | `GET` | `/v1/models` | OpenAI-compatible model list (needs a key) |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible chat, `stream` supported |
 | `POST` | `/v1/completions` | OpenAI-compatible completion |
@@ -195,6 +207,7 @@ chat titled from the first user message.
 ~/.vic/studio/agents/*.json   one transcript per agent (and "mika" for the room)
 ~/.vic/studio/<id>/workspace  each agent's private directory
 ~/.vic/studio/audit.jsonl     append-only log of every capability decision
+~/.vic/studio/mcp.json        MCP servers on this machine (seeded with `vic mcp`)
 ```
 
 Delete the folder to reset the UI. `--home` moves it.

@@ -19,6 +19,7 @@
 #include "gallery.hpp"
 #include "http.hpp"
 #include "json.hpp"
+#include "mcp.hpp"
 #include "model.hpp"
 
 namespace vic {
@@ -35,6 +36,9 @@ struct StudioOptions {
     bool autoload = true;  // reload the model that was running last time
     bool open_browser = false;
     bool quiet = false;
+    // This binary's absolute path, so the MCP page can hand a client a command
+    // that works. Empty when the platform cannot report it.
+    std::string self;
 };
 
 // One stored conversation.
@@ -182,6 +186,9 @@ class Studio {
     // Sandbox + tools: the surface agents call (see docs/BOX.md).
     void api_box(const http::Request& req, http::Response& res);
     void api_tools(const http::Request& req, http::Response& res);
+    // MCP servers: the registry, and probing one by running its handshake.
+    // See docs/MCP.md.
+    void api_mcp(const http::Request& req, http::Response& res);
     void api_box_run(const http::Request& req, http::Response& res);
     void static_asset(const http::Request& req, http::Response& res);
 
@@ -204,6 +211,7 @@ class Studio {
     TranscriptStore transcripts_;
     AuditLog audit_;
     RateLimiter limiter_;
+    McpServerStore mcp_;
 
     mutable std::mutex mu_;
     std::vector<JobState> jobs_;

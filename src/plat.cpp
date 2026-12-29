@@ -1,6 +1,7 @@
 #include "plat.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -17,6 +18,13 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#if defined(__APPLE__)
+#include <climits>
+#include <cstdlib>
+#include <mach-o/dyld.h>
+#endif
+#include <poll.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -115,6 +123,12 @@ bool is_executable(const char* path) {
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
+std::string executable_path() {
+    char buffer[MAX_PATH];
+    const DWORD n = GetModuleFileNameA(nullptr, buffer, MAX_PATH);
+    return n == 0 || n >= MAX_PATH ? std::string() : std::string(buffer, n);
+}
+
 std::vector<std::string> curl_candidates() {
     return {"curl.exe", "C:\\Windows\\System32\\curl.exe"};
 }
@@ -154,6 +168,43 @@ ProcResult run_process(const std::vector<std::string>& argv, bool merge_stderr) 
         if (result.out.size() < kOutputCap) result.out.append(buffer, n);
     }
     result.status = _pclose(pipe);
+    return result;
+}
+
+ProcResult run_process_input(const std::vector<std::string>& argv, const std::string& input, bool merge_stderr,
+                             int timeout_ms) {
+    // _popen gives one pipe; stdin comes from a scratch file so the child sees
+    // the same bytes the POSIX path writes. The timeout is not enforced here.
+    (void)timeout_ms;
+    ProcResult result;
+    if (argv.empty()) return result;
+    char temp_dir[MAX_PATH];
+    char temp_file[MAX_PATH];
+    if (GetTempPathA(MAX_PATH, temp_dir) == 0) return result;
+    if (GetTempFileNameA(temp_dir, "vic", 0, temp_file) == 0) return result;
+    {
+        std::FILE* file = std::fopen(temp_file, "wb");
+        if (file == nullptr) return result;
+        std::fwrite(input.data(), 1, input.size(), file);
+        std::fclose(file);
+    }
+    std::string cmd;
+    for (std::size_t i = 0; i < argv.size(); ++i) {
+        if (i != 0) cmd += ' ';
+        cmd += quote_arg(argv[i]);
+    }
+    cmd += std::string(" < ") + quote_arg(temp_file);
+    cmd += merge_stderr ? " 2>&1" : " 2>nul";
+    std::FILE* pipe = _popen(cmd.c_str(), "rb");
+    if (pipe != nullptr) {
+        char buffer[8192];
+        std::size_t n = 0;
+        while ((n = std::fread(buffer, 1, sizeof buffer, pipe)) > 0) {
+            if (result.out.size() < kOutputCap) result.out.append(buffer, n);
+        }
+        result.status = _pclose(pipe);
+    }
+    std::remove(temp_file);
     return result;
 }
 
@@ -229,6 +280,27 @@ bool is_executable(const char* path) {
     return path != nullptr && ::access(path, X_OK) == 0;
 }
 
+std::string executable_path() {
+#if defined(__linux__)
+    char buffer[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", buffer, sizeof buffer - 1);
+    if (n <= 0) return {};
+    buffer[n] = '\0';
+    return std::string(buffer);
+#elif defined(__APPLE__)
+    std::uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string path(size, '\0');
+    if (_NSGetExecutablePath(&path[0], &size) != 0) return {};
+    path.resize(std::strlen(path.c_str()));  // NOLINT
+    char resolved[PATH_MAX];
+    if (::realpath(path.c_str(), resolved) == nullptr) return path;
+    return std::string(resolved);
+#else
+    return {};
+#endif
+}
+
 std::vector<std::string> curl_candidates() {
     return {"/usr/local/bin/curl", "/opt/homebrew/bin/curl", "/usr/bin/curl", "/bin/curl", "curl"};
 }
@@ -286,6 +358,125 @@ ProcResult run_process(const std::vector<std::string>& argv, bool merge_stderr) 
             const ssize_t n = ::read(err_pipe[0], buffer, sizeof buffer);
             if (n <= 0) break;
             if (result.err.size() < kOutputCap) result.err.append(buffer, static_cast<std::size_t>(n));
+        }
+    }
+    ::close(out_pipe[0]);
+    if (!merge_stderr) ::close(err_pipe[0]);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    result.status = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    return result;
+}
+
+ProcResult run_process_input(const std::vector<std::string>& argv, const std::string& input, bool merge_stderr,
+                             int timeout_ms) {
+    ProcResult result;
+    if (argv.empty()) return result;
+    int in_pipe[2] = {-1, -1};
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (::pipe(in_pipe) != 0) return result;
+    if (::pipe(out_pipe) != 0) {
+        ::close(in_pipe[0]);
+        ::close(in_pipe[1]);
+        return result;
+    }
+    if (merge_stderr) {
+        err_pipe[0] = out_pipe[0];
+        err_pipe[1] = out_pipe[1];
+    } else if (::pipe(err_pipe) != 0) {
+        ::close(in_pipe[0]);
+        ::close(in_pipe[1]);
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        return result;
+    }
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::dup2(in_pipe[0], STDIN_FILENO);
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::dup2(err_pipe[1], STDERR_FILENO);
+        ::close(in_pipe[0]);
+        ::close(in_pipe[1]);
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        if (!merge_stderr) {
+            ::close(err_pipe[0]);
+            ::close(err_pipe[1]);
+        }
+        std::vector<char*> raw;
+        raw.reserve(argv.size() + 1);
+        for (const std::string& arg : argv) raw.push_back(const_cast<char*>(arg.c_str()));
+        raw.push_back(nullptr);
+        ::execvp(raw[0], raw.data());
+        ::_exit(127);
+    }
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+    if (!merge_stderr) ::close(err_pipe[1]);
+    if (pid < 0) {
+        ::close(in_pipe[1]);
+        ::close(out_pipe[0]);
+        if (!merge_stderr) ::close(err_pipe[0]);
+        return result;
+    }
+    // A child that exits early closes its end; writing must not kill us.
+    void (*previous)(int) = ::signal(SIGPIPE, SIG_IGN);
+    std::size_t written = 0;
+    while (written < input.size()) {
+        const ssize_t n = ::write(in_pipe[1], input.data() + written, input.size() - written);
+        if (n <= 0) break;
+        written += static_cast<std::size_t>(n);
+    }
+    ::close(in_pipe[1]);
+    ::signal(SIGPIPE, previous);
+
+    const auto started = std::chrono::steady_clock::now();
+    char buffer[8192];
+    bool out_open = true;
+    bool err_open = !merge_stderr;
+    while (out_open || err_open) {
+        struct pollfd fds[2];
+        int count = 0;
+        int out_slot = -1;
+        int err_slot = -1;
+        if (out_open) {
+            out_slot = count;
+            fds[count].fd = out_pipe[0];
+            fds[count].events = POLLIN;
+            ++count;
+        }
+        if (err_open) {
+            err_slot = count;
+            fds[count].fd = err_pipe[0];
+            fds[count].events = POLLIN;
+            ++count;
+        }
+        const int ready = ::poll(fds, static_cast<nfds_t>(count), 200);
+        if (ready < 0 && errno != EINTR) break;
+        if (timeout_ms > 0) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count();
+            if (elapsed > timeout_ms) {
+                ::kill(pid, SIGKILL);
+                ::waitpid(pid, nullptr, 0);
+                ::close(out_pipe[0]);
+                if (!merge_stderr) ::close(err_pipe[0]);
+                result.status = -1;
+                result.err = "timed out after " + std::to_string(timeout_ms) + " ms";
+                return result;
+            }
+        }
+        if (out_slot >= 0 && (fds[out_slot].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            const ssize_t n = ::read(out_pipe[0], buffer, sizeof buffer);
+            if (n <= 0) out_open = false;
+            else if (result.out.size() < kOutputCap) result.out.append(buffer, static_cast<std::size_t>(n));
+        }
+        if (err_slot >= 0 && (fds[err_slot].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            const ssize_t n = ::read(err_pipe[0], buffer, sizeof buffer);
+            if (n <= 0) err_open = false;
+            else if (result.err.size() < kOutputCap) result.err.append(buffer, static_cast<std::size_t>(n));
         }
     }
     ::close(out_pipe[0]);

@@ -594,7 +594,8 @@ Studio::Studio(StudioOptions options)
       keys_(home_dir_for(options_.home) + "/keys.json"),
       agents_(home_dir_for(options_.home) + "/agents.json"),
       transcripts_(home_dir_for(options_.home) + "/agents"),
-      audit_(home_dir_for(options_.home) + "/audit.jsonl") {
+      audit_(home_dir_for(options_.home) + "/audit.jsonl"),
+      mcp_(home_dir_for(options_.home) + "/mcp.json", options_.self) {
     if (options_.models_dir.empty()) options_.models_dir = "models";
     models_.refresh();
     agents_.load();
@@ -2036,6 +2037,7 @@ void Studio::static_asset(const http::Request& req, http::Response& res) {
         {"/app.js", "application/javascript; charset=utf-8", &ui_app_js},
         {"/crew.js", "application/javascript; charset=utf-8", &ui_crew_js},
         {"/gallery.js", "application/javascript; charset=utf-8", &ui_gallery_js},
+        {"/mcp.js", "application/javascript; charset=utf-8", &ui_mcp_js},
         {"/logo.svg", "image/svg+xml", &ui_logo_svg},
     };
     for (const Asset& asset : assets) {
@@ -2083,6 +2085,10 @@ void Studio::handle(const http::Request& req, http::Response& res) {
     }
     if (path.rfind("/api/tools", 0) == 0) {
         api_tools(req, res);
+        return;
+    }
+    if (path.rfind("/api/mcp", 0) == 0) {
+        api_mcp(req, res);
         return;
     }
     if (path == "/api/state") {

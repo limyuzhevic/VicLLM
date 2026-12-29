@@ -53,6 +53,9 @@ void unset_env(const std::string& name);
 // ---------------------------------------------------------------- process
 
 int effective_uid();  // 1 on Windows: there is no root to be
+// Absolute path of this process's own binary ("" when it cannot be resolved).
+// The studio needs it to offer its own `vic mcp` server to a client.
+std::string executable_path();
 bool is_executable(const char* path);
 std::vector<std::string> curl_candidates();
 
@@ -64,6 +67,13 @@ struct ProcResult {
 
 // Runs `argv` to completion and captures its output. Output is capped at 4 MiB.
 ProcResult run_process(const std::vector<std::string>& argv, bool merge_stderr);
+
+// Runs `argv`, writes `input` to its stdin, closes it and captures the output.
+// Used to talk to a line-oriented child process (an MCP server being probed).
+// `timeout_ms` > 0 kills a child that has not finished by then; status is -1
+// in that case and `err` says so.
+ProcResult run_process_input(const std::vector<std::string>& argv, const std::string& input, bool merge_stderr,
+                             int timeout_ms = 0);
 
 // Hands `url` to the desktop's browser opener. No shell is involved, so the URL
 // cannot inject a command, and the call does not wait for the browser.

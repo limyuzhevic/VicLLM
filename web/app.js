@@ -133,7 +133,7 @@ function preferredTheme() {
 
 /* --------------------------------------------------------------- top bar */
 
-const VIEW_TITLES = { agent: 'Chat', crew: 'Agents', models: 'Models', api: 'API Keys', sandbox: 'Sandbox' };
+const VIEW_TITLES = { agent: 'Chat', crew: 'Agents', models: 'Models', mcp: 'MCP Servers', api: 'API Keys', sandbox: 'Sandbox' };
 
 function renderTopbar() {
   if (!els.topTitle) return;
@@ -463,6 +463,7 @@ function syncUrl() {
   else if (state.view === 'models') params.set('view', 'models');
   else if (state.view === 'sandbox') params.set('view', 'sandbox');
   else if (state.view === 'api') params.set('view', 'api');
+  else if (state.view === 'mcp') params.set('view', 'mcp');
   else params.delete('view');
   if (state.chat && state.chat.id) params.set('chat', state.chat.id);
   else params.delete('chat');
@@ -485,6 +486,7 @@ function setView(view) {
   renderTopbar();
   if (view === 'crew' && typeof crewRefresh === 'function') crewRefresh();
   if (view === 'models' && typeof refreshGallery === 'function') refreshGallery();
+  if (view === 'mcp' && typeof mcpRefresh === 'function') mcpRefresh();
 }
 
 function setCollapsed(collapsed) {
@@ -1247,6 +1249,7 @@ async function boot() {
   else if (params.get('view') === 'models') setView('models');
   else if (params.get('view') === 'sandbox') setView('sandbox');
   else if (params.get('view') === 'api') setView('api');
+  else if (params.get('view') === 'mcp') setView('mcp');
   if (linkedChat) openChat(linkedChat);
   if (params0.get('app') === '1') {
     const back = document.getElementById('appBack');
