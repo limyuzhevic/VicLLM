@@ -78,6 +78,12 @@ const els = {
   keyCancel: $('#keyCancel'),
   keyConfirm: $('#keyConfirm'),
   boxNote: $('#boxNote'),
+  themeBtn: $('#themeBtn'),
+  historyToggle: $('#historyToggle'),
+  suggestions: $('#suggestions'),
+  topTitle: $('#topTitle'),
+  topCrumb: $('#topCrumb'),
+  topLeaf: $('#topLeaf'),
 };
 
 const state = {
@@ -98,6 +104,44 @@ const state = {
   boxImages: [],
   boxIdle: true,
 };
+
+/* ------------------------------------------------------------------- theme */
+
+const THEME_KEY = 'vic.theme';
+
+function applyTheme(theme) {
+  const dark = theme === 'dark';
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) meta.content = dark ? 'dark' : 'light';
+  if (els.themeBtn) {
+    els.themeBtn.setAttribute('aria-pressed', String(dark));
+    els.themeBtn.title = dark ? 'Use light theme' : 'Use dark theme';
+  }
+  try {
+    localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light');
+  } catch (_) {}
+}
+
+function preferredTheme() {
+  try {
+    const stored = localStorage.getItem(THEME_KEY);
+    if (stored === 'dark' || stored === 'light') return stored;
+  } catch (_) {}
+  return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+/* --------------------------------------------------------------- top bar */
+
+const VIEW_TITLES = { agent: 'Chat', crew: 'Agents', models: 'Models', api: 'API Keys', sandbox: 'Sandbox' };
+
+function renderTopbar() {
+  if (!els.topTitle) return;
+  els.topTitle.textContent = VIEW_TITLES[state.view] || 'VicLLM';
+  const crumb = state.view === 'agent' && state.chat && state.chat.title ? state.chat.title : '';
+  if (els.topCrumb) els.topCrumb.hidden = !crumb;
+  if (els.topLeaf) els.topLeaf.textContent = crumb;
+}
 
 /* ------------------------------------------------------------------- utils */
 
@@ -438,6 +482,7 @@ function setView(view) {
   if (view === 'models') refresh();
   if (view === 'sandbox') refreshBox();
   if (view === 'api') refreshKeys();
+  renderTopbar();
   if (view === 'crew' && typeof crewRefresh === 'function') crewRefresh();
   if (view === 'models' && typeof refreshGallery === 'function') refreshGallery();
 }
@@ -680,6 +725,7 @@ async function openChat(id) {
     renderTurns(state.chat.history);
     setView('agent');
     renderChats();
+    renderTopbar();
   } catch (err) {
     toast(err.message, 'err');
   }
@@ -1042,6 +1088,30 @@ function wire() {
     newChatLocal();
   });
   els.newChat.addEventListener('click', createChat);
+  if (els.themeBtn) {
+    els.themeBtn.addEventListener('click', () => {
+      applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+    });
+  }
+  if (els.historyToggle) {
+    els.historyToggle.addEventListener('click', () => {
+      const open = els.historyToggle.getAttribute('aria-expanded') !== 'false';
+      els.historyToggle.setAttribute('aria-expanded', String(!open));
+      if (els.chatList) els.chatList.hidden = open;
+      try {
+        localStorage.setItem('vic.history', open ? 'closed' : 'open');
+      } catch (_) {}
+    });
+  }
+  if (els.suggestions) {
+    els.suggestions.addEventListener('click', (ev) => {
+      const card = ev.target.closest('[data-prompt]');
+      if (!card) return;
+      els.input.value = card.dataset.prompt;
+      els.input.focus();
+      autoGrow();
+    });
+  }
   els.nav.forEach((n) =>
     n.addEventListener('click', () => {
       if (n.dataset.view === 'models') openModelsApp();
@@ -1143,6 +1213,14 @@ function openModelsApp() {
 }
 
 async function boot() {
+  applyTheme(preferredTheme());
+  try {
+    if (localStorage.getItem('vic.history') === 'closed' && els.historyToggle && els.chatList) {
+      els.historyToggle.setAttribute('aria-expanded', 'false');
+      els.chatList.hidden = true;
+    }
+  } catch (_) {}
+
   const params0 = new URLSearchParams(location.search);
   if (params0.get('app') === '1') {
     document.body.classList.add('app-mode');

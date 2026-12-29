@@ -243,6 +243,17 @@ in `~/.vic/studio` (`VIC_STUDIO_HOME` overrides it).
   of silently shipping an old UI.
 * **No network in the page**: no CDN, no web fonts, no analytics. The UI must work
   on an offline machine; add assets to `web/` and embed them, never link out.
+  (The font stack names Inter but falls back to the system face; nothing is
+  fetched.)
+* **One palette, two themes.** `web/app.css` resolves every colour through eight
+  tokens - `--paper`, `--panel`, `--hover`, `--ink`, `--muted`, `--line`,
+  `--grid`, `--shadow-card`. `app.js` sets `data-theme="light|dark"` on `<html>`
+  (`vic.theme` in `localStorage`, system preference on first run). Add new
+  colours as tokens or through the theme block, never as a literal, or dark mode
+  will lose them.
+* **The top bar is 65px of chrome inside `.main`**, and the views are absolutely
+  placed, so `.view { inset: 65px 0 0 0 }` keeps pages below it. Anything new
+  that is not a `.view` inside `.main` needs its own offset.
 * **`Server::serve()` waits with `select` (200 ms) before `accept`** so `stop()`
   is honoured. A plain blocking `accept` makes shutdown and the test suite hang.
 * **Loopback binding rejects foreign `Host` headers** (`loopback_bind()` +

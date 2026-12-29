@@ -366,6 +366,11 @@ Same HTTP API, no framework, cross-platform sockets: see [docs/UI.md](docs/UI.md
 for the endpoints, the state layout in `~/.vic/studio`, the options and the
 notes on Windows/macOS.
 
+The rail is the workspace: **New chat** at the top, then Agents, Models, API
+Keys and Sandbox, then your recent chats, and a moon/sun switch that flips the
+studio between the light and dark palette (remembered per browser). A thin bar
+over every page shows where you are and the title of the open chat.
+
 The **Agents** tab is the other half of the studio, and the page the studio
 opens on: chat, or start a new chat from the top, or pick one of the agents —
 each with a persona, a private workspace and — once you allow it — their own

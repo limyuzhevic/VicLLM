@@ -5,11 +5,11 @@
 namespace vic {
 namespace {
 const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light">
+<meta name="color-scheme" content="light dark">
 <title>Vic Studio</title>
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/app.css">
@@ -51,7 +51,7 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
   <div class="side-top">
     <a class="brand" href="#" id="brand" aria-label="Vic Studio home">
       <span class="brand-mark"><svg viewBox="0 0 48 48"><use href="#vicmark"/></svg></span>
-      <span class="brand-text">Vic <em>Studio</em></span>
+      <span class="brand-text">VicLLM</span>
     </a>
     <button class="icon-btn key-btn" id="apiKeyBtn" title="API keys and endpoint" aria-label="API keys">
       <svg viewBox="0 0 24 24"><circle cx="8.5" cy="12" r="3.6"/><path d="M12.1 12H21M17.2 12v3.1M20 12v2.4"/></svg>
@@ -66,7 +66,8 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
     <span>New chat</span>
   </button>
 
-  <nav class="nav">
+  <nav class="nav" aria-label="Workspace">
+    <div class="side-label">Workspace</div>
     <button class="nav-item is-active" data-view="crew">
       <svg viewBox="0 0 24 24"><circle cx="9" cy="9" r="3"/><circle cx="16.5" cy="10.5" r="2.4" opacity=".7"/><path d="M3.6 19c.6-3 2.9-4.6 5.4-4.6s4.8 1.6 5.4 4.6"/><path d="M14.6 15.2c2 .2 3.4 1.5 3.9 3.6" opacity=".7"/></svg>
       <span>Agents</span>
@@ -77,7 +78,7 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
     </button>
     <button class="nav-item" data-view="api">
       <svg viewBox="0 0 24 24"><circle cx="8.5" cy="12" r="3.6"/><path d="M12.1 12H21M17.2 12v3.1M20 12v2.4"/></svg>
-      <span>API</span>
+      <span>API Keys</span>
     </button>
     <button class="nav-item" data-view="sandbox">
       <svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="m8 10 2.5 2L8 14M13 14h3"/></svg>
@@ -86,11 +87,18 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
   </nav>
 
   <div class="side-section">
-    <div class="side-label">Chats</div>
+    <button class="side-toggle" id="historyToggle" type="button" aria-expanded="true" aria-controls="chatList">
+      <span class="side-label">Recent chats</span>
+      <svg viewBox="0 0 24 24" class="chev-down"><path d="m8 10 4 4 4-4"/></svg>
+    </button>
     <div class="chat-list" id="chatList"></div>
   </div>
 
   <div class="side-foot">
+    <button class="icon-btn theme-btn" id="themeBtn" type="button" aria-pressed="false" title="Use dark theme" aria-label="Toggle dark theme">
+      <svg viewBox="0 0 24 24" class="icon-moon"><path d="M20.6 14.1A8.8 8.8 0 0 1 9.9 3.4a8.8 8.8 0 1 0 10.7 10.7Z"/></svg>
+      <svg viewBox="0 0 24 24" class="icon-sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+    </button>
     <button class="model-chip" id="modelChip" title="Active model">
       <span class="dot-live"></span>
       <span class="chip-body">
@@ -103,6 +111,16 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
 </aside>
 
 <main class="main" id="main">
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="topbar-title" id="topTitle">Chat</span>
+      <span class="topbar-crumb" id="topCrumb" hidden>
+        <span class="sep"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></span>
+        <span class="leaf" id="topLeaf"></span>
+      </span>
+    </div>
+    <span class="topbar-pill"><span class="live"></span><span class="word">Workspace</span> local</span>
+  </header>
   <section class="view view-agent" id="view-agent">
     <div class="agent" id="agent">
       <div class="hero" id="hero">
@@ -115,8 +133,8 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
           <span class="orb-core"><svg viewBox="0 0 48 48"><use href="#vicmark"/></svg></span>
           <span class="orb-gloss"></span>
         </button>
-        <h1 class="hero-title">Where should we start?</h1>
-        <p class="hero-sub">Everything runs on this machine. Nothing leaves it.</p>
+        <h1 class="hero-title">What&rsquo;s on your mind?</h1>
+        <p class="hero-sub">A quiet space to think, create and explore. Everything runs on this machine.</p>
       </div>
 
       <div class="transcript" id="transcript"></div>
@@ -139,6 +157,21 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
         </div>
       </form>
       <div class="hint" id="hint">Enter to send &middot; Shift+Enter for a new line</div>
+
+      <div class="suggestions" id="suggestions">
+        <button class="suggestion" type="button" data-prompt="Help me write a first draft of ">
+          <span class="s-icon"><svg viewBox="0 0 24 24"><path d="m14.5 5.5 4 4M4 20l4.5-1 11-11a2.8 2.8 0 0 0-4-4l-11 11L4 20Z"/></svg></span>
+          <span class="s-body"><span class="s-title">Write something</span><span class="s-hint">Draft, edit, or refine</span></span>
+        </button>
+        <button class="suggestion" type="button" data-prompt="Help me brainstorm ideas for ">
+          <span class="s-icon"><svg viewBox="0 0 24 24"><path d="M12 2c0 6-4 10-10 10 6 0 10 4 10 10 0-6 4-10 10-10-6 0-10-4-10-10Z"/></svg></span>
+          <span class="s-body"><span class="s-title">Explore an idea</span><span class="s-hint">Brainstorm together</span></span>
+        </button>
+        <button class="suggestion" type="button" data-prompt="Help me build ">
+          <span class="s-icon"><svg viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-14-4 16"/></svg></span>
+          <span class="s-body"><span class="s-title">Make something</span><span class="s-hint">Code and problem-solve</span></span>
+        </button>
+      </div>
     </div>
   </section>
 
@@ -156,7 +189,7 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
         <button class="ghost" id="crewAuditBtn">Audit log</button>
         <button class="primary" id="crewAddBtn">
           <svg viewBox="0 0 24 24" class="plus"><path d="M12 5v14M5 12h14"/></svg>
-          New agent
+          Create agent
         </button>
       </div>
     </header>
@@ -319,7 +352,7 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
   <section class="view view-api" id="view-api">
     <header class="page-head">
       <div>
-        <h2>API</h2>
+        <h2>API Keys</h2>
         <p>An OpenAI-compatible endpoint for the model loaded here. Keys are stored as hashes, on this machine.</p>
       </div>
       <button class="primary" id="newKeyBtn">
@@ -471,37 +504,60 @@ const char kui_app_css[] = R"VIC_CSS(/* Vic Studio - Paper.
    Layers: near-white canvas -> soft grey wash -> white cards. Plain CSS only. */
 
 :root {
-  --r-xl: 12px;
-  --r-lg: 10px;
-  --r-md: 8px;
-  --r-sm: 6px;
-  --sidebar-w: 280px;
+  --r-xl: 16px;
+  --r-lg: 12px;
+  --r-md: 10px;
+  --r-sm: 8px;
+  --sidebar-w: 264px;
   --sidebar-mini: 64px;
   --ease: cubic-bezier(.22, .61, .36, 1);
   --ease-out: cubic-bezier(.16, 1, .3, 1);
 
-  --ink: #0a0a0a;
-  --ink-dim: rgba(10, 10, 10, .60);
-  --ink-faint: rgba(10, 10, 10, .42);
+  /* One palette, two themes. Everything below resolves through these eight. */
   --paper: #ffffff;
-  --canvas: #ffffff;
-  --glass: #ffffff;
-  --glass-strong: #f3f3f3;
-  --glass-line: rgba(10, 10, 10, .18);
-  --glass-line-soft: rgba(10, 10, 10, .09);
-  --fill: #f6f6f6;
-  --fill-strong: #ebebeb;
-  --shadow: none;
-  --shadow-soft: none;
+  --panel: #f7f7f8;
+  --hover: #ededf0;
+  --ink: #19191d;
+  --muted: #62626c;
+  --line: #e4e4e8;
+  --grid: rgba(25, 25, 29, .05);
+  --shadow-card: 0 5px 20px -12px rgba(18, 24, 38, .22);
 
-  --accent: #0a0a0a;
-  --accent-2: #3f3f46;
-  --accent-3: #71717a;
-  --good: #0b0b0c;
-  --bad: #0b0b0c;
+  /* Legacy names the older rules still read, pointed at the same palette. */
+  --ink-dim: var(--muted);
+  --ink-faint: var(--muted);
+  --canvas: var(--paper);
+  --glass: var(--paper);
+  --glass-strong: var(--panel);
+  --glass-line: var(--line);
+  --glass-line-soft: var(--line);
+  --fill: var(--panel);
+  --fill-strong: var(--hover);
+  --shadow: none;
+  --shadow-soft: var(--shadow-card);
+  --accent: var(--ink);
+  --accent-2: var(--muted);
+  --accent-3: var(--muted);
+  --good: var(--ink);
+  --bad: var(--ink);
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --ui: Inter, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text",
+        "Segoe UI", system-ui, "Helvetica Neue", Arial, sans-serif;
 
   color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --paper: #17171a;
+  --panel: #1e1e22;
+  --hover: #29292f;
+  --ink: #f4f4f6;
+  --muted: #b5b5bf;
+  --line: #3a3a42;
+  --grid: rgba(244, 244, 246, .05);
+  --shadow-card: 0 5px 20px -12px rgba(0, 0, 0, .6);
+  --shadow-soft: var(--shadow-card);
+  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -513,8 +569,7 @@ html, body {
 }
 
 body {
-  font: 15px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text",
-        "Segoe UI", Inter, system-ui, "Helvetica Neue", Arial, sans-serif;
+  font: 15px/1.55 var(--ui);
   color: var(--ink);
   background: var(--canvas);
   -webkit-font-smoothing: antialiased;
@@ -532,8 +587,8 @@ body {
   z-index: 0;
   pointer-events: none;
   background-image:
-    linear-gradient(to right, rgba(10, 10, 10, .048) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(10, 10, 10, .048) 1px, transparent 1px);
+    linear-gradient(to right, var(--grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid) 1px, transparent 1px);
   background-size: 44px 44px;
   background-position: -1px -1px;
   -webkit-mask-image: radial-gradient(115% 95% at 50% 0%, #000 34%, transparent 82%);
@@ -2134,6 +2189,210 @@ body.app-mode .page-head h2 { font-size: 26px; }
   align-self: flex-start;
   margin-bottom: 6px;
 }
+
+/* ------------------------------------------------------------------ refresh
+   Design pass. The eight palette tokens above already carry most of it; these
+   rules set the shell, the sizes and the shapes that changed: a panel-coloured
+   rail, solid primary actions at 44px, hairline cards at 16px, a 65px top bar,
+   a right-aligned grey user bubble and a suggestion row under the composer.
+   Later rules win, so these deliberately override the older block. */
+
+.sidebar { background: var(--panel); }
+.sidebar .brand-text { font-size: 20px; font-weight: 700; letter-spacing: -.05em; }
+
+.newchat {
+  background: var(--ink);
+  color: var(--paper);
+  border: 1px solid var(--ink);
+  border-radius: 12px;
+  font-weight: 550;
+  box-shadow: none;
+}
+.newchat:hover { background: var(--ink); color: var(--paper); opacity: .85; transform: none; border-color: var(--ink); }
+.newchat svg { stroke: currentColor; }
+
+.nav { gap: 2px; }
+.nav-item { min-height: 44px; border-radius: 12px; border-color: transparent; font-weight: 500; }
+.nav-item:hover { background: var(--hover); border-color: transparent; }
+.nav-item.is-active { background: var(--hover); border-color: transparent; box-shadow: none; }
+
+.side-label { font-size: 13px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--muted); }
+
+.chat-row { border-radius: 12px; border-color: transparent; min-height: 44px; }
+.chat-row:hover, .chat-row.is-active { background: var(--hover); border-color: transparent; }
+
+.side-foot { gap: 10px; }
+.model-chip { border-radius: 14px; background: var(--paper); border-color: var(--line); }
+.model-chip:hover { background: var(--paper); border-color: var(--muted); }
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 65px;
+  flex: none;
+  padding: 0 clamp(12px, 2.4vw, 28px);
+  border-bottom: 1px solid var(--line);
+}
+.topbar-left { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 14px; }
+.topbar-title { font-weight: 600; white-space: nowrap; }
+.topbar-crumb { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--muted); }
+.topbar-crumb .sep { display: inline-flex; color: var(--muted); }
+.topbar-crumb .leaf { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 500;
+}
+.topbar-pill .live { width: 6px; height: 6px; border-radius: 999px; background: currentColor; }
+.topbar-pill .word { display: none; }
+@media (min-width: 410px) { .topbar-pill .word { display: inline; } }
+
+.page-head { align-items: flex-end; gap: 20px; margin-bottom: 26px; }
+.page-head h2 { font-size: clamp(28px, 3.4vw, 36px); font-weight: 600; letter-spacing: -.055em; }
+.page-head p { color: var(--muted); font-size: 15px; line-height: 1.5; }
+.view-crew .page-head p { max-width: 56ch; }
+
+.primary, .ghost, .danger {
+  height: 44px;
+  min-height: 44px;
+  border-radius: 12px;
+  border-color: var(--line);
+  font-size: 14px;
+  font-weight: 550;
+}
+.primary { color: var(--paper); background: var(--ink); border-color: var(--ink); box-shadow: none; }
+.primary:hover { transform: none; box-shadow: none; opacity: .85; }
+.ghost { background: var(--paper); }
+.ghost:hover { background: var(--hover); border-color: var(--line); }
+.danger:hover { color: var(--paper); }
+.ghost.small, .primary.small { height: 34px; min-height: 34px; border-radius: 10px; font-size: 12.5px; }
+.head-actions button { white-space: nowrap; }
+
+.model-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.model-card { border-radius: 16px; border-color: var(--line); background: var(--paper); }
+.model-card:hover { border-color: var(--muted); }
+.model-card.is-active { border-color: var(--ink); box-shadow: none; }
+
+.crew-card { border-radius: 16px; border-color: var(--line); }
+.crew-card:hover { transform: none; border-color: var(--muted); }
+.crew-card.is-active { border-color: var(--ink); box-shadow: none; background: var(--paper); }
+.crew-room { border-radius: 16px; border-color: var(--line); }
+
+.composer { border-radius: 22px; border: 1px solid var(--line); background: var(--paper); box-shadow: var(--shadow-card); }
+.composer:focus-within { border-color: var(--muted); box-shadow: var(--shadow-card); }
+
+.hero-title { font-size: clamp(2.25rem, 5vw, 3.65rem); font-weight: 600; letter-spacing: -.06em; }
+.hero-sub { color: var(--muted); font-size: 15.5px; }
+
+.turn.user .bubble { background: var(--panel); color: var(--ink); border-radius: 16px; }
+.turn.assistant .bubble { background: transparent; }
+
+.suggestions {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(178px, 1fr));
+  width: 100%;
+  max-width: 780px;
+  margin: 18px auto 0;
+}
+.suggestion {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 74px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  background: var(--paper);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background .18s, border-color .18s;
+}
+.suggestion:hover { background: var(--hover); border-color: var(--line); }
+.suggestion .s-icon { flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; background: var(--panel); color: var(--muted); }
+.suggestion .s-icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.suggestion .s-body { min-width: 0; }
+.suggestion .s-title { display: block; font-size: 13.5px; font-weight: 600; }
+.suggestion .s-hint { display: block; font-size: 13px; color: var(--muted); }
+
+.sheet, dialog.sheet .sheet-inner { border-radius: 16px; }
+.toast { border-radius: 12px; }
+
+[data-theme="dark"] .turn.user .bubble { background: var(--hover); }
+[data-theme="dark"] .engine, [data-theme="dark"] .field-note { color: var(--muted); }
+
+/* Refresh: the collapsible Recent chats header and the theme switch. */
+.side-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+.side-toggle:hover { background: var(--hover); }
+.side-toggle .side-label { padding: 0; }
+.side-toggle svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; transition: transform .2s var(--ease); }
+.side-toggle[aria-expanded="false"] svg { transform: rotate(-90deg); }
+
+.theme-btn { align-self: flex-end; border-color: var(--line); background: var(--paper); }
+.theme-btn svg[hidden] { display: none; }
+.sidebar.collapsed .side-toggle .side-label,
+.sidebar.collapsed .theme-btn { display: none; }
+
+/* The views are absolutely placed inside .main, so the top bar has to reserve
+   its own 65px or it would sit under the page. */
+.main { display: flex; flex-direction: column; }
+.topbar { position: relative; z-index: 12; background: var(--paper); }
+.view { inset: 65px 0 0 0; }
+
+/* The hero now carries a composer, a hint and three suggestion cards, so the
+   column must not shrink them: only the transcript may give up height. */
+.agent > .hero,
+.agent > .composer,
+.agent > .hint,
+.agent > #suggestions { flex: 0 0 auto; }
+.agent > #transcript { flex: 1 1 auto; min-height: 0; }
+.composer textarea { min-height: 34px; }
+
+/* The Models window: one column width for the heading, the cards and the
+   galleries, so the page does not look half-centred. */
+.view-models .model-grid,
+.view-models .gallery { max-width: 1140px; margin-left: auto; margin-right: auto; }
+
+/* The theme switch shows a moon in light mode and a sun in dark, decided by the
+   theme attribute so it stays right even if the page is restored before boot. */
+.theme-btn .icon-sun { display: none; }
+[data-theme="dark"] .theme-btn .icon-moon { display: none; }
+[data-theme="dark"] .theme-btn .icon-sun { display: block; }
+
+/* Suggestions are the empty state, and the answer is plain text on the page:
+   no card around it, and the grey panel carries the question alone. */
+.agent.has-thread #suggestions { display: none; }
+.turn.assistant .bubble { border: 0; box-shadow: none; }
+.turn.user .bubble { border: 0; }
+
+/* Any "invert on hover" pair has to read the palette, never white-on-white. */
+.row-btn.danger:hover { background: var(--ink); color: var(--paper); }
 )VIC_CSS";
 const char kui_app_js[] = R"VIC_JS(/* Vic Studio - UI logic. Vanilla JS, no framework, no build step.
    Talks to the local Vic Studio server: /api/state, /api/models, /api/chats and
@@ -2215,6 +2474,12 @@ const els = {
   keyCancel: $('#keyCancel'),
   keyConfirm: $('#keyConfirm'),
   boxNote: $('#boxNote'),
+  themeBtn: $('#themeBtn'),
+  historyToggle: $('#historyToggle'),
+  suggestions: $('#suggestions'),
+  topTitle: $('#topTitle'),
+  topCrumb: $('#topCrumb'),
+  topLeaf: $('#topLeaf'),
 };
 
 const state = {
@@ -2235,6 +2500,44 @@ const state = {
   boxImages: [],
   boxIdle: true,
 };
+
+/* ------------------------------------------------------------------- theme */
+
+const THEME_KEY = 'vic.theme';
+
+function applyTheme(theme) {
+  const dark = theme === 'dark';
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) meta.content = dark ? 'dark' : 'light';
+  if (els.themeBtn) {
+    els.themeBtn.setAttribute('aria-pressed', String(dark));
+    els.themeBtn.title = dark ? 'Use light theme' : 'Use dark theme';
+  }
+  try {
+    localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light');
+  } catch (_) {}
+}
+
+function preferredTheme() {
+  try {
+    const stored = localStorage.getItem(THEME_KEY);
+    if (stored === 'dark' || stored === 'light') return stored;
+  } catch (_) {}
+  return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+/* --------------------------------------------------------------- top bar */
+
+const VIEW_TITLES = { agent: 'Chat', crew: 'Agents', models: 'Models', api: 'API Keys', sandbox: 'Sandbox' };
+
+function renderTopbar() {
+  if (!els.topTitle) return;
+  els.topTitle.textContent = VIEW_TITLES[state.view] || 'VicLLM';
+  const crumb = state.view === 'agent' && state.chat && state.chat.title ? state.chat.title : '';
+  if (els.topCrumb) els.topCrumb.hidden = !crumb;
+  if (els.topLeaf) els.topLeaf.textContent = crumb;
+}
 
 /* ------------------------------------------------------------------- utils */
 
@@ -2575,6 +2878,7 @@ function setView(view) {
   if (view === 'models') refresh();
   if (view === 'sandbox') refreshBox();
   if (view === 'api') refreshKeys();
+  renderTopbar();
   if (view === 'crew' && typeof crewRefresh === 'function') crewRefresh();
   if (view === 'models' && typeof refreshGallery === 'function') refreshGallery();
 }
@@ -2817,6 +3121,7 @@ async function openChat(id) {
     renderTurns(state.chat.history);
     setView('agent');
     renderChats();
+    renderTopbar();
   } catch (err) {
     toast(err.message, 'err');
   }
@@ -3179,6 +3484,30 @@ function wire() {
     newChatLocal();
   });
   els.newChat.addEventListener('click', createChat);
+  if (els.themeBtn) {
+    els.themeBtn.addEventListener('click', () => {
+      applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+    });
+  }
+  if (els.historyToggle) {
+    els.historyToggle.addEventListener('click', () => {
+      const open = els.historyToggle.getAttribute('aria-expanded') !== 'false';
+      els.historyToggle.setAttribute('aria-expanded', String(!open));
+      if (els.chatList) els.chatList.hidden = open;
+      try {
+        localStorage.setItem('vic.history', open ? 'closed' : 'open');
+      } catch (_) {}
+    });
+  }
+  if (els.suggestions) {
+    els.suggestions.addEventListener('click', (ev) => {
+      const card = ev.target.closest('[data-prompt]');
+      if (!card) return;
+      els.input.value = card.dataset.prompt;
+      els.input.focus();
+      autoGrow();
+    });
+  }
   els.nav.forEach((n) =>
     n.addEventListener('click', () => {
       if (n.dataset.view === 'models') openModelsApp();
@@ -3280,6 +3609,14 @@ function openModelsApp() {
 }
 
 async function boot() {
+  applyTheme(preferredTheme());
+  try {
+    if (localStorage.getItem('vic.history') === 'closed' && els.historyToggle && els.chatList) {
+      els.historyToggle.setAttribute('aria-expanded', 'false');
+      els.chatList.hidden = true;
+    }
+  } catch (_) {}
+
   const params0 = new URLSearchParams(location.search);
   if (params0.get('app') === '1') {
     document.body.classList.add('app-mode');

@@ -69,6 +69,18 @@ reached the search says so and the curated gallery still works offline.
 
 ![Models](ui/models.png)
 
+The rail is the workspace: **New chat** at the top, then Agents, Models, API
+Keys and Sandbox, then the recent chats (each row renames or deletes through the
+same `/api/chats/:id` calls), and a moon/sun switch at the foot that flips the
+whole studio between the light and dark palette. The choice is remembered in
+`localStorage` as `vic.theme`, and a first visit follows the system setting. A
+65px bar over every page carries the current page, the open chat's title and
+the connection pill; chat titles ride along as the breadcrumb.
+
+**Chat page.** A wireframe orb, "What's on your mind?", the composer, and three
+suggestion cards (write, explore, build) that put a starter prompt in the box.
+You ask, the answer streams back in place.
+
 **Agents page.** One page for every conversation, model chat and agent alike:
 it opens here, with **New chat** at the top to start a fresh one. Below the
 heading are the agents themselves, each a persona (a system

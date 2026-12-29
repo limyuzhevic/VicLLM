@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light">
+<meta name="color-scheme" content="light dark">
 <title>Vic Studio</title>
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/app.css">
@@ -45,7 +45,7 @@
   <div class="side-top">
     <a class="brand" href="#" id="brand" aria-label="Vic Studio home">
       <span class="brand-mark"><svg viewBox="0 0 48 48"><use href="#vicmark"/></svg></span>
-      <span class="brand-text">Vic <em>Studio</em></span>
+      <span class="brand-text">VicLLM</span>
     </a>
     <button class="icon-btn key-btn" id="apiKeyBtn" title="API keys and endpoint" aria-label="API keys">
       <svg viewBox="0 0 24 24"><circle cx="8.5" cy="12" r="3.6"/><path d="M12.1 12H21M17.2 12v3.1M20 12v2.4"/></svg>
@@ -60,7 +60,8 @@
     <span>New chat</span>
   </button>
 
-  <nav class="nav">
+  <nav class="nav" aria-label="Workspace">
+    <div class="side-label">Workspace</div>
     <button class="nav-item is-active" data-view="crew">
       <svg viewBox="0 0 24 24"><circle cx="9" cy="9" r="3"/><circle cx="16.5" cy="10.5" r="2.4" opacity=".7"/><path d="M3.6 19c.6-3 2.9-4.6 5.4-4.6s4.8 1.6 5.4 4.6"/><path d="M14.6 15.2c2 .2 3.4 1.5 3.9 3.6" opacity=".7"/></svg>
       <span>Agents</span>
@@ -71,7 +72,7 @@
     </button>
     <button class="nav-item" data-view="api">
       <svg viewBox="0 0 24 24"><circle cx="8.5" cy="12" r="3.6"/><path d="M12.1 12H21M17.2 12v3.1M20 12v2.4"/></svg>
-      <span>API</span>
+      <span>API Keys</span>
     </button>
     <button class="nav-item" data-view="sandbox">
       <svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="m8 10 2.5 2L8 14M13 14h3"/></svg>
@@ -80,11 +81,18 @@
   </nav>
 
   <div class="side-section">
-    <div class="side-label">Chats</div>
+    <button class="side-toggle" id="historyToggle" type="button" aria-expanded="true" aria-controls="chatList">
+      <span class="side-label">Recent chats</span>
+      <svg viewBox="0 0 24 24" class="chev-down"><path d="m8 10 4 4 4-4"/></svg>
+    </button>
     <div class="chat-list" id="chatList"></div>
   </div>
 
   <div class="side-foot">
+    <button class="icon-btn theme-btn" id="themeBtn" type="button" aria-pressed="false" title="Use dark theme" aria-label="Toggle dark theme">
+      <svg viewBox="0 0 24 24" class="icon-moon"><path d="M20.6 14.1A8.8 8.8 0 0 1 9.9 3.4a8.8 8.8 0 1 0 10.7 10.7Z"/></svg>
+      <svg viewBox="0 0 24 24" class="icon-sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+    </button>
     <button class="model-chip" id="modelChip" title="Active model">
       <span class="dot-live"></span>
       <span class="chip-body">
@@ -97,6 +105,16 @@
 </aside>
 
 <main class="main" id="main">
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="topbar-title" id="topTitle">Chat</span>
+      <span class="topbar-crumb" id="topCrumb" hidden>
+        <span class="sep"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></span>
+        <span class="leaf" id="topLeaf"></span>
+      </span>
+    </div>
+    <span class="topbar-pill"><span class="live"></span><span class="word">Workspace</span> local</span>
+  </header>
   <section class="view view-agent" id="view-agent">
     <div class="agent" id="agent">
       <div class="hero" id="hero">
@@ -109,8 +127,8 @@
           <span class="orb-core"><svg viewBox="0 0 48 48"><use href="#vicmark"/></svg></span>
           <span class="orb-gloss"></span>
         </button>
-        <h1 class="hero-title">Where should we start?</h1>
-        <p class="hero-sub">Everything runs on this machine. Nothing leaves it.</p>
+        <h1 class="hero-title">What&rsquo;s on your mind?</h1>
+        <p class="hero-sub">A quiet space to think, create and explore. Everything runs on this machine.</p>
       </div>
 
       <div class="transcript" id="transcript"></div>
@@ -133,6 +151,21 @@
         </div>
       </form>
       <div class="hint" id="hint">Enter to send &middot; Shift+Enter for a new line</div>
+
+      <div class="suggestions" id="suggestions">
+        <button class="suggestion" type="button" data-prompt="Help me write a first draft of ">
+          <span class="s-icon"><svg viewBox="0 0 24 24"><path d="m14.5 5.5 4 4M4 20l4.5-1 11-11a2.8 2.8 0 0 0-4-4l-11 11L4 20Z"/></svg></span>
+          <span class="s-body"><span class="s-title">Write something</span><span class="s-hint">Draft, edit, or refine</span></span>
+        </button>
+        <button class="suggestion" type="button" data-prompt="Help me brainstorm ideas for ">
+          <span class="s-icon"><svg viewBox="0 0 24 24"><path d="M12 2c0 6-4 10-10 10 6 0 10 4 10 10 0-6 4-10 10-10-6 0-10-4-10-10Z"/></svg></span>
+          <span class="s-body"><span class="s-title">Explore an idea</span><span class="s-hint">Brainstorm together</span></span>
+        </button>
+        <button class="suggestion" type="button" data-prompt="Help me build ">
+          <span class="s-icon"><svg viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-14-4 16"/></svg></span>
+          <span class="s-body"><span class="s-title">Make something</span><span class="s-hint">Code and problem-solve</span></span>
+        </button>
+      </div>
     </div>
   </section>
 
@@ -150,7 +183,7 @@
         <button class="ghost" id="crewAuditBtn">Audit log</button>
         <button class="primary" id="crewAddBtn">
           <svg viewBox="0 0 24 24" class="plus"><path d="M12 5v14M5 12h14"/></svg>
-          New agent
+          Create agent
         </button>
       </div>
     </header>
@@ -313,7 +346,7 @@
   <section class="view view-api" id="view-api">
     <header class="page-head">
       <div>
-        <h2>API</h2>
+        <h2>API Keys</h2>
         <p>An OpenAI-compatible endpoint for the model loaded here. Keys are stored as hashes, on this machine.</p>
       </div>
       <button class="primary" id="newKeyBtn">
