@@ -109,6 +109,20 @@ struct SampleOptions {
     std::uint64_t seed = 1234;
 };
 
+// Sliding-window scoring of a token stream. `logits` is sized by the model's
+// vocabulary, not the tokenizer's: real checkpoints pad vocab_size (Qwen2.5
+// pads 151665 tokens to 151936), so the two widths differ and using the
+// tokenizer's shifts every row after the first.
+struct PerplexityResult {
+    double loss = 0.0;
+    double perplexity = 0.0;
+    long long scored = 0;
+    long long total = 0;
+};
+
+PerplexityResult perplexity(VicModel& model, const std::vector<std::int32_t>& ids, int window,
+                            const KvOptions& kv = {});
+
 struct GenerationStats {
     int prompt_tokens = 0;
     int generated_tokens = 0;

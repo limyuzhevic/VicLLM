@@ -845,40 +845,18 @@ int cmd_perplex(const Args& args) {
         text = ss.str();
     }
     const std::vector<std::int32_t> ids = tokenizer.encode(text);
-    const int vocab = static_cast<int>(tokenizer.vocab_size());
     if (ids.size() < 2) throw VicError("text is too short to score");
 
     const long long requested = args.get_int("ctx", 0);
     LlamaRuntime probe(model.get(), 2048);
-    const int window = static_cast<int>(std::min<long long>(
-        requested > 0 ? requested : 256, probe.config().max_ctx));
-    LlamaRuntime runtime(model.get(), window, kv_options(args));
+    const int window = static_cast<int>(
+        std::min<long long>(requested > 0 ? requested : 256, probe.config().max_ctx));
+    const PerplexityResult r = perplexity(*model, ids, window, kv_options(args));
 
-    std::vector<float> logits;
-    double nll = 0.0;
-    long long scored = 0;
-    for (std::size_t start = 0; start + 1 < ids.size(); start += std::size_t(window)) {
-        const std::size_t end = std::min(ids.size(), start + std::size_t(window));
-        const int n = static_cast<int>(end - start);
-        runtime.reset();
-        logits.assign(static_cast<std::size_t>(n) * vocab, 0.0f);
-        runtime.forward(ids.data() + start, n, logits.data(), true);
-        for (int i = 0; i + 1 < n; ++i) {
-            const float* row = logits.data() + std::size_t(i) * vocab;
-            const std::int32_t target = ids[start + i + 1];
-            double max = row[0];
-            for (int v = 1; v < vocab; ++v) max = std::max(max, double(row[v]));
-            double sum = 0.0;
-            for (int v = 0; v < vocab; ++v) sum += std::exp(double(row[v]) - max);
-            nll += (max + std::log(sum)) - double(row[target]);
-            ++scored;
-        }
-    }
-    const double mean = nll / double(scored);
-    std::cout << "tokens    : " << scored << " scored (" << ids.size() << " total)\n";
+    std::cout << "tokens    : " << r.scored << " scored (" << r.total << " total)\n";
     std::cout << "window    : " << window << " tokens\n";
-    std::cout << "loss      : " << std::fixed << std::setprecision(4) << mean << " nats/token\n";
-    std::cout << "perplexity: " << std::setprecision(3) << std::exp(mean) << "\n";
+    std::cout << "loss      : " << std::fixed << std::setprecision(4) << r.loss << " nats/token\n";
+    std::cout << "perplexity: " << std::setprecision(3) << r.perplexity << "\n";
     return 0;
 }
 

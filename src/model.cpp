@@ -872,6 +872,42 @@ void LlamaRuntime::forward(const std::int32_t* ids, int n, float* logits, bool a
     pos_ += n;
 }
 
+PerplexityResult perplexity(VicModel& model, const std::vector<std::int32_t>& ids, int window,
+                            const KvOptions& kv) {
+    PerplexityResult out;
+    out.total = static_cast<long long>(ids.size());
+    if (ids.size() < 2) return out;
+    LlamaRuntime runtime(&model, window, kv);
+    const int vocab = runtime.config().vocab_size;
+    for (std::int32_t id : ids) {
+        if (id < 0 || id >= vocab) throw VicError("token id " + std::to_string(id) + " is outside the model's " +
+                                                  std::to_string(vocab) + "-token vocabulary");
+    }
+    std::vector<float> logits(static_cast<std::size_t>(window) * static_cast<std::size_t>(vocab));
+    double nll = 0.0;
+    for (std::size_t start = 0; start + 1 < ids.size(); start += static_cast<std::size_t>(window)) {
+        const std::size_t end = std::min(ids.size(), start + static_cast<std::size_t>(window));
+        const int n = static_cast<int>(end - start);
+        runtime.reset();
+        runtime.forward(ids.data() + start, n, logits.data(), true);
+        for (int i = 0; i + 1 < n; ++i) {
+            const float* row = logits.data() + static_cast<std::size_t>(i) * static_cast<std::size_t>(vocab);
+            const std::int32_t target = ids[start + static_cast<std::size_t>(i) + 1];
+            double max = row[0];
+            for (int v = 1; v < vocab; ++v) max = std::max(max, double(row[v]));
+            double sum = 0.0;
+            for (int v = 0; v < vocab; ++v) sum += std::exp(double(row[v]) - max);
+            nll += (max + std::log(sum)) - double(row[target]);
+            ++out.scored;
+        }
+    }
+    if (out.scored > 0) {
+        out.loss = nll / double(out.scored);
+        out.perplexity = std::exp(out.loss);
+    }
+    return out;
+}
+
 namespace {
 
 std::int32_t sample_from_logits(float* logits, int vocab, const SampleOptions& opt,

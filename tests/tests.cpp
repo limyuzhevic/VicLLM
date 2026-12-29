@@ -577,6 +577,54 @@ void test_forward_and_sampling() {
     std::filesystem::remove(path);
 }
 
+void test_perplexity() {
+    std::cout << "perplexity scoring across a padded vocabulary\n";
+    // Real checkpoints pad the vocabulary: Qwen2.5 ships 151665 tokenizer
+    // entries under a declared vocab_size of 151936. The bytes tokenizer has
+    // 256 entries, so 384 reproduces that gap and catches a scorer that sizes
+    // its logits buffer by the tokenizer instead of the model.
+    const std::string path = temp_path("vic_padded.vic");
+    write_random_demo(path, 64, 2, 4, 2, 160, 384, 7);
+    auto model = VicModel::open(path);
+    Tokenizer tokenizer = Tokenizer::from_header(model->header());
+    CHECK(tokenizer.vocab_size() == 256);
+    CHECK(model->header().find("config")->find("vocab_size")->number == 384.0);
+
+    // Ids above the tokenizer's range are still valid model rows.
+    const std::vector<std::int32_t> ids = {1, 5, 9, 42, 43, 200, 300, 17, 3, 383};
+    const PerplexityResult scored = perplexity(*model, ids, 16);
+    CHECK(scored.total == 10);
+    CHECK(scored.scored == 9);
+
+    // Hand-computed NLL from one full-width forward pass. A scorer that strides
+    // its rows by the tokenizer's width lands on the wrong logits here.
+    LlamaRuntime runtime(model.get(), 16);
+    std::vector<float> logits(ids.size() * 384);
+    runtime.forward(ids.data(), static_cast<int>(ids.size()), logits.data(), true);
+    double nll = 0.0;
+    for (std::size_t i = 0; i + 1 < ids.size(); ++i) {
+        const float* row = logits.data() + i * 384;
+        double max = row[0];
+        for (int v = 1; v < 384; ++v) max = std::max(max, double(row[v]));
+        double sum = 0.0;
+        for (int v = 0; v < 384; ++v) sum += std::exp(double(row[v]) - max);
+        nll += (max + std::log(sum)) - double(row[ids[i + 1]]);
+    }
+    const double want = nll / 9.0;
+    CHECK_NEAR(scored.loss, want, 1e-9);
+    CHECK_NEAR(scored.perplexity, std::exp(want), 1e-6);
+    // Random weights predict near-uniformly over 384 rows, so ln(384) ~ 5.95.
+    CHECK(scored.loss > 4.0 && scored.loss < 8.0);
+
+    bool rejected = false;
+    try {
+        perplexity(*model, {1, 2, 384}, 8);
+    } catch (const VicError&) {
+        rejected = true;
+    }
+    CHECK(rejected);
+}
+
 void test_context_limit() {
     std::cout << "context limit\n";
     const std::string path = temp_path("vic_ctx.vic");
@@ -3188,6 +3236,7 @@ int main(int argc, char** argv) {
         {"tokenizer", test_tokenizers},
         {"rope", test_rope_scaling},
         {"forward", test_forward_and_sampling},
+        {"perplexity", test_perplexity},
         {"context", test_context_limit},
         {"vic-ax", test_vic_ax},
         {"prefill", test_vic_ax_prefill},
