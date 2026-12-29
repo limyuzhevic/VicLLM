@@ -166,7 +166,7 @@ class LlamaRuntime {
     std::string lm_head_name_;
     float attn_scale_ = 0.0f;  // precomputed 1/sqrt(head_dim) or the family's own scalar
 
-    std::vector<float> x_, h_, q_, k_, v_, attn_, proj_, gate_, up_, act_;
+    std::vector<float> x_, h_, q_, k_, v_, attn_, proj_, gate_, up_;
     std::vector<float> scores_;
     // MoE routing and expert scratch.
     std::vector<float> router_;

@@ -268,6 +268,27 @@ void gemm_f32_scalar(const float* w, const float* x, float* y, int out_dim, int 
     }
 }
 
+// Half weights: the reference every vector tier is checked against.
+float dot_f16_scalar(const std::uint16_t* w, const float* x, int n) {
+    float s = 0.0f;
+    for (int i = 0; i < n; ++i) s += half_to_float(w[i]) * x[i];
+    return s;
+}
+
+void gemv_f16_scalar(const std::uint16_t* w, const float* x, float* y, int out_dim, int in_dim) {
+    for (int o = 0; o < out_dim; ++o) y[o] = dot_f16_scalar(w + static_cast<std::size_t>(o) * in_dim, x, in_dim);
+}
+
+void gemm_f16_scalar(const std::uint16_t* w, const float* x, float* y, int out_dim, int in_dim, int tokens, int ldy) {
+    for (int o = 0; o < out_dim; ++o) {
+        const std::uint16_t* row = w + static_cast<std::size_t>(o) * in_dim;
+        for (int t = 0; t < tokens; ++t) {
+            y[static_cast<std::size_t>(t) * ldy + o] = dot_f16_scalar(row, x + static_cast<std::size_t>(t) * in_dim,
+                                                                      in_dim);
+        }
+    }
+}
+
 void rmsnorm_scalar(const float* x, int tokens, int dim, float eps, const float* weight, float* out) {
     for (int t = 0; t < tokens; ++t) {
         const float* row = x + static_cast<std::size_t>(t) * dim;
@@ -321,7 +342,8 @@ const Kernels& scalar_kernels() {
                            gemm_q4_int8_scalar, gemm_q8_int8_scalar, gemm_f32_scalar, rmsnorm_scalar,
                            gemm_f32_scalar, nullptr, nullptr,
                            dot_f32_scalar, axpy_f32_scalar, dequant_f16_scalar,
-                           dequant_q8_scalar, dequant_q4_scalar};
+                           dequant_q8_scalar, dequant_q4_scalar,
+                           gemv_f16_scalar, gemm_f16_scalar};
     return k;
 }
 
@@ -388,6 +410,42 @@ AX_AVX2 void gemv_f32_row_avx2(int o, const float* w, const float* x, float* y, 
 
 AX_AVX2 void gemv_f32_avx2(const float* w, const float* x, float* y, int out_dim, int in_dim) {
     ax_rows(out_dim, gemv_f32_row_avx2, w, x, y, in_dim);
+}
+
+AX_AVX2 float dot_f16_row_avx2(const std::uint16_t* w, const float* x, int n) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    int k = 0;
+    for (; k + 15 < n; k += 16) {
+        a0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + k))),
+                             _mm256_loadu_ps(x + k), a0);
+        a1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + k + 8))),
+                             _mm256_loadu_ps(x + k + 8), a1);
+    }
+    float s = hsum256_ps(_mm256_add_ps(a0, a1));
+    for (; k < n; ++k) s += half_to_float(w[k]) * x[k];
+    return s;
+}
+
+AX_AVX2 void gemv_f16_row_avx2(int o, const std::uint16_t* w, const float* x, float* y, int in_dim) {
+    y[o] = dot_f16_row_avx2(w + static_cast<std::size_t>(o) * in_dim, x, in_dim);
+}
+
+AX_AVX2 void gemv_f16_avx2(const std::uint16_t* w, const float* x, float* y, int out_dim, int in_dim) {
+    ax_rows(out_dim, gemv_f16_row_avx2, w, x, y, in_dim);
+}
+
+AX_AVX2 void gemm_f16_row_avx2(int o, const std::uint16_t* w, const float* x, float* y, int in_dim, int tokens,
+                               int ldy) {
+    const std::uint16_t* row = w + static_cast<std::size_t>(o) * in_dim;
+    for (int t = 0; t < tokens; ++t) {
+        y[static_cast<std::size_t>(t) * ldy + o] = dot_f16_row_avx2(row, x + static_cast<std::size_t>(t) * in_dim,
+                                                                    in_dim);
+    }
+}
+
+AX_AVX2 void gemm_f16_avx2(const std::uint16_t* w, const float* x, float* y, int out_dim, int in_dim, int tokens,
+                           int ldy) {
+    ax_rows(out_dim, gemm_f16_row_avx2, w, x, y, in_dim, tokens, ldy);
 }
 
 AX_AVX2 void gemv_q4_f32_avx2(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y,
@@ -830,7 +888,8 @@ const Kernels& avx2_kernels() {
                            gemm_q8_int8_avx2,   gemm_f32_avx2,      rmsnorm_avx2,
                            gemm_f32_blocked_avx2, gemm_q4_int8_wide_avx2, gemm_q8_int8_avx2,
                            dot_f32_avx2, axpy_f32_avx2, dequant_f16_avx2,
-                           dequant_q8_avx2, dequant_q4_avx2};
+                           dequant_q8_avx2, dequant_q4_avx2,
+                           gemv_f16_avx2, gemm_f16_avx2};
     return k;
 #endif
 }
@@ -856,6 +915,77 @@ AX_AVX512 void gemv_f32_avx512(const float* w, const float* x, float* y, int out
         float sum = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
         for (; k < in_dim; ++k) sum += wr[k] * x[k];
         y[o] = sum;
+    }
+}
+
+AX_AVX512 float dot_f16_row_avx512(const std::uint16_t* w, const float* x, int n) {
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    int k = 0;
+    for (; k + 31 < n; k += 32) {
+        a0 = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k))),
+                             _mm512_loadu_ps(x + k), a0);
+        a1 = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k + 16))),
+                             _mm512_loadu_ps(x + k + 16), a1);
+    }
+    for (; k + 15 < n; k += 16) {
+        a0 = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k))),
+                             _mm512_loadu_ps(x + k), a0);
+    }
+    float s = _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+    for (; k < n; ++k) s += half_to_float(w[k]) * x[k];
+    return s;
+}
+
+AX_AVX512 void gemv_f16_row_avx512(int o, const std::uint16_t* w, const float* x, float* y, int in_dim) {
+    y[o] = dot_f16_row_avx512(w + static_cast<std::size_t>(o) * in_dim, x, in_dim);
+}
+
+AX_AVX512 void gemv_f16_avx512(const std::uint16_t* w, const float* x, float* y, int out_dim, int in_dim) {
+    ax_rows(out_dim, gemv_f16_row_avx512, w, x, y, in_dim);
+}
+
+// Prefill: one pass over the weight row serves every token. The converted
+// weight vector stays in a register while the token activations stream past,
+// so the 2-byte weights are fetched once instead of once per token.
+AX_AVX512 void gemm_f16_avx512(const std::uint16_t* w, const float* x, float* y, int out_dim, int in_dim, int tokens,
+                               int ldy) {
+    AX_PAR_ISA
+    for (int o = 0; o < out_dim; ++o) {
+        const std::uint16_t* row = w + static_cast<std::size_t>(o) * in_dim;
+        int t = 0;
+        for (; t + 4 <= tokens; t += 4) {
+            const float* x0 = x + static_cast<std::size_t>(t) * in_dim;
+            const float* x1 = x0 + in_dim;
+            const float* x2 = x1 + in_dim;
+            const float* x3 = x2 + in_dim;
+            __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+            int k = 0;
+            for (; k + 15 < in_dim; k += 16) {
+                const __m512 wv =
+                    _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + k)));
+                a0 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(x0 + k), a0);
+                a1 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(x1 + k), a1);
+                a2 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(x2 + k), a2);
+                a3 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(x3 + k), a3);
+            }
+            float s0 = _mm512_reduce_add_ps(a0), s1 = _mm512_reduce_add_ps(a1);
+            float s2 = _mm512_reduce_add_ps(a2), s3 = _mm512_reduce_add_ps(a3);
+            for (; k < in_dim; ++k) {
+                const float wf = half_to_float(row[k]);
+                s0 += wf * x0[k];
+                s1 += wf * x1[k];
+                s2 += wf * x2[k];
+                s3 += wf * x3[k];
+            }
+            y[static_cast<std::size_t>(t) * ldy + o] = s0;
+            y[static_cast<std::size_t>(t + 1) * ldy + o] = s1;
+            y[static_cast<std::size_t>(t + 2) * ldy + o] = s2;
+            y[static_cast<std::size_t>(t + 3) * ldy + o] = s3;
+        }
+        for (; t < tokens; ++t) {
+            y[static_cast<std::size_t>(t) * ldy + o] =
+                dot_f16_row_avx512(row, x + static_cast<std::size_t>(t) * in_dim, in_dim);
+        }
     }
 }
 
@@ -1419,7 +1549,8 @@ const Kernels& avx512_kernels() {
                            nullptr,           gemm_f32_avx512,  rmsnorm_avx512,
                            gemm_f32_blocked_avx512, nullptr,     nullptr,
                            dot_f32_avx512, axpy_f32_avx512, dequant_f16_avx512,
-                           dequant_q8_avx512, dequant_q4_avx2};
+                           dequant_q8_avx512, dequant_q4_avx2,
+                           gemv_f16_avx512, gemm_f16_avx512};
     return k;
 #endif
 }
@@ -1434,7 +1565,8 @@ const Kernels& vnni_kernels() {
                            gemm_q8_int8_vnni, gemm_f32_avx512,   rmsnorm_avx512,
                            gemm_f32_blocked_avx512, gemm_q4_int8_wide_vnni, gemm_q8_int8_wide_vnni,
                            dot_f32_avx512, axpy_f32_avx512, dequant_f16_avx512,
-                           dequant_q8_avx512, dequant_q4_avx2};
+                           dequant_q8_avx512, dequant_q4_avx2,
+                           gemv_f16_avx512, gemm_f16_avx512};
     return k;
 #endif
 }
@@ -1687,6 +1819,37 @@ void gemm_f32_neon(const float* w, const float* x, float* y, int out_dim, int in
     }
 }
 
+float dot_f16_row_neon(const std::uint16_t* w, const float* x, int n) {
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    int k = 0;
+    for (; k + 7 < n; k += 8) {
+        const float16x8_t wv = vreinterpretq_f16_u16(vld1q_u16(w + k));
+        a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(wv)), vld1q_f32(x + k));
+        a1 = vfmaq_f32(a1, vcvt_f32_f16(vget_high_f16(wv)), vld1q_f32(x + k + 4));
+    }
+    float s = vaddvq_f32(vaddq_f32(a0, a1));
+    for (; k < n; ++k) s += half_to_float(w[k]) * x[k];
+    return s;
+}
+
+void gemv_f16_neon(const std::uint16_t* w, const float* x, float* y, int out_dim, int in_dim) {
+    AX_PAR
+    for (int o = 0; o < out_dim; ++o) {
+        y[o] = dot_f16_row_neon(w + static_cast<std::size_t>(o) * in_dim, x, in_dim);
+    }
+}
+
+void gemm_f16_neon(const std::uint16_t* w, const float* x, float* y, int out_dim, int in_dim, int tokens, int ldy) {
+    AX_PAR
+    for (int o = 0; o < out_dim; ++o) {
+        const std::uint16_t* row = w + static_cast<std::size_t>(o) * in_dim;
+        for (int t = 0; t < tokens; ++t) {
+            y[static_cast<std::size_t>(t) * ldy + o] =
+                dot_f16_row_neon(row, x + static_cast<std::size_t>(t) * in_dim, in_dim);
+        }
+    }
+}
+
 void rmsnorm_neon(const float* x, int tokens, int dim, float eps, const float* weight, float* out) {
     for (int t = 0; t < tokens; ++t) {
         const float* row = x + static_cast<std::size_t>(t) * dim;
@@ -1790,7 +1953,8 @@ const Kernels& neon_kernels() {
                            gemm_q8_int8_neon, gemm_f32_neon,     rmsnorm_neon,
                            gemm_f32_neon,     nullptr,           nullptr,
                            dot_f32_neon,      axpy_f32_neon,     dequant_f16_neon,
-                           dequant_q8_neon,   dequant_q4_neon};
+                           dequant_q8_neon,   dequant_q4_neon,
+                           gemv_f16_neon,     gemm_f16_neon};
     return k;
 #endif
 }

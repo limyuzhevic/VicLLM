@@ -185,6 +185,12 @@ void usage() {
         "  --quant q4|q8|f16   matrix scheme (default q8; q4 is ~3x smaller but lossier on small models)\n"
         "  --embed-quant q4|q8|f16  embedding scheme (default q8)\n"
         "  --group N           quantisation group size (default 32)\n"
+        "\n"
+        "demo options:\n"
+        "  -o OUT.vic          output path\n"
+        "  --scheme q4|q8|f16|f32  weight scheme for every matrix (default q4)\n"
+        "  --experts N         build a sparse MoE (mixtral layout) with N experts\n"
+        "  --experts-per-tok N top-k routing (default 2)\n"
         "  --name NAME         model name stored in the header\n"
         "  --sign              sign with $VIC_SIGNING_KEY\n"
         "\n"
@@ -954,7 +960,9 @@ int cmd_demo(const Args& args) {
                           static_cast<int>(args.get_int("layers", 4)), static_cast<int>(args.get_int("heads", 4)),
                           static_cast<int>(args.get_int("kv-heads", 2)), static_cast<int>(args.get_int("ffn", 352)),
                           static_cast<int>(args.get_int("vocab", 256)),
-                          static_cast<std::uint64_t>(args.get_int("seed", 1)));
+                          static_cast<std::uint64_t>(args.get_int("seed", 1)), args.get("scheme", "q4"),
+                          static_cast<int>(args.get_int("experts", 0)),
+                          static_cast<int>(args.get_int("experts-per-tok", 2)));
     std::cout << "wrote " << out << " (" << human_bytes(stats.file_bytes) << ", " << fmt_count(stats.params)
               << " params, " << stats.tensor_count << " tensors)\n";
     return 0;

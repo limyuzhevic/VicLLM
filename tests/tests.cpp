@@ -749,6 +749,47 @@ void test_vic_ax_prefill() {
                                         out_dim);
         for (int i = 0; i < tokens * out_dim; ++i) CHECK_NEAR(got[std::size_t(i)], ref[std::size_t(i)], 1e-4);
     }
+    // Half weights: every tier's conversion must match the scalar reference,
+    // for both the single-token and the token-blocked prefill path.
+    {
+        std::vector<std::uint16_t> w16(static_cast<std::size_t>(out_dim) * in_dim);
+        for (std::size_t i = 0; i < w16.size(); ++i) w16[i] = float_to_half(w[i]);
+        std::vector<float> w32(w16.size());
+        for (std::size_t i = 0; i < w16.size(); ++i) w32[i] = half_to_float(w16[i]);
+
+        const float* x1 = xb.data();
+        std::vector<float> ref16(out_dim), got16(out_dim);
+        ax::scalar_kernels().gemv_f16(w16.data(), x1, ref16.data(), out_dim, in_dim);
+        // The reference is a plain f32 dot of the same (rounded) weights; the
+        // two differ only in summation order, so the bound is on rounding.
+        ax::scalar_kernels().gemv_f32(w32.data(), x1, got16.data(), out_dim, in_dim);
+        for (int o = 0; o < out_dim; ++o) CHECK_NEAR(ref16[o], got16[o], 1e-5);
+        for (const ax::Kernels* k : ax::all_kernels()) {
+            if (k->isa != ax::Isa::Scalar && !ax::select_isa(k->isa)) continue;
+            if (k->gemv_f16 != nullptr) {
+                k->gemv_f16(w16.data(), x1, got16.data(), out_dim, in_dim);
+                for (int o = 0; o < out_dim; ++o) CHECK_NEAR(got16[o], ref16[o], 1e-5);
+            }
+        }
+
+        const int tokens = 5;
+        std::vector<float> xb5(static_cast<std::size_t>(tokens) * in_dim);
+        for (int t = 0; t < tokens; ++t) {
+            for (int i = 0; i < in_dim; ++i) xb5[std::size_t(t) * in_dim + i] = x1[i] + 0.03f * float(t);
+        }
+        std::vector<float> yref(static_cast<std::size_t>(tokens) * out_dim);
+        std::vector<float> ygot(yref.size());
+        for (int t = 0; t < tokens; ++t) {
+            ax::scalar_kernels().gemv_f16(w16.data(), xb5.data() + std::size_t(t) * in_dim,
+                                          yref.data() + std::size_t(t) * out_dim, out_dim, in_dim);
+        }
+        for (const ax::Kernels* k : ax::all_kernels()) {
+            if (k->isa != ax::Isa::Scalar && !ax::select_isa(k->isa)) continue;
+            if (k->gemm_f16 == nullptr) continue;
+            k->gemm_f16(w16.data(), xb5.data(), ygot.data(), out_dim, in_dim, tokens, out_dim);
+            for (int i = 0; i < tokens * out_dim; ++i) CHECK_NEAR(ygot[std::size_t(i)], yref[std::size_t(i)], 1e-5);
+        }
+    }
     CHECK(ax::select_isa_by_name("auto"));
 }
 
@@ -1945,6 +1986,21 @@ double run_arch_case(const victest::ArchCase& c, const std::string& label, bool*
     double worst = 0.0;
     for (std::size_t i = 0; i < ref.size(); ++i) {
         worst = std::max(worst, std::fabs(ref[i] - double(logits[i])));
+    }
+
+    // MoE prefilling groups tokens per expert; the single-token path does not.
+    // Both must produce the same logits for the same positions.
+    if (c.dims.E > 0) {
+        LlamaRuntime stepwise(model.get(), 32);
+        std::vector<float> one(static_cast<std::size_t>(V), 0.0f);
+        double drift = 0.0;
+        for (std::size_t t = 0; t < ids.size(); ++t) {
+            stepwise.forward(&ids[t], 1, one.data(), false);
+            for (int v = 0; v < V; ++v) {
+                drift = std::max(drift, std::fabs(double(one[std::size_t(v)]) - double(logits[t * std::size_t(V) + std::size_t(v)])));
+            }
+        }
+        CHECK_NEAR(drift, 0.0, 1e-3);
     }
 
     // The config the runtime derived must match the family it was converted for.

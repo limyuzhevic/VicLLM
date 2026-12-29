@@ -239,6 +239,17 @@ f32) is the recommended default: it costs <=0.1% perplexity, while q4 costs
 on that tier) and the NPU ABI reached v2 with int8 weights. See
 [docs/AX_PHASE3.md](docs/AX_PHASE3.md).
 
+Phase 4 removed the last two places where the runtime read the same weights more
+than once per pass. **`f16` matrices are streamed straight from the mapping**
+(`gemv_f16` / token-blocked `gemm_f16`) instead of being dequantised into a f32
+copy, which on a 39 MiB model took decode from 460 to **688 tok/s** and peak RSS
+from 145 to **71 MiB**; f16 is now within ~5% of q8's decode speed at twice the
+bytes, and 1.52x faster than the same weights stored as f32. **MoE prefill groups
+tokens per expert**, so each expert's matrices are unpacked once per chunk
+instead of once per token: 1234 -> **1914 tok/s** on a 256-token prompt with 8
+experts and top-2 routing (1.55x). Numbers, reproduction commands and the
+equivalence tests are in [docs/PERF.md](docs/PERF.md).
+
 Quality cost of W8A8 is small and measured: on the 598-token passage, q8 goes
 from 28.96 to 29.05 perplexity and q4 from 35.69 to 35.85 when int8 activations
 are enabled. `--precision fp32` reproduces the dequantised reference logits to
@@ -246,10 +257,12 @@ are enabled. `--precision fp32` reproduces the dequantised reference logits to
 quantisation noise of the weights themselves.
 
 Memory behaviour is unchanged: decode still touches only the quantised weights
-(~138 MiB/token for q8, ~87 MiB for q4), and the optional fp32 weight cache is
-now only used for `f16` models or explicit `--no-fused` runs. That cache is
-capped at 256 MiB by default (`--cache-mb N` to raise it): it exists to keep a
-few hot tensors dequantised, not to copy the model into RAM and undo the mmap.
+(~138 MiB/token for q8, ~87 MiB for q4). The optional fp32 weight cache is now
+only used for explicit `--no-fused` runs and for device offload, because `f16`
+weights are converted inside the dot product instead of being copied to f32 (see
+below). That cache is capped at 256 MiB by default (`--cache-mb N` to raise it):
+it exists to keep a few hot tensors dequantised, not to copy the model into RAM
+and undo the mmap.
 
 ## Commands
 
@@ -263,7 +276,8 @@ vic perplex  FILE --file TEXT              cross-entropy and perplexity
 vic tokenize FILE --text T                 token ids and round-trip text
 vic logits   FILE --prompt T [--out F]     top-k logits, optional raw fp32 dump
 vic convert  DIR -o OUT.vic                Hugging Face safetensors -> .vic
-vic demo     -o OUT.vic                    tiny random model for smoke tests
+vic demo     -o OUT.vic [--scheme S] [--experts N]
+                                            tiny random model for smoke tests
 vic ax [FILE] [--bench]                    Vic-AX features, tiers, microbenchmark;
                                             with FILE: per-tier accuracy and speed
 vic kv       FILE [--prompt-len N]         KV-cache precision/group sweep
@@ -278,7 +292,8 @@ Global options: `--isa scalar|avx2|avx512|vnni|neon|auto`, `--precision int8|fp3
 `run` options: `-n`, `--temp` (0 = greedy), `--top-k`, `--top-p`, `--rep`,
 `--seed`, `--ctx`, `--cache-mb`, `--chat`, `--stream`, `--stats`.
 `convert` options: `--quant q4|q8|f16` (default q8), `--embed-quant`, `--group`,
-`--name`, `--sign`, `--quiet`. `run --chat` uses the ChatML template stored in the
+`--name`, `--sign`, `--quiet`. `demo` options: `--scheme q4|q8|f16|f32`,
+`--experts N` (builds a mixtral-layout MoE), `--experts-per-tok N`. `run --chat` uses the ChatML template stored in the
 file when present; `--system` adds a system message, `--template` overrides.
 
 ## Vic Studio (the UI)
@@ -414,6 +429,7 @@ docs/FORMAT.md     byte-level specification
 docs/UI.md         the UI, its API and how assets are embedded
 docs/BOX.md        the container engine, its CLI and the agent API
 docs/API.md        the OpenAI-compatible API and its keys
+docs/PERF.md       measured performance, and what each change bought
 ```
 
 ## Roadmap
@@ -428,8 +444,12 @@ docs/API.md        the OpenAI-compatible API and its keys
    (`docs/AX_PHASE3.md`). Paged cache and a vectorised write path still open.
 4. ~~**Blocked GEMM for prefill**~~ - done (four tokens per weight load), see
    `docs/AX_PHASE2.md`; next is wider batches and cache blocking for 1k+ prompts.
+   Half weights are streamed from the mapping and MoE prefill is grouped per
+   expert (`docs/PERF.md`).
 5. **Sharded `.vic`** and streaming conversion for 7B+ checkpoints.
-6. **More architectures**: Qwen2 biases, MoE, sliding-window attention.
+6. ~~**More architectures**: Qwen2 biases, MoE, sliding-window attention~~ -
+   done for llama/qwen2/qwen3/gemma/gemma2/gemma3/phi3/mixtral/qwen2_moe/
+   qwen3_moe, each checked against a double-precision reference.
 7. **Public-key signatures and optional encryption** for distribution.
 8. ~~**A Windows build**~~ - done: `src/plat.*` carries the `mmap`/`dlopen`
    (`MapViewOfFile`/`LoadLibrary`) shims and `vic box` reports that it needs

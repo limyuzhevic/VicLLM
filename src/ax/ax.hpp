@@ -69,6 +69,11 @@ struct Kernels {
     void (*dequant_f16)(const std::uint16_t* src, float* dst, int n);
     void (*dequant_q8)(const std::int8_t* q, const std::uint16_t* scales, float* dst, int head_dim, int group);
     void (*dequant_q4)(const std::uint8_t* q, const std::uint16_t* scales, float* dst, int head_dim, int group);
+    // Half-precision weights consumed straight from the mapping: decode is
+    // bandwidth bound, so converting inside the dot product beats a separate
+    // f16 -> f32 pass over the whole tensor (and a 2x larger f32 cache).
+    void (*gemv_f16)(const std::uint16_t* w, const float* x, float* y, int out_dim, int in_dim);
+    void (*gemm_f16)(const std::uint16_t* w, const float* x, float* y, int out_dim, int in_dim, int tokens, int ldy);
 };
 
 // Individual tiers (all always compiled; only the ones the CPU supports are used).
@@ -86,6 +91,7 @@ bool select_isa_by_name(const std::string& name);
 Precision precision();                 // int8 only when the selected tier supports it
 bool set_precision_by_name(const std::string& name);
 bool wide_enabled();                  // VIC_AX_WIDE=0 disables wide/blocked prefill kernels
+bool f16_direct_enabled();            // VIC_AX_F16=0 forces the f16 -> f32 cache path
 int threads();
 void set_threads(int n);
 std::string summary();

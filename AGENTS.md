@@ -82,6 +82,17 @@ determinism, context overflow.
   `transformers`.
 * **fused GEMV applies the q4 bias once per group** using `sum(x)` per group;
   keep that identity if you touch the kernel.
+* **`f16` tensors bypass the f32 cache**: `VicModel::linear` routes an `F16`
+  matrix to `gemv_f16`/`gemm_f16` (converted inside the dot product) instead of
+  `dequantize_tensor` + cache. If you add a new consumer of `payload()`, do not
+  assume a cached f32 copy exists for f16 rows. `VIC_AX_F16=0` restores the old
+  path, which is what `docs/PERF.md` measures against.
+* **MoE prefill must stay equivalent to per-token decode**: `LlamaRuntime::moe_mlp`
+  groups tokens per expert for `n > 1` and sums each `(token, rank)` partial in
+  router-rank order, so the batched result equals decoding token by token
+  (`architectures` checks this to 1e-3 for mixtral/qwen3_moe). Keep the
+  `VIC_MOE_GROUPED=0` per-token fallback working; it is both the A/B baseline and
+  the safety net.
 * **Weight cache is bounded and evicts**; with a budget smaller than the model it
   will thrash. Auto mode (`--cache-mb 0`) keeps **no** fp32 copy of the weights:
   decode uses the fused quantised kernel, which dequantises a row into a thread
@@ -293,6 +304,10 @@ model.
 ./build/vic bench   /tmp/q4.vic -n 32 --runs 3
 ./build/vic logits  /tmp/f16.vic --prompt "The capital of France is" --out /tmp/l.f32
 ```
+
+Synthetic models for compute-only numbers: `vic demo -o /tmp/m.vic --hidden 512
+--layers 6 --ffn 1376 --vocab 4096 --scheme f16` (add `--experts 8` for a sparse
+model). Per-phase numbers and the A/B commands are in `docs/PERF.md`.
 
 Reference numbers on this container (2 physical cores / 4 threads): q4 87.3 MiB
 / q8 137.9 MiB / f16 258.1 MiB for SmolLM-135M; perplexity 35.69 / 28.96 / 28.99

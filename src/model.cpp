@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -584,6 +585,38 @@ void LlamaRuntime::attention(int layer, const float* q, int n, float* out) const
     }
 }
 
+namespace {
+
+bool moe_grouped_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("VIC_MOE_GROUPED");
+        return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+    }();
+    return enabled;
+}
+
+// The gated activation every MLP block uses: out = act(gate) * up, in place on
+// `up`. Shared so the dense and the MoE path cannot drift apart.
+void gated_activation(const ArchFeatures& f, float* gate, float* up, int count) {
+    for (int i = 0; i < count; ++i) {
+        const float g = gate[i];
+        float a;
+        switch (f.act) {
+            case Act::Gelu: a = 0.5f * g * (1.0f + std::erf(g * 0.70710678f)); break;
+            case Act::GeluTanh: {
+                const float c = 0.7978845608f * (g + 0.044715f * g * g * g);
+                a = 0.5f * g * (1.0f + std::tanh(c));
+                break;
+            }
+            case Act::ReluSqr: a = g > 0.0f ? g * g : 0.0f; break;
+            default: a = g / (1.0f + std::exp(-g)); break;
+        }
+        up[i] = a * up[i];
+    }
+}
+
+}  // namespace
+
 // Sparse mixture of experts: a linear router picks `experts_per_tok` experts
 // per token and their gated MLPs are combined with the router weights.
 void LlamaRuntime::moe_mlp(int layer, const float* h, int n, float* out) {
@@ -595,10 +628,13 @@ void LlamaRuntime::moe_mlp(int layer, const float* h, int n, float* out) {
     const std::string base = "model.layers." + std::to_string(layer) + ".mlp.";
     router_.assign(std::size_t(n) * std::size_t(E), 0.0f);
     model_->linear(base + "router.weight", h, n, router_.data());
-    expert_gate_.resize(std::size_t(width));
-    expert_up_.resize(std::size_t(width));
-    expert_out_.resize(std::size_t(H));
     std::vector<std::pair<float, int>> scores(static_cast<std::size_t>(E), {0.0f, 0});
+
+    // Route every token once. `rank[t * k + i]` is the expert chosen at rank i,
+    // which is also the order the contributions are summed in below.
+    std::vector<int> rank_expert(static_cast<std::size_t>(n) * std::size_t(k), 0);
+    std::vector<float> rank_weight(rank_expert.size(), 0.0f);
+    std::vector<std::vector<std::pair<int, int>>> by_expert(static_cast<std::size_t>(E));
     for (int t = 0; t < n; ++t) {
         const float* r = router_.data() + std::size_t(t) * E;
         float max_logit = -std::numeric_limits<float>::infinity();
@@ -616,33 +652,83 @@ void LlamaRuntime::moe_mlp(int layer, const float* h, int n, float* out) {
                           });
         float weight_sum = 0.0f;
         for (int i = 0; i < k; ++i) weight_sum += scores[std::size_t(i)].first;
-        float* dst = out + std::size_t(t) * H;
-        std::fill(dst, dst + H, 0.0f);
-        const float* xt = h + std::size_t(t) * H;
         for (int i = 0; i < k; ++i) {
-            const int expert = scores[std::size_t(i)].second;
             float weight = scores[std::size_t(i)].first;
             if (f.moe_norm_topk && weight_sum > 0.0f) weight /= weight_sum;
-            const std::string ex = base + "experts." + std::to_string(expert) + ".";
-            model_->linear(ex + "gate_proj.weight", xt, 1, expert_gate_.data());
-            model_->linear(ex + "up_proj.weight", xt, 1, expert_up_.data());
-            for (int j = 0; j < width; ++j) {
-                const float g = expert_gate_[std::size_t(j)];
-                float a;
-                switch (f.act) {
-                    case Act::Gelu: a = 0.5f * g * (1.0f + std::erf(g * 0.70710678f)); break;
-                    case Act::GeluTanh: {
-                        const float c = 0.7978845608f * (g + 0.044715f * g * g * g);
-                        a = 0.5f * g * (1.0f + std::tanh(c));
-                        break;
-                    }
-                    case Act::ReluSqr: a = g > 0.0f ? g * g : 0.0f; break;
-                    default: a = g / (1.0f + std::exp(-g)); break;
-                }
-                expert_up_[std::size_t(j)] = a * expert_up_[std::size_t(j)];
+            const std::size_t slot = std::size_t(t) * k + i;
+            rank_expert[slot] = scores[std::size_t(i)].second;
+            rank_weight[slot] = weight;
+            by_expert[std::size_t(rank_expert[slot])].push_back({t, i});
+        }
+    }
+
+    // Decode (one token) is a handful of GEMVs; batching it would only add
+    // gather/scatter traffic. VIC_MOE_GROUPED=0 keeps the per-token path for
+    // every prefill, which is what the grouped path is measured against.
+    if (n == 1 || !moe_grouped_enabled()) {
+        expert_gate_.resize(std::size_t(width));
+        expert_up_.resize(std::size_t(width));
+        expert_out_.resize(std::size_t(H));
+        for (int t = 0; t < n; ++t) {
+            const float* ht = h + std::size_t(t) * H;
+            float* dst = out + std::size_t(t) * H;
+            std::fill(dst, dst + H, 0.0f);
+            for (int i = 0; i < k; ++i) {
+                const int expert = rank_expert[std::size_t(t) * k + i];
+                const std::string ex = base + "experts." + std::to_string(expert) + ".";
+                model_->linear(ex + "gate_proj.weight", ht, 1, expert_gate_.data());
+                model_->linear(ex + "up_proj.weight", ht, 1, expert_up_.data());
+                gated_activation(f, expert_gate_.data(), expert_up_.data(), width);
+                model_->linear(ex + "down_proj.weight", expert_up_.data(), 1, expert_out_.data());
+                const float weight = rank_weight[std::size_t(t) * k + i];
+                for (int j = 0; j < H; ++j) dst[j] += weight * expert_out_[std::size_t(j)];
             }
-            model_->linear(ex + "down_proj.weight", expert_up_.data(), 1, expert_out_.data());
-            for (int j = 0; j < H; ++j) dst[j] += weight * expert_out_[std::size_t(j)];
+        }
+        return;
+    }
+
+    // Prefill: group the tokens that share an expert and run one GEMM per
+    // expert, so its weights are unpacked and streamed once instead of once per
+    // token. Each (token, rank) pair is written exactly once, so the partials
+    // summed below reproduce the per-token accumulation order.
+    std::vector<float> partial(static_cast<std::size_t>(n) * std::size_t(k) * std::size_t(H), 0.0f);
+    std::vector<float> gathered;
+    std::vector<float> e_gate, e_up, e_down;
+    for (int e = 0; e < E; ++e) {
+        const auto& members = by_expert[std::size_t(e)];
+        if (members.empty()) continue;
+        const int m = static_cast<int>(members.size());
+        gathered.resize(std::size_t(m) * std::size_t(H));
+        for (int i = 0; i < m; ++i) {
+            const float* src = h + std::size_t(members[std::size_t(i)].first) * H;
+            std::copy(src, src + H, gathered.begin() + std::ptrdiff_t(std::size_t(i) * H));
+        }
+        const std::string ex = base + "experts." + std::to_string(e) + ".";
+        e_gate.assign(std::size_t(m) * std::size_t(width), 0.0f);
+        e_up.assign(e_gate.size(), 0.0f);
+        model_->linear(ex + "gate_proj.weight", gathered.data(), m, e_gate.data());
+        model_->linear(ex + "up_proj.weight", gathered.data(), m, e_up.data());
+        for (int i = 0; i < m; ++i) {
+            gated_activation(f, e_gate.data() + std::size_t(i) * width, e_up.data() + std::size_t(i) * width,
+                             width);
+        }
+        e_down.assign(std::size_t(m) * std::size_t(H), 0.0f);
+        model_->linear(ex + "down_proj.weight", e_up.data(), m, e_down.data());
+        for (int i = 0; i < m; ++i) {
+            const int t = members[std::size_t(i)].first;
+            const int rank = members[std::size_t(i)].second;
+            const float weight = rank_weight[std::size_t(t) * k + rank];
+            const float* src = e_down.data() + std::size_t(i) * H;
+            float* dst = partial.data() + (std::size_t(t) * k + rank) * H;
+            for (int j = 0; j < H; ++j) dst[j] = weight * src[j];
+        }
+    }
+    for (int t = 0; t < n; ++t) {
+        float* dst = out + std::size_t(t) * H;
+        std::fill(dst, dst + H, 0.0f);
+        for (int i = 0; i < k; ++i) {
+            const float* src = partial.data() + (std::size_t(t) * k + i) * H;
+            for (int j = 0; j < H; ++j) dst[j] += src[j];
         }
     }
 }
@@ -674,9 +760,8 @@ void LlamaRuntime::forward(const std::int32_t* ids, int n, float* logits, bool a
     proj_.resize(nsz * std::max(std::max(q_dim, H), mlp_width));
     gate_.resize(nsz * mlp_width);
     up_.resize(nsz * mlp_width);
-    act_.resize(nsz * mlp_width);
     scratch_bytes_ = (x_.size() + h_.size() + q_.size() + k_.size() + v_.size() + attn_.size() + proj_.size() +
-                      gate_.size() + up_.size() + act_.size()) *
+                      gate_.size() + up_.size()) *
                          sizeof(float) +
                      kv_.bytes() + rope_cos_.size() * sizeof(float) * 2 +
                      router_.size() * sizeof(float) + (expert_gate_.size() + expert_up_.size() + expert_out_.size()) *
@@ -709,22 +794,7 @@ void LlamaRuntime::forward(const std::int32_t* ids, int n, float* logits, bool a
             }
         }
     };
-    const auto apply_act = [&](int count) {
-        for (int i = 0; i < count; ++i) {
-            const float g = gate_[std::size_t(i)];
-            switch (f.act) {
-                case Act::Gelu: act_[std::size_t(i)] = 0.5f * g * (1.0f + std::erf(g * 0.70710678f)); break;
-                case Act::GeluTanh: {
-                    const float c = 0.7978845608f * (g + 0.044715f * g * g * g);
-                    act_[std::size_t(i)] = 0.5f * g * (1.0f + std::tanh(c));
-                    break;
-                }
-                case Act::ReluSqr: act_[std::size_t(i)] = g > 0.0f ? g * g : 0.0f; break;
-                default: act_[std::size_t(i)] = g / (1.0f + std::exp(-g)); break;
-            }
-            act_[std::size_t(i)] *= up_[std::size_t(i)];
-        }
-    };
+    const auto apply_act = [&](int count) { gated_activation(f, gate_.data(), up_.data(), count); };
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const std::string b = "model.layers." + std::to_string(l);
@@ -777,7 +847,7 @@ void LlamaRuntime::forward(const std::int32_t* ids, int n, float* logits, bool a
                 add_bias(b + ".mlp.up_proj.bias", up_.data(), n, ff);
             }
             apply_act(n * ff);
-            model_->linear(b + ".mlp.down_proj.weight", act_.data(), n, proj_.data());
+            model_->linear(b + ".mlp.down_proj.weight", up_.data(), n, proj_.data());
             if (f.bias_mlp) add_bias(b + ".mlp.down_proj.bias", proj_.data(), n, H);
         }
         if (f.sandwich_norms) {

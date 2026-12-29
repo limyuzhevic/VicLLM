@@ -375,13 +375,15 @@ ConvertStats convert_hf_model(const std::string& model_dir, const std::string& o
 }
 
 ConvertStats write_random_demo(const std::string& out_path, int hidden, int layers, int heads, int kv_heads, int ffn,
-                               int vocab, std::uint64_t seed) {
+                               int vocab, std::uint64_t seed, const std::string& scheme, int experts,
+                               int experts_per_tok) {
     if (hidden % heads != 0) throw VicError("demo hidden size must be divisible by heads");
     if (heads % kv_heads != 0) throw VicError("demo heads must be divisible by kv heads");
     const int hd = hidden / heads;
 
+    const bool moe = experts > 0;
     json::Value config = json::Value::object_of();
-    config.set("model_type", json::Value::string_of("llama"));
+    config.set("model_type", json::Value::string_of(moe ? "mixtral" : "llama"));
     config.set("hidden_size", json::Value::number_of(hidden));
     config.set("num_hidden_layers", json::Value::number_of(layers));
     config.set("num_attention_heads", json::Value::number_of(heads));
@@ -392,16 +394,25 @@ ConvertStats write_random_demo(const std::string& out_path, int hidden, int laye
     config.set("rope_theta", json::Value::number_of(10000.0));
     config.set("max_position_embeddings", json::Value::number_of(2048));
     config.set("tie_word_embeddings", json::Value::boolean_of(true));
+    if (moe) {
+        config.set("num_local_experts", json::Value::number_of(experts));
+        config.set("num_experts_per_tok", json::Value::number_of(experts_per_tok));
+        config.set("moe_intermediate_size", json::Value::number_of(ffn));
+        config.set("norm_topk_prob", json::Value::boolean_of(true));
+    }
 
     json::Value header = json::Value::object_of();
     header.set("name", json::Value::string_of("victest-demo"));
-    header.set("arch", json::Value::string_of("llama"));
+    header.set("arch", json::Value::string_of(moe ? "mixtral" : "llama"));
+    ArchFeatures features;
+    if (!arch_from_config(config, &features, nullptr)) throw VicError("demo config was rejected");
+    header.set("features", features_to_json(features));
     header.set("config", config);
     header.set("tokenizer", Tokenizer::bytes().to_header_value());
     json::Value quant = json::Value::object_of();
-    quant.set("scheme", json::Value::string_of("q4"));
+    quant.set("scheme", json::Value::string_of(scheme));
     quant.set("group", json::Value::number_of(32));
-    quant.set("policy", json::Value::string_of("matrices=q4,embeddings=q8,1d=f16"));
+    quant.set("policy", json::Value::string_of("matrices=" + scheme + ",embeddings=" + scheme + ",1d=f16"));
     header.set("quant", quant);
     json::Value demo = json::Value::object_of();
     demo.set("kind", json::Value::string_of("random-weights"));
@@ -425,20 +436,30 @@ ConvertStats write_random_demo(const std::string& out_path, int hidden, int laye
         writer.add(quantize_tensor(name, w.data(), shape_array({cols}), 1, "f16", 32));
     };
 
-    add_random("model.embed_tokens.weight", {std::uint32_t(vocab), std::uint32_t(hidden)}, "q8");
+    add_random("model.embed_tokens.weight", {std::uint32_t(vocab), std::uint32_t(hidden)}, scheme);
     for (int l = 0; l < layers; ++l) {
         const std::string b = "model.layers." + std::to_string(l);
         add_ones(b + ".input_layernorm.weight", std::uint32_t(hidden));
         add_ones(b + ".post_attention_layernorm.weight", std::uint32_t(hidden));
-        add_random(b + ".self_attn.q_proj.weight", {std::uint32_t(hidden), std::uint32_t(hidden)}, "q4");
+        add_random(b + ".self_attn.q_proj.weight", {std::uint32_t(hidden), std::uint32_t(hidden)}, scheme);
         add_random(b + ".self_attn.k_proj.weight",
-                   {std::uint32_t(kv_heads * hd), std::uint32_t(hidden)}, "q4");
+                   {std::uint32_t(kv_heads * hd), std::uint32_t(hidden)}, scheme);
         add_random(b + ".self_attn.v_proj.weight",
-                   {std::uint32_t(kv_heads * hd), std::uint32_t(hidden)}, "q4");
-        add_random(b + ".self_attn.o_proj.weight", {std::uint32_t(hidden), std::uint32_t(hidden)}, "q4");
-        add_random(b + ".mlp.gate_proj.weight", {std::uint32_t(ffn), std::uint32_t(hidden)}, "q4");
-        add_random(b + ".mlp.up_proj.weight", {std::uint32_t(ffn), std::uint32_t(hidden)}, "q4");
-        add_random(b + ".mlp.down_proj.weight", {std::uint32_t(hidden), std::uint32_t(ffn)}, "q4");
+                   {std::uint32_t(kv_heads * hd), std::uint32_t(hidden)}, scheme);
+        add_random(b + ".self_attn.o_proj.weight", {std::uint32_t(hidden), std::uint32_t(hidden)}, scheme);
+        if (moe) {
+            add_random(b + ".mlp.router.weight", {std::uint32_t(experts), std::uint32_t(hidden)}, scheme);
+            for (int e = 0; e < experts; ++e) {
+                const std::string ex = b + ".mlp.experts." + std::to_string(e);
+                add_random(ex + ".gate_proj.weight", {std::uint32_t(ffn), std::uint32_t(hidden)}, scheme);
+                add_random(ex + ".up_proj.weight", {std::uint32_t(ffn), std::uint32_t(hidden)}, scheme);
+                add_random(ex + ".down_proj.weight", {std::uint32_t(hidden), std::uint32_t(ffn)}, scheme);
+            }
+        } else {
+            add_random(b + ".mlp.gate_proj.weight", {std::uint32_t(ffn), std::uint32_t(hidden)}, scheme);
+            add_random(b + ".mlp.up_proj.weight", {std::uint32_t(ffn), std::uint32_t(hidden)}, scheme);
+            add_random(b + ".mlp.down_proj.weight", {std::uint32_t(hidden), std::uint32_t(ffn)}, scheme);
+        }
     }
     add_ones("model.norm.weight", std::uint32_t(hidden));
 

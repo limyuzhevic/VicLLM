@@ -35,6 +35,7 @@ ConvertStats convert_hf_model(const std::string& model_dir, const std::string& o
 
 ConvertStats write_random_demo(const std::string& out_path, int hidden = 128, int layers = 4,
                                int heads = 4, int kv_heads = 2, int ffn = 352, int vocab = 256,
-                               std::uint64_t seed = 1);
+                               std::uint64_t seed = 1, const std::string& scheme = "q4",
+                               int experts = 0, int experts_per_tok = 2);
 
 }  // namespace vic

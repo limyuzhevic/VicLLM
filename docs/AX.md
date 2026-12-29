@@ -63,6 +63,17 @@ sign. Group sums stay in vector lanes and are scaled into an f32 accumulator, so
 an output row costs one horizontal sum instead of one per group. That is what
 makes `avx2 int8` faster than `avx2 fp32` on q8 weights rather than slower.
 
+### Half weights
+
+`gemv_f16` and `gemm_f16` consume `f16` matrices straight from the mapping: the
+dot product converts each 8/16-wide block with the hardware convert
+(`vcvtph2ps` on x86, `vcvt_f32_f16` on NEON) and multiplies immediately, so the
+tensor is never materialised as f32. The prefill variant keeps the converted
+weight vector in a register while four token rows stream past, so a 2-byte weight
+is fetched once per four tokens instead of once per token. Decode traffic is
+halved and the f32 weight cache is no longer involved; `VIC_AX_F16=0` restores
+the dequantise-to-f32 path. Numbers: [PERF.md](PERF.md).
+
 ### Attention helpers
 
 `dot_f32`, `axpy_f32` and the single-row dequantisers `dequant_f16`,

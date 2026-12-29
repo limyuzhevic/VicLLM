@@ -854,6 +854,21 @@ void VicModel::linear(const std::string& name, const float* x, int tokens, float
         matmul(cached->data(), x, y, out_dim, in_dim, tokens);
         return;
     }
+    // Half-precision weights are used straight from the mapping: a decode step
+    // reads each weight once, so converting inside the dot product halves the
+    // bytes that matter and skips the f16 -> f32 pass a cache miss would pay.
+    if (entry->dtype == DType::F16 && ax::active_device() == nullptr && ax::f16_direct_enabled()) {
+        const ax::Kernels& k = ax::kernels();
+        const auto* w = reinterpret_cast<const std::uint16_t*>(payload(*entry));
+        if (tokens == 1 && k.gemv_f16 != nullptr) {
+            k.gemv_f16(w, x, y, out_dim, in_dim);
+            return;
+        }
+        if (tokens > 1 && k.gemm_f16 != nullptr) {
+            k.gemm_f16(w, x, y, out_dim, in_dim, tokens, out_dim);
+            return;
+        }
+    }
     const std::uint64_t bytes = entry->n_elements() * sizeof(float);
     if (bytes <= cache_budget_) {
         std::vector<float> weights = dequantize_tensor(*entry, payload(*entry));

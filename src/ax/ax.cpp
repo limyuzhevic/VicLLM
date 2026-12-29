@@ -506,6 +506,14 @@ bool wide_enabled() {
     return enabled;
 }
 
+bool f16_direct_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("VIC_AX_F16");
+        return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+    }();
+    return enabled;
+}
+
 int threads() {
     ensure_init();
 #ifdef _OPENMP
