@@ -20,6 +20,7 @@
 #include "ax/ax.hpp"
 #include "plat.hpp"
 #include "convert.hpp"
+#include "gguf.hpp"
 #include "http.hpp"
 #include "model.hpp"
 #include "tokenizer.hpp"
@@ -375,9 +376,38 @@ bool ModelRegistry::describe(const std::string& path, ModelEntry* out, std::stri
     e.added = now_iso();
     // A lone shard is still a checkpoint: describe the directory that holds it
     // so adding one file works the same as adding the whole model.
-    if (fs::is_regular_file(p, ec) && p.extension() == ".safetensors" &&
-        fs::exists(p.parent_path() / "config.json", ec)) {
+    if (fs::is_regular_file(p, ec) && fs::exists(p.parent_path() / "config.json", ec) &&
+        (p.extension() == ".safetensors" || p.extension() == ".bin" || p.extension() == ".pt" ||
+         p.extension() == ".pth")) {
         p = p.parent_path();
+    }
+    // A .gguf is a whole model in one file, so it describes itself.
+    if (fs::is_regular_file(p, ec) && p.extension() == ".gguf") {
+        try {
+            GgufFile gguf(p.string());
+            e.kind = "hf";
+            e.name = p.stem().string();
+            e.dtype = "gguf";
+            e.bytes = fs::file_size(p, ec);
+            const std::string arch = gguf.meta_string("general.architecture");
+            std::size_t unsupported = 0;
+            for (const GgufTensor& t : gguf.tensors()) {
+                if (!ggml_type_supported(t.type)) ++unsupported;
+            }
+            std::ostringstream detail;
+            detail << gguf.tensors().size() << " tensors, " << (arch.empty() ? "unknown arch" : arch) << ", "
+                   << human_bytes(e.bytes) << " - convert to .vic to run it";
+            e.detail = detail.str();
+            e.id = "m" + fnv_hex(e.path);
+            if (unsupported > 0) {
+                e.detail += " (" + std::to_string(unsupported) + " tensors use a quantisation this build cannot read)";
+            }
+            if (out != nullptr) *out = std::move(e);
+            return true;
+        } catch (const std::exception& ex) {
+            if (error != nullptr) *error = ex.what();
+            return false;
+        }
     }
     if (fs::is_regular_file(p, ec)) {
         if (p.extension() != ".vic") {
@@ -417,18 +447,23 @@ bool ModelRegistry::describe(const std::string& path, ModelEntry* out, std::stri
         }
         std::uint64_t bytes = 0;
         std::size_t shards = 0;
+        std::string weights;
         for (const auto& f : fs::directory_iterator(p, ec)) {
-            if (f.path().extension() != ".safetensors") continue;
+            const std::string ext = f.path().extension().string();
+            const bool st = ext == ".safetensors";
+            const bool pt = ext == ".bin" || ext == ".pt" || ext == ".pth";
+            if (!st && !pt) continue;
             bytes += static_cast<std::uint64_t>(fs::file_size(f.path(), ec));
             ++shards;
+            weights = st ? "safetensors" : "pytorch";
         }
         if (shards == 0) {
-            if (error != nullptr) *error = "no *.safetensors weights in " + path;
+            if (error != nullptr) *error = "no *.safetensors, *.bin or *.pt weights in " + path;
             return false;
         }
         e.kind = "hf";
         e.name = p.filename().string();
-        e.dtype = "safetensors";
+        e.dtype = weights;
         e.bytes = bytes;
         std::ostringstream detail;
         detail << shards << " shard" << (shards == 1 ? "" : "s") << ", " << human_bytes(bytes)
@@ -440,9 +475,8 @@ bool ModelRegistry::describe(const std::string& path, ModelEntry* out, std::stri
     }
     if (error != nullptr) {
         const std::string ext = p.extension().string();
-        if (ext == ".gguf" || ext == ".bin" || ext == ".pt" || ext == ".pth" || ext == ".ckpt") {
-            *error = "Vic runs .vic containers and safetensors checkpoints; convert a raw " + ext +
-                     " checkpoint to safetensors first";
+        if (ext == ".bin" || ext == ".pt" || ext == ".pth" || ext == ".ckpt") {
+            *error = "a " + ext + " file needs its model folder (config.json + tokenizer.json) beside it";
         } else if (ext == ".safetensors") {
             *error = "no config.json next to " + path + ": a single shard needs its model directory";
         } else {
@@ -716,7 +750,7 @@ void Studio::start_job(const std::string& kind, const std::string& model_id, con
                 fs::create_directories(options_.models_dir, ec);
                 const std::string out = (fs::path(options_.models_dir) / (name + "-q8.vic")).string();
                 update("reading weights", 3);
-                const ConvertStats stats = convert_hf_model(path, out, co);
+                const ConvertStats stats = convert_checkpoint(path, out, co);
                 update("indexing " + out, 97);
                 std::string error;
                 if (!models_.update_path(model_id, out, &error)) throw VicError(error);

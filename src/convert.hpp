@@ -33,6 +33,12 @@ struct ConvertStats {
 ConvertStats convert_hf_model(const std::string& model_dir, const std::string& out_path,
                               const ConvertOptions& options = {});
 
+// Any checkpoint this build understands: a Hugging Face folder (safetensors or
+// PyTorch .bin/.pt), a single .gguf file, or a lone weight file beside a
+// config.json. Picks the reader from the extension and the folder contents.
+ConvertStats convert_checkpoint(const std::string& path, const std::string& out_path,
+                                const ConvertOptions& options = {});
+
 ConvertStats write_random_demo(const std::string& out_path, int hidden = 128, int layers = 4,
                                int heads = 4, int kv_heads = 2, int ffn = 352, int vocab = 256,
                                std::uint64_t seed = 1, const std::string& scheme = "q4",

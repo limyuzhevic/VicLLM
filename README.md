@@ -29,8 +29,10 @@ make                 # builds ./build/vic  (needs g++ with OpenMP)
 make test            # 9200+ checks: format, integrity, quantiser, causality, sampling, studio, agents
 ```
 
-Convert a real Hugging Face model (any LLaMA-family folder with
-`config.json`, `tokenizer.json` and `*.safetensors`):
+Convert a real model. `vic convert` reads a Hugging Face folder
+(`config.json`, `tokenizer.json` and `*.safetensors` or PyTorch
+`*.bin`/`*.pt`/`*.pth`), or a single `.gguf` file, which carries its own
+metadata, tokenizer and weights:
 
 ```bash
 pip install -U huggingface_hub
@@ -38,6 +40,9 @@ huggingface-cli download HuggingFaceTB/SmolLM-135M-Instruct --local-dir .models/
 
 ./build/vic convert .models/smollm -o smollm-135m-q8.vic            # default q8
 ./build/vic convert .models/smollm -o smollm-135m-q4.vic --quant q4  # ~3x smaller
+
+# a llama.cpp / ollama file works directly, any K-quant it can hold
+./build/vic convert .models/qwen2.5-0.5b-instruct-q4_k_m.gguf -o qwen2.5-0.5b.vic
 ./build/vic run    smollm-135m-q4.vic --prompt "The capital of France is" -n 32 --stats
 ./build/vic bench  smollm-135m-q4.vic -n 32
 ./build/vic perplex smollm-135m-q4.vic --file tests/data/sample.txt
@@ -298,7 +303,7 @@ vic compare  A.vic B.vic                   logit cosine, top-k overlap, greedy m
 vic perplex  FILE --file TEXT              cross-entropy and perplexity
 vic tokenize FILE --text T                 token ids and round-trip text
 vic logits   FILE --prompt T [--out F]     top-k logits, optional raw fp32 dump
-vic convert  DIR -o OUT.vic                Hugging Face safetensors -> .vic
+vic convert  SRC -o OUT.vic                HF folder (safetensors/.bin/.pt) or .gguf -> .vic
 vic demo     -o OUT.vic [--scheme S] [--experts N]
                                             tiny random model for smoke tests
 vic ax [FILE] [--bench]                    Vic-AX features, tiers, microbenchmark;
@@ -438,7 +443,10 @@ src/sha256.*       SHA-256, HMAC-SHA256, CRC32
 src/vic.*          container writer/reader, quantiser, fused GEMV
 src/tokenizer.*    byte-level + GPT-2/SmolLM-style BPE, embedded tokenizer.json
 src/model.*        LLaMA runtime: RMSNorm, RoPE, GQA, KV cache, sampling
-src/convert.*      safetensors -> .vic, random demo model
+src/convert.*      checkpoint -> .vic (dispatch on format), random demo
+src/gguf.*         GGUF reader: metadata, tokenizer, Q4_0..Q6_K dequantisers
+src/torch.*        PyTorch .bin/.pt: zip, inflate, pickle, storage gather
+src/tensors.hpp    the (name, shape, floats) interface every reader implements
 src/http.*         minimal socket HTTP/1.1 server and client
 src/studio.*       Vic Studio API: models, chats, conversion jobs, SSE chat,
                    OpenAI-compatible /v1 routes

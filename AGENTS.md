@@ -44,7 +44,10 @@ determinism, context overflow.
 | `src/vic.*` | preamble/dir codec, writer, mmap reader, quantiser, weight cache, fused GEMV |
 | `src/tokenizer.*` | byte tokenizer + GPT-2 byte-level BPE from embedded `tokenizer.json` |
 | `src/model.*` | LLaMA forward: RMSNorm, RoPE, GQA, KV cache, sampling |
-| `src/convert.*` | safetensors reader/parser, HF -> `.vic`, random demo model |
+| `src/convert.*` | checkpoint -> `.vic`: safetensors, PyTorch and GGUF all arrive here, plus the random demo model |
+| `src/gguf.*` | GGUF reader: metadata to config.json, gpt2 vocab to tokenizer.json, Q4_0..Q6_K dequantisers |
+| `src/torch.*` | PyTorch `.bin`/`.pt`: raw inflate, zip central directory, pickle VM, storage gather |
+| `src/tensors.hpp` | `TensorSource`: the (name, shape, floats) view every format plugs into |
 | `src/ax/ax.*` | Vic-AX scheduler: CPU detection, tier validation, precision, threads, microbench |
 | `src/ax/kernels.cpp` | scalar / AVX2 / AVX-512 / VNNI kernels (GCC target attributes) |
 | `src/ax/ax_gpu.cpp` | GPU backend: Metal provider (`ax_metal.mm`, macOS only) or OpenCL (`AX_GPU=1`), both self-tested |

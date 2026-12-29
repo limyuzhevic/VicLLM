@@ -804,7 +804,7 @@ int cmd_convert(const Args& args) {
         if (!key) throw VicError("--sign needs VIC_SIGNING_KEY (or --key-env VAR)");
         options.sign_key = *key;
     }
-    const ConvertStats stats = convert_hf_model(args.positional[0], out, options);
+    const ConvertStats stats = convert_checkpoint(args.positional[0], out, options);
     std::cout << "wrote " << out << "\n";
     std::cout << "tensors : " << stats.tensor_count << "\n";
     std::cout << "params  : " << fmt_count(stats.params) << "\n";

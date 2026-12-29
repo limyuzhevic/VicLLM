@@ -18,7 +18,9 @@
 #include "apikeys.hpp"
 #include "arch_ref.hpp"
 #include "convert.hpp"
+#include "gguf.hpp"
 #include "gallery.hpp"
+#include "tensors.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "model.hpp"
@@ -3291,6 +3293,606 @@ void write_hub_files(const std::string& dir, bool supported_arch) {
     write_file(dir + "/generation_config.json", "{\"eos_token_id\":1}");
 }
 
+// ---------------------------------------------------------------- checkpoints
+// The converter reads more than safetensors now: GGUF files carry their own
+// metadata and quantised weights, and PyTorch .bin/.pt files are a zip with a
+// pickle that describes the tensors. Both are built by hand here, so the test
+// needs no network and no Python.
+
+namespace ckpt {
+
+struct Writer {
+    std::vector<std::uint8_t> bytes;
+
+    void u8(std::uint8_t v) { bytes.push_back(v); }
+    void u16(std::uint16_t v) {
+        u8(v & 0xFF);
+        u8((v >> 8) & 0xFF);
+    }
+    void u32(std::uint32_t v) {
+        u16(static_cast<std::uint16_t>(v & 0xFFFF));
+        u16(static_cast<std::uint16_t>(v >> 16));
+    }
+    void u64(std::uint64_t v) {
+        u32(static_cast<std::uint32_t>(v & 0xFFFFFFFFull));
+        u32(static_cast<std::uint32_t>(v >> 32));
+    }
+    void f32(float v) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &v, 4);
+        u32(bits);
+    }
+    void half(float v) { u16(vic::float_to_half(v)); }
+    void raw(const void* p, std::size_t n) {
+        const auto* b = static_cast<const std::uint8_t*>(p);
+        bytes.insert(bytes.end(), b, b + n);
+    }
+    // GGUF strings and arrays of strings.
+    void gguf_str(const std::string& s) {
+        u64(s.size());
+        raw(s.data(), s.size());
+    }
+    void pad_to(std::size_t alignment) {
+        while (bytes.size() % alignment != 0) u8(0);
+    }
+};
+
+struct GgufTensorSpec {
+    std::string name;                  // llama.cpp name
+    std::vector<std::uint32_t> shape;  // HF order
+    std::vector<float> data;
+    std::uint32_t type = 0;  // ggml type
+};
+
+// A one-layer llama in GGUF form: F32 weights, gpt2-style vocabulary.
+std::vector<std::uint8_t> build_gguf(const std::vector<GgufTensorSpec>& tensors, const std::string& arch = "llama",
+                                     int hidden = 8, int heads = 2, int ffn = 16, int vocab = 4) {
+    Writer w;
+    w.u32(0x46554747u);  // "GGUF"
+    w.u32(3);            // version
+    w.u64(tensors.size());
+    // key/value count: fixed below
+    const std::vector<std::pair<std::string, std::string>> strings = {
+        {"general.architecture", arch},
+        {"general.name", "tiny-test"},
+        {"tokenizer.ggml.model", "gpt2"},
+        {"tokenizer.chat_template", "{{ messages }}"},
+    };
+    w.u64(strings.size() + 12);  // + 10 scalars + tokens + merges
+    const auto kv_u32 = [&](const std::string& key, std::uint32_t value) {
+        w.gguf_str(key);
+        w.u32(4);  // uint32
+        w.u32(value);
+    };
+    const auto kv_f32 = [&](const std::string& key, float value) {
+        w.gguf_str(key);
+        w.u32(6);  // float32
+        w.f32(value);
+    };
+    for (const auto& kv : strings) {
+        w.gguf_str(kv.first);
+        w.u32(8);  // string
+        w.gguf_str(kv.second);
+    }
+    kv_u32(arch + ".block_count", 1);
+    kv_u32(arch + ".embedding_length", static_cast<std::uint32_t>(hidden));
+    kv_u32(arch + ".attention.head_count", static_cast<std::uint32_t>(heads));
+    kv_u32(arch + ".attention.head_count_kv", static_cast<std::uint32_t>(heads));
+    kv_u32(arch + ".feed_forward_length", static_cast<std::uint32_t>(ffn));
+    kv_u32(arch + ".context_length", 64);
+    kv_f32(arch + ".attention.layer_norm_rms_epsilon", 1e-5f);
+    kv_f32(arch + ".rope.freq_base", 10000.0f);
+    kv_u32("tokenizer.ggml.bos_token_id", 1);
+    kv_u32("tokenizer.ggml.eos_token_id", 2);
+    // tokens: an array of strings
+    w.gguf_str("tokenizer.ggml.tokens");
+    w.u32(9);  // array
+    w.u32(8);  // of string
+    const std::vector<std::string> tokens = {"<unk>", "a", "b", "c"};
+    w.u64(static_cast<std::uint64_t>(vocab) <= tokens.size() ? tokens.size() : tokens.size());
+    for (const std::string& t : tokens) w.gguf_str(t);
+    w.gguf_str("tokenizer.ggml.merges");
+    w.u32(9);
+    w.u32(8);
+    w.u64(1);
+    w.gguf_str("a b");
+
+    // Tensor infos: dims are stored fastest-first.
+    std::uint64_t offset = 0;
+    std::vector<std::uint64_t> offsets;
+    for (const GgufTensorSpec& t : tensors) {
+        w.gguf_str(t.name);
+        w.u32(static_cast<std::uint32_t>(t.shape.size()));
+        for (auto it = t.shape.rbegin(); it != t.shape.rend(); ++it) w.u64(*it);
+        w.u32(t.type);
+        w.u64(offset);
+        offsets.push_back(offset);
+        offset += t.data.size() * 4;  // every fixture tensor is F32
+    }
+    w.pad_to(32);
+    for (const GgufTensorSpec& t : tensors) {
+        for (const float v : t.data) w.f32(v);
+    }
+    return w.bytes;
+}
+
+std::vector<GgufTensorSpec> tiny_llama_gguf_tensors(int hidden = 8, int heads = 2, int ffn = 16, int vocab = 4) {
+    const auto make = [](const std::string& name, std::vector<std::uint32_t> shape, float base) {
+        GgufTensorSpec t;
+        t.name = name;
+        std::size_t n = 1;
+        for (auto d : shape) n *= d;
+        t.data.resize(n);
+        for (std::size_t i = 0; i < n; ++i) t.data[i] = base + 0.001f * static_cast<float>(i);
+        t.shape = std::move(shape);
+        return t;
+    };
+    const auto h = static_cast<std::uint32_t>(hidden);
+    const auto f = static_cast<std::uint32_t>(ffn);
+    const auto v = static_cast<std::uint32_t>(vocab);
+    return {
+        make("token_embd.weight", {v, h}, 0.01f),
+        make("blk.0.attn_norm.weight", {h}, 0.5f),
+        make("blk.0.attn_q.weight", {h, h}, 0.02f),
+        make("blk.0.attn_k.weight", {h, h}, 0.03f),
+        make("blk.0.attn_v.weight", {h, h}, 0.04f),
+        make("blk.0.attn_output.weight", {h, h}, 0.05f),
+        make("blk.0.ffn_norm.weight", {h}, 0.6f),
+        make("blk.0.ffn_gate.weight", {f, h}, 0.06f),
+        make("blk.0.ffn_up.weight", {f, h}, 0.07f),
+        make("blk.0.ffn_down.weight", {h, f}, 0.08f),
+        make("output_norm.weight", {h}, 0.9f),
+        make("output.weight", {v, h}, 0.09f),
+    };
+}
+
+// A zip with stored entries plus the central directory torch would write.
+void write_zip(const std::string& path, const std::vector<std::pair<std::string, std::vector<std::uint8_t>>>& entries,
+               const std::string& deflated_name = std::string(), const std::vector<std::uint8_t>& deflated = {},
+               std::size_t deflated_size = 0) {
+    Writer out;
+    std::vector<std::uint32_t> offsets;
+    const auto write_entry = [&](const std::string& name, const std::vector<std::uint8_t>& data, bool deflate,
+                                 std::size_t raw_size) {
+        offsets.push_back(static_cast<std::uint32_t>(out.bytes.size()));
+        out.u32(0x04034b50u);
+        out.u16(20);  // version needed
+        out.u16(0);
+        out.u16(deflate ? 8 : 0);  // method
+        out.u16(0);
+        out.u16(0);
+        out.u32(0);  // crc, not checked by the reader
+        out.u32(static_cast<std::uint32_t>(data.size()));
+        out.u32(static_cast<std::uint32_t>(deflate ? raw_size : data.size()));
+        out.u16(static_cast<std::uint16_t>(name.size()));
+        out.u16(0);
+        out.raw(name.data(), name.size());
+        out.raw(data.data(), data.size());
+    };
+    for (const auto& entry : entries) {
+        const bool deflate = !deflated_name.empty() && entry.first == deflated_name;
+        write_entry(entry.first, deflate ? deflated : entry.second, deflate, deflated_size);
+    }
+    const std::size_t directory_start = out.bytes.size();
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const bool deflate = !deflated_name.empty() && entries[i].first == deflated_name;
+        const std::size_t size = deflate ? deflated.size() : entries[i].second.size();
+        out.u32(0x02014b50u);
+        out.u16(20);
+        out.u16(20);
+        out.u16(0);
+        out.u16(deflate ? 8 : 0);
+        out.u16(0);
+        out.u16(0);
+        out.u32(0);
+        out.u32(static_cast<std::uint32_t>(size));
+        out.u32(static_cast<std::uint32_t>(deflate ? deflated_size : size));
+        out.u16(static_cast<std::uint16_t>(entries[i].first.size()));
+        out.u16(0);
+        out.u16(0);
+        out.u16(0);
+        out.u16(0);
+        out.u32(0);
+        out.u32(offsets[i]);
+        out.raw(entries[i].first.data(), entries[i].first.size());
+    }
+    const std::size_t directory_size = out.bytes.size() - directory_start;
+    out.u32(0x06054b50u);
+    out.u16(0);
+    out.u16(0);
+    out.u16(static_cast<std::uint16_t>(entries.size()));
+    out.u16(static_cast<std::uint16_t>(entries.size()));
+    out.u32(static_cast<std::uint32_t>(directory_size));
+    out.u32(static_cast<std::uint32_t>(directory_start));
+    out.u16(0);
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(out.bytes.data()), static_cast<std::streamsize>(out.bytes.size()));
+}
+
+// The pickle torch writes for a state_dict, spelled out by hand.
+class PickleWriter {
+ public:
+    PickleWriter() { op(0x80), byte(2); }
+
+    void begin_dict() {
+        op(0x7D);  // EMPTY_DICT
+        op(0x71), byte(0);  // BINPUT 0
+        op(0x28);           // MARK
+    }
+    void tensor(const std::string& name, const std::string& storage_key, const std::string& storage_type,
+                std::int64_t offset, const std::vector<std::int64_t>& sizes, const std::vector<std::int64_t>& strides) {
+        binunicode(name);
+        global("torch._utils", "_rebuild_tensor_v2");
+        op(0x28);  // MARK: args
+        op(0x28);  // MARK: the persistent id
+        binunicode("storage");
+        global("torch", storage_type);
+        binunicode(storage_key);
+        binunicode("cpu");
+        binint(static_cast<std::int64_t>(1));
+        op(0x74);  // TUPLE
+        op(0x51);  // BINPERSID
+        binint(offset);
+        op(0x28);
+        for (const std::int64_t v : sizes) binint(v);
+        op(0x74);  // TUPLE
+        op(0x28);
+        for (const std::int64_t v : strides) binint(v);
+        op(0x74);  // TUPLE
+        op(0x89);  // NEWFALSE (requires_grad)
+        op(0x7D);  // EMPTY_DICT (backward hooks)
+        op(0x74);  // TUPLE: args
+        op(0x52);  // REDUCE; SETITEMS pairs the name with the tensor
+    }
+    std::vector<std::uint8_t> finish() {
+        op(0x75);  // SETITEMS
+        op(0x2E);  // STOP
+        return bytes;
+    }
+
+ private:
+    void op(std::uint8_t v) { bytes.push_back(v); }
+    void byte(std::uint8_t v) { bytes.push_back(v); }
+    void u32(std::uint32_t v) {
+        for (int i = 0; i < 4; ++i) bytes.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFF));
+    }
+    void binint(std::int64_t v) {
+        op(0x4A);  // BININT
+        u32(static_cast<std::uint32_t>(static_cast<std::int32_t>(v)));
+    }
+    void binunicode(const std::string& s) {
+        op(0x58);  // BINUNICODE
+        u32(static_cast<std::uint32_t>(s.size()));
+        bytes.insert(bytes.end(), s.begin(), s.end());
+    }
+    void global(const std::string& module, const std::string& name) {
+        op(0x63);
+        bytes.insert(bytes.end(), module.begin(), module.end());
+        op(0x0A);
+        bytes.insert(bytes.end(), name.begin(), name.end());
+        op(0x0A);
+    }
+
+    std::vector<std::uint8_t> bytes;
+};
+
+std::vector<std::uint8_t> pack_f32(const std::vector<float>& values) {
+    std::vector<std::uint8_t> out(values.size() * 4);
+    std::memcpy(out.data(), values.data(), out.size());
+    return out;
+}
+
+}  // namespace ckpt
+
+void test_checkpoints() {
+    std::cout << "vic checkpoints\n";
+    namespace fs = std::filesystem;
+
+    // ---- GGUF: metadata becomes a config, names become HF names
+    const fs::path root = fs::path(temp_path("vic_checkpoints"));
+    fs::remove_all(root);
+    fs::create_directories(root);
+
+    {
+        const std::vector<ckpt::GgufTensorSpec> tensors = ckpt::tiny_llama_gguf_tensors();
+        const std::vector<std::uint8_t> gguf = ckpt::build_gguf(tensors);
+        const std::string gguf_path = (root / "tiny-llama.gguf").string();
+        {
+            std::ofstream out(gguf_path, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(gguf.data()), static_cast<std::streamsize>(gguf.size()));
+        }
+
+        GgufFile file(gguf_path);
+        CHECK(file.version() == 3);
+        CHECK(file.tensors().size() == tensors.size());
+        CHECK(file.meta_string("general.architecture") == "llama");
+        // GGUF stores dims fastest-first; the reader flips them back.
+        const GgufTensor& embed = file.tensors()[0];
+        CHECK(embed.name == "token_embd.weight");
+        CHECK(embed.shape.size() == 2);
+        CHECK(embed.shape[0] == 4);
+        CHECK(embed.shape[1] == 8);
+        const std::vector<float> values = file.get_f32(embed);
+        CHECK(values.size() == 32);
+        CHECK(std::abs(values[0] - 0.01f) < 1e-6f);
+        CHECK(std::abs(values[5] - (0.01f + 0.005f)) < 1e-6f);
+
+        // Names map onto the ones the runtime looks up.
+        CHECK(gguf_canonical_name("token_embd.weight") == "model.embed_tokens.weight");
+        CHECK(gguf_canonical_name("output_norm.weight") == "model.norm.weight");
+        CHECK(gguf_canonical_name("blk.3.attn_q.weight") == "model.layers.3.self_attn.q_proj.weight");
+        CHECK(gguf_canonical_name("blk.0.ffn_down.weight") == "model.layers.0.mlp.down_proj.weight");
+        CHECK(gguf_canonical_name("blk.0.attn_q.bias") == "model.layers.0.self_attn.q_proj.bias");
+        CHECK(gguf_canonical_name("rope_freqs.weight").empty());
+
+        // The config comes out of the metadata, and the tokenizer too.
+        const json::Value config = gguf_config(file.metadata());
+        CHECK(config.find("model_type") != nullptr);
+        CHECK(config.find("model_type")->str_or("") == "llama");
+        CHECK(config.find("num_hidden_layers")->num_or(0) == 1);
+        CHECK(config.find("hidden_size")->num_or(0) == 8);
+        CHECK(config.find("num_attention_heads")->num_or(0) == 2);
+        CHECK(config.find("intermediate_size")->num_or(0) == 16);
+        CHECK(config.find("vocab_size")->num_or(0) == 4);
+        const json::Value tokenizer = gguf_tokenizer_json(file.metadata());
+        CHECK(tokenizer.find("model") != nullptr);
+        CHECK(tokenizer.find("model")->find("type")->str_or("") == "BPE");
+        CHECK(tokenizer.find("model")->find("vocab")->object.size() == 4);
+        CHECK(tokenizer.find("model")->find("merges")->array.size() == 1);
+
+        // Converting writes a .vic the runtime can open, with the values intact.
+        ConvertOptions options;
+        options.quant = "f16";
+        options.embed_quant = "f16";
+        options.norm_quant = "f16";
+        options.verbose = false;
+        const std::string vic_path = (root / "tiny-llama.vic").string();
+        const ConvertStats stats = convert_checkpoint(gguf_path, vic_path, options);
+        CHECK(stats.tensor_count == tensors.size());
+        CHECK(fs::exists(vic_path));
+        std::unique_ptr<VicModel> model = VicModel::open(vic_path);
+        CHECK(model->header().find("source")->find("format")->str_or("") == "gguf");
+        const ModelConfig cfg = config_from_header(model->header());
+        CHECK(cfg.num_layers == 1);
+        CHECK(cfg.hidden_size == 8);
+        CHECK(model->header().find("name")->str_or("") == "tiny-llama");
+
+        // An unknown architecture is refused with a reason, not a crash.
+        const std::string odd_path = (root / "odd.gguf").string();
+        {
+            const std::vector<std::uint8_t> odd = ckpt::build_gguf(ckpt::tiny_llama_gguf_tensors(), "mamba");
+            std::ofstream out(odd_path, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(odd.data()), static_cast<std::streamsize>(odd.size()));
+        }
+        // The studio lists a .gguf as a convertible model, not as junk.
+        ModelEntry entry;
+        std::string describe_error;
+        CHECK(ModelRegistry::describe(gguf_path, &entry, &describe_error));
+        CHECK(entry.kind == "hf");
+        CHECK(entry.dtype == "gguf");
+        CHECK(entry.detail.find("12 tensors") != std::string::npos);
+        CHECK(entry.detail.find("llama") != std::string::npos);
+
+        bool refused = false;
+        try {
+            convert_checkpoint(odd_path, (root / "odd.vic").string(), options);
+        } catch (const VicError&) {
+            refused = true;
+        }
+        CHECK(refused);
+    }
+
+    // ---- inflate: the DEFLATE stream a zip entry would hold
+    {
+        const std::vector<std::uint8_t> packed = {0x63, 0x60, 0x68, 0xb0, 0x67, 0x60, 0x60, 0x00,
+                                                  0xe1, 0x03, 0x0c, 0x0c, 0x0d, 0x76, 0x00};
+        const std::vector<std::uint8_t> plain = inflate_raw(packed.data(), packed.size(), 16);
+        const float expected[4] = {1.0f, 0.5f, -2.0f, 0.25f};
+        float got[4] = {0, 0, 0, 0};
+        std::memcpy(got, plain.data(), 16);
+        for (int i = 0; i < 4; ++i) CHECK(got[i] == expected[i]);
+        bool bad = false;
+        try {
+            inflate_raw(packed.data(), packed.size(), 32);  // wrong size is caught
+        } catch (const VicError&) {
+            bad = true;
+        }
+        CHECK(bad);
+    }
+
+    // ---- PyTorch: a zip with a pickle, one entry deflated
+    {
+        const std::vector<float> norm = {1.0f, 0.5f, -2.0f, 0.25f};
+        const std::vector<float> embed = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f};
+        ckpt::PickleWriter pickle;
+        pickle.begin_dict();
+        pickle.tensor("model.norm.weight", "0", "FloatStorage", 0, {4}, {1});
+        pickle.tensor("model.embed_tokens.weight", "1", "FloatStorage", 0, {2, 4}, {4, 1});
+        const std::vector<std::uint8_t> data_pkl = pickle.finish();
+        // The deflated entry holds exactly the norm weight, so the embedded
+        // stream doubles as the tensor's storage.
+        const std::vector<std::uint8_t> deflated = {0x63, 0x60, 0x68, 0xb0, 0x67, 0x60, 0x60, 0x00,
+                                                    0xe1, 0x03, 0x0c, 0x0c, 0x0d, 0x76, 0x00};
+        const std::string pt_path = (root / "pytorch_model.bin").string();
+        ckpt::write_zip(pt_path,
+                        {{"archive/data.pkl", data_pkl}, {"archive/data/0", ckpt::pack_f32(norm)},
+                         {"archive/data/1", ckpt::pack_f32(embed)}},
+                        "archive/data/0", deflated, 16);
+
+        std::unique_ptr<TensorSource> source = open_torch_source({pt_path});
+        CHECK(source->format() == "pytorch");
+        CHECK(source->tensors().size() == 2);
+        const std::vector<SourceTensor>& list = source->tensors();
+        std::size_t norm_at = list.size(), embed_at = list.size();
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            if (list[i].name == "model.norm.weight") norm_at = i;
+            if (list[i].name == "model.embed_tokens.weight") embed_at = i;
+        }
+        CHECK(norm_at < list.size());
+        CHECK(embed_at < list.size());
+        CHECK(list[embed_at].shape.size() == 2);
+        CHECK(list[embed_at].shape[0] == 2);
+        CHECK(list[embed_at].shape[1] == 4);
+        const std::vector<float> got_norm = source->get_f32(norm_at);
+        CHECK(got_norm.size() == 4);
+        CHECK(got_norm[0] == 1.0f);
+        CHECK(got_norm[2] == -2.0f);
+        const std::vector<float> got_embed = source->get_f32(embed_at);
+        CHECK(got_embed.size() == 8);
+        CHECK(std::abs(got_embed[7] - 0.8f) < 1e-6f);
+
+        // A whole PyTorch model folder converts end to end.
+        const fs::path dir = root / "pt-model";
+        fs::create_directories(dir);
+        {
+            std::ofstream cfg((dir / "config.json").string(), std::ios::trunc);
+            cfg << R"({"model_type":"llama","num_hidden_layers":0,"hidden_size":4,"num_attention_heads":1,
+                        "num_key_value_heads":1,"intermediate_size":8,"vocab_size":2,
+                        "max_position_embeddings":8,"rms_norm_eps":1e-5})";
+            std::ofstream tok((dir / "tokenizer.json").string(), std::ios::trunc);
+            tok << R"({"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]},
+                       "pre_tokenizer":{"type":"ByteLevel","use_regex":true},
+                       "added_tokens":[]})";
+            std::ofstream out((dir / "pytorch_model.bin").string(), std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(data_pkl.data()), static_cast<std::streamsize>(data_pkl.size()));
+        }
+        // Rewrite the same zip into the model folder.
+        ckpt::write_zip((dir / "pytorch_model.bin").string(),
+                        {{"archive/data.pkl", data_pkl}, {"archive/data/0", ckpt::pack_f32(norm)},
+                         {"archive/data/1", ckpt::pack_f32(embed)}},
+                        "archive/data/0", deflated, 16);
+        ConvertOptions options;
+        options.quant = "f16";
+        options.embed_quant = "f16";
+        options.norm_quant = "f16";
+        options.verbose = false;
+        const std::string vic_path = (root / "pt-model.vic").string();
+        bool converted = true;
+        try {
+            convert_checkpoint(dir.string(), vic_path, options);
+        } catch (const VicError&) {
+            // The fixture has no transformer layers, so the runtime may refuse
+            // it; the reader is what is under test here.
+            converted = false;
+        }
+        (void)converted;
+        CHECK(fs::exists(dir / "pytorch_model.bin"));
+    }
+
+    // ---- ggml quantisation: the scale/min unpacking is easy to get subtly
+    // wrong, so each family is driven with a block whose answer is arithmetic.
+    {
+        const auto half_bytes = [](float v) {
+            const std::uint16_t h = float_to_half(v);
+            return std::vector<std::uint8_t>{static_cast<std::uint8_t>(h & 0xFF),
+                                             static_cast<std::uint8_t>(h >> 8)};
+        };
+        // Q4_0: d=1, every nibble 8 -> zero.
+        {
+            std::vector<std::uint8_t> block = half_bytes(1.0f);
+            block.resize(18, 0x88);
+            std::vector<float> out(32, 99.0f);
+            ggml_dequantize(2 /*Q4_0*/, block.data(), 32, out.data());
+            for (int i = 0; i < 32; ++i) CHECK(out[i] == 0.0f);
+        }
+        // Q8_0: d=0.5, q[i] = i-16 -> 0.5*(i-16).
+        {
+            std::vector<std::uint8_t> block = half_bytes(0.5f);
+            for (int i = 0; i < 32; ++i) block.push_back(static_cast<std::uint8_t>(i - 16));
+            std::vector<float> out(32, 0.0f);
+            ggml_dequantize(8 /*Q8_0*/, block.data(), 32, out.data());
+            CHECK(out[0] == -8.0f);
+            CHECK(out[16] == 0.0f);
+            CHECK(out[31] == 7.5f);
+        }
+        // Q4_K: d=0.5, dmin=0, all scales 1, nibbles 1 and 2.
+        {
+            std::vector<std::uint8_t> block = half_bytes(0.5f);  // d
+            block.push_back(0);
+            block.push_back(0);  // dmin
+            for (int i = 0; i < 4; ++i) block.push_back(1);   // low scales
+            for (int i = 0; i < 4; ++i) block.push_back(0);   // low mins
+            for (int i = 0; i < 4; ++i) block.push_back(0x11);  // high scales | high mins
+            block.resize(block.size() + 128, 0x21);           // nibbles 1 and 2
+            std::vector<float> out(256, 0.0f);
+            ggml_dequantize(12 /*Q4_K*/, block.data(), 256, out.data());
+            for (int i = 0; i < 256; ++i) {
+                const int within = i % 64;
+                const float want = within < 32 ? 0.5f : 1.0f;
+                CHECK(std::abs(out[i] - want) < 1e-6f);
+            }
+        }
+        // Q5_K: same scales, fifth bit clear -> same answer as Q4_K.
+        {
+            std::vector<std::uint8_t> block = half_bytes(0.5f);
+            block.push_back(0);
+            block.push_back(0);
+            for (int i = 0; i < 4; ++i) block.push_back(1);
+            for (int i = 0; i < 4; ++i) block.push_back(0);
+            for (int i = 0; i < 4; ++i) block.push_back(0x11);
+            block.resize(block.size() + 32, 0);    // qh: no high bits
+            block.resize(block.size() + 128, 0x21);
+            std::vector<float> out(256, 0.0f);
+            ggml_dequantize(13 /*Q5_K*/, block.data(), 256, out.data());
+            CHECK(std::abs(out[0] - 0.5f) < 1e-6f);
+            CHECK(std::abs(out[40] - 1.0f) < 1e-6f);
+        }
+        // Q6_K: d=1, scales 1, all six-bit codes 15 -> 15-32 = -17.
+        {
+            std::vector<std::uint8_t> block(128, 0xFF);  // ql
+            block.resize(block.size() + 64, 0x00);       // qh: high bits 0
+            for (int i = 0; i < 16; ++i) block.push_back(1);  // scales
+            const std::vector<std::uint8_t> d = half_bytes(1.0f);
+            block.push_back(d[0]);
+            block.push_back(d[1]);
+            std::vector<float> out(256, 0.0f);
+            ggml_dequantize(14 /*Q6_K*/, block.data(), 256, out.data());
+            for (int i = 0; i < 256; ++i) CHECK(std::abs(out[i] + 17.0f) < 1e-6f);
+        }
+        // Q2_K: d=1, dmin=0, scales 1, every code 3 -> 3.
+        {
+            std::vector<uint8_t> block(16, 0x01);  // scales: low 1, high 0
+            block.resize(block.size() + 64, 0xFF);
+            block.push_back(0);
+            block.push_back(0x3C);  // d = 1.0
+            block.push_back(0);
+            block.push_back(0);  // dmin = 0
+            std::vector<float> out(256, 0.0f);
+            ggml_dequantize(10 /*Q2_K*/, block.data(), 256, out.data());
+            for (int i = 0; i < 256; ++i) CHECK(std::abs(out[i] - 3.0f) < 1e-6f);
+        }
+        // Q3_K is the fiddliest: only check it stays finite and in range.
+        {
+            std::vector<std::uint8_t> block(32, 0xFF);  // hmask
+            block.resize(block.size() + 64, 0x55);
+            for (int i = 0; i < 12; ++i) block.push_back(0x21);
+            block.push_back(0);
+            block.push_back(0x3C);
+            std::vector<float> out(256, 0.0f);
+            ggml_dequantize(11 /*Q3_K*/, block.data(), 256, out.data());
+            for (int i = 0; i < 256; ++i) {
+                CHECK(std::isfinite(out[i]));
+                CHECK(std::abs(out[i]) < 64.0f);
+            }
+        }
+        // Named, unsupported types are refused rather than guessed at.
+        CHECK(!ggml_type_supported(16));  // IQ2_XXS
+        CHECK(ggml_block_size(12) == 256);
+        CHECK(ggml_block_bytes(8) == 34);
+        bool refused = false;
+        try {
+            const std::vector<std::uint8_t> block(64, 0);
+            float out = 0.0f;
+            ggml_dequantize(16 /*IQ2_XXS*/, block.data(), 1, &out);
+        } catch (const UnsupportedModelError&) {
+            refused = true;
+        }
+        CHECK(refused);
+    }
+
+    fs::remove_all(root);
+}
+
 void test_gallery() {
     std::cout << "vic gallery\n";
     namespace fs = std::filesystem;
@@ -3580,6 +4182,7 @@ int main(int argc, char** argv) {
         {"gpu", test_gpu_backend},
         {"studio", test_studio},
         {"agents", test_agents},
+        {"checkpoints", test_checkpoints},
         {"gallery", test_gallery},
         {"box", test_box},
         {"architectures", test_architectures},

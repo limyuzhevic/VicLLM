@@ -15,8 +15,10 @@
 #include <sstream>
 
 #include "arch.hpp"
+#include "gguf.hpp"
 #include "plat.hpp"
 #include "tokenizer.hpp"
+#include "tensors.hpp"
 #include "vic.hpp"
 
 namespace vic {
@@ -213,24 +215,85 @@ std::string default_model_name(const std::string& dir) {
 
 }  // namespace
 
-ConvertStats convert_hf_model(const std::string& model_dir, const std::string& out_path,
-                              const ConvertOptions& options) {
-    const std::filesystem::path dir(model_dir);
-    const std::string config_path = (dir / "config.json").string();
-    const std::string tokenizer_path = (dir / "tokenizer.json").string();
-    if (!std::filesystem::exists(config_path)) {
-        throw VicError("no config.json in '" + model_dir + "' (point vic convert at a Hugging Face model folder)");
-    }
-    if (!std::filesystem::exists(tokenizer_path)) {
-        throw VicError("no tokenizer.json in '" + model_dir + "'; VicLLM needs a BPE tokenizer to embed");
+class SafetensorsSource : public TensorSource {
+ public:
+    explicit SafetensorsSource(const std::vector<std::string>& shards) {
+        for (const std::string& shard : shards) {
+            auto st = std::make_unique<SafeTensors>(shard);
+            for (std::size_t i = 0; i < st->tensors().size(); ++i) {
+                SourceTensor t;
+                t.name = st->tensors()[i].name;
+                t.shape = st->tensors()[i].shape;
+                tensors_.push_back(std::move(t));
+                where_.emplace_back(shards_.size(), i);
+            }
+            shards_.push_back(std::move(st));
+        }
     }
 
-    json::Value config = json::parse(read_file(config_path));
-    json::Value tokenizer_json = json::parse(read_file(tokenizer_path));
-    Tokenizer tokenizer = Tokenizer::from_json(tokenizer_json);
+    const std::vector<SourceTensor>& tensors() const override { return tensors_; }
+    std::string format() const override { return "safetensors"; }
+
+    std::vector<float> get_f32(std::size_t index) const override {
+        const auto& w = where_.at(index);
+        const SafeTensors& st = *shards_.at(w.first);
+        return st.get_f32(st.tensors().at(w.second));
+    }
+
+ private:
+    std::vector<std::unique_ptr<SafeTensors>> shards_;
+    std::vector<std::pair<std::size_t, std::size_t>> where_;
+    std::vector<SourceTensor> tensors_;
+};
+
+// GGUF tensors are already quantised; the names are the llama.cpp ones.
+class GgufSource : public TensorSource {
+ public:
+    explicit GgufSource(std::unique_ptr<GgufFile> file) : file_(std::move(file)) {
+        for (std::size_t i = 0; i < file_->tensors().size(); ++i) {
+            const GgufTensor& t = file_->tensors()[i];
+            // Expert tensors are packed per layer (ffn_gate_exps); splitting
+            // them is a separate job, and half a MoE model is worse than none.
+            if (t.name.find("_exps") != std::string::npos) {
+                throw UnsupportedModelError("this GGUF file is a mixture-of-experts model, which the converter does not "
+                                            "split yet; use a dense model or the original safetensors");
+            }
+            SourceTensor s;
+            s.name = gguf_canonical_name(t.name);
+            if (s.name.empty()) continue;
+            s.shape = t.shape;
+            tensors_.push_back(std::move(s));
+            index_.push_back(i);
+        }
+    }
+
+    const std::vector<SourceTensor>& tensors() const override { return tensors_; }
+    std::string format() const override { return "gguf"; }
+
+    std::vector<float> get_f32(std::size_t index) const override {
+        return file_->get_f32(file_->tensors().at(index_.at(index)));
+    }
+
+    const GgufFile& file() const { return *file_; }
+
+ private:
+    std::unique_ptr<GgufFile> file_;
+    std::vector<std::size_t> index_;
+    std::vector<SourceTensor> tensors_;
+};
+
+namespace {
+
+// A tokenizer.json plus its chat template and EOS ids, or null when the folder
+// has no tokenizer.json (a GGUF file usually carries its own vocabulary).
+json::Value build_tokenizer_header(const std::string& dir, const json::Value& config, Tokenizer* tokenizer) {
+    const std::filesystem::path base(dir);
+    const std::string tokenizer_path = (base / "tokenizer.json").string();
+    if (!std::filesystem::exists(tokenizer_path)) return json::Value::null();
+    *tokenizer = Tokenizer::from_json(json::parse(read_file(tokenizer_path)));
 
     std::vector<std::int32_t> eos;
-    const std::string gen_raw = read_optional((dir / "generation_config.json").string());
+    const std::string gen_raw = read_optional((base / "generation_config.json").string());
     if (!gen_raw.empty()) {
         try {
             json::Value gen = json::parse(gen_raw);
@@ -240,25 +303,23 @@ ConvertStats convert_hf_model(const std::string& model_dir, const std::string& o
         }
     }
     if (eos.empty()) collect_eos(config.find("eos_token_id"), eos);
-    tokenizer.set_eos_ids(eos);
+    tokenizer->set_eos_ids(eos);
 
-    json::Value tokenizer_header = tokenizer.to_header_value();
-    const std::string tok_config_raw = read_optional((dir / "tokenizer_config.json").string());
+    json::Value header = tokenizer->to_header_value();
+    const std::string tok_config_raw = read_optional((base / "tokenizer_config.json").string());
     if (!tok_config_raw.empty()) {
         try {
             json::Value tok_config = json::parse(tok_config_raw);
             if (const json::Value* tmpl = tok_config.find("chat_template"); tmpl != nullptr) {
                 if (tmpl->is_string()) {
-                    tokenizer_header.set("chat_template", json::Value::string_of(tmpl->string));
+                    header.set("chat_template", json::Value::string_of(tmpl->string));
                 } else if (tmpl->is_array()) {
                     for (const auto& item : tmpl->array) {
-                        if (item.is_object()) {
-                            if (const json::Value* name = item.find("name");
-                                name != nullptr && name->is_string() && name->string == "default") {
-                                if (const json::Value* t = item.find("template"); t != nullptr && t->is_string()) {
-                                    tokenizer_header.set("chat_template", json::Value::string_of(t->string));
-                                }
-                            }
+                        if (!item.is_object()) continue;
+                        const json::Value* name = item.find("name");
+                        if (name == nullptr || !name->is_string() || name->string != "default") continue;
+                        if (const json::Value* t = item.find("template"); t != nullptr && t->is_string()) {
+                            header.set("chat_template", json::Value::string_of(t->string));
                         }
                     }
                 }
@@ -267,17 +328,29 @@ ConvertStats convert_hf_model(const std::string& model_dir, const std::string& o
             // tokenizer_config.json is optional; ignore malformed content.
         }
     }
+    return header;
+}
 
+json::Value load_config(const std::string& dir) {
+    const std::string config_path = (std::filesystem::path(dir) / "config.json").string();
+    if (!std::filesystem::exists(config_path)) return json::Value::object_of();
+    return json::parse(read_file(config_path));
+}
+
+}  // namespace
+
+ConvertStats convert_source(const TensorSource& source, const json::Value& config,
+                            const json::Value& tokenizer_header, const std::string& name_hint,
+                            const std::string& out_path, const ConvertOptions& options) {
     ArchFeatures features;
     std::string arch_error;
     if (!arch_from_config(config, &features, &arch_error)) {
-        throw VicError("cannot convert '" + model_dir + "': " + arch_error);
+        throw VicError("cannot convert: " + arch_error);
     }
     if (options.verbose) std::cerr << "vic: arch " << features.arch << " (" << act_name(features.act) << ")\n";
 
     json::Value header = json::Value::object_of();
-    header.set("name", json::Value::string_of(options.name.empty() ? default_model_name(model_dir)
-                                                                   : options.name));
+    header.set("name", json::Value::string_of(options.name.empty() ? name_hint : options.name));
     header.set("arch", json::Value::string_of(features.arch));
     header.set("features", features_to_json(features));
     header.set("config", config);
@@ -288,78 +361,62 @@ ConvertStats convert_hf_model(const std::string& model_dir, const std::string& o
     quant.set("policy", json::Value::string_of("matrices=" + options.quant + ",embeddings=" + options.embed_quant +
                                                 ",1d=" + options.norm_quant));
     header.set("quant", quant);
-    json::Value source = json::Value::object_of();
-    source.set("format", json::Value::string_of("safetensors"));
-    header.set("source", source);
+    json::Value src = json::Value::object_of();
+    src.set("format", json::Value::string_of(source.format()));
+    header.set("source", src);
 
     const std::string* sign_key = options.sign_key.empty() ? nullptr : &options.sign_key;
     VicWriter writer(out_path, header, sign_key);
 
-    std::vector<std::string> shards;
-    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-        if (entry.path().extension() == ".safetensors") shards.push_back(entry.path().string());
-    }
-    std::sort(shards.begin(), shards.end());
-    if (shards.empty()) throw VicError("no *.safetensors files in '" + model_dir + "'");
-    if (options.verbose) std::cerr << "vic: reading " << shards.size() << " shard(s)\n";
-
-    std::size_t total_tensors = 0;
-    if (options.on_progress) {
-        for (const auto& shard : shards) total_tensors += SafeTensors(shard).tensors().size();
-    }
+    const std::size_t total_tensors = source.tensors().size();
     std::size_t done_tensors = 0;
-
     std::map<std::string, std::size_t> scheme_counts;
     std::size_t skipped = 0;
-    for (const auto& shard : shards) {
-        SafeTensors st(shard);
-        if (options.verbose) std::cerr << "vic: " << std::filesystem::path(shard).filename().string() << ": "
-                                       << st.tensors().size() << " tensors\n";
-        for (const auto& t : st.tensors()) {
-            std::string name;
-            if (!canonical_tensor_name(t.name, features, &name)) {
-                ++skipped;
-                continue;
-            }
-            std::vector<float> data = st.get_f32(t);
-            // Phi-3 packs q|k|v and gate|up into one matrix per layer; the
-            // runtime wants them apart, so split on the row axis here.
-            if (name.find(".self_attn.qkv_proj.weight") != std::string::npos) {
-                const int hd = head_dim_of(config);
-                emit_slices(name, ".self_attn.qkv_proj.weight", data,
-                            {int(config.find("num_attention_heads")->number) * hd, kv_heads_of(config) * hd,
-                             kv_heads_of(config) * hd},
-                            {".self_attn.q_proj", ".self_attn.k_proj", ".self_attn.v_proj"}, int(t.shape[1]),
-                            &writer, &scheme_counts, options);
-                ++done_tensors;
-                continue;
-            }
-            if (name.find(".mlp.gate_up_proj.weight") != std::string::npos) {
-                const int ff = int(t.shape[0]) / 2;
-                emit_slices(name, ".mlp.gate_up_proj.weight", data, {ff, ff}, {".mlp.gate_proj", ".mlp.up_proj"},
-                            int(t.shape[1]), &writer, &scheme_counts, options);
-                ++done_tensors;
-                continue;
-            }
-
-            std::string scheme = options.norm_quant;
-            if (t.shape.size() == 2) {
-                const bool embed = name.find("embed_tokens") != std::string::npos ||
-                                   name.find("lm_head") != std::string::npos;
-                scheme = embed ? options.embed_quant : options.quant;
-                // Only the grouped integer schemes care about the group size.
-                const bool grouped = scheme == "q4" || scheme == "q8";
-                if (grouped && (options.group == 0 || t.shape[1] % options.group != 0)) scheme = "f16";
-            } else if (t.shape.size() > 2) {
-                scheme = "f16";
-            }
-            const auto shape = shape_array(t.shape);
-            const std::uint8_t ndim = static_cast<std::uint8_t>(t.shape.size());
-            writer.add(quantize_tensor(name, data.data(), shape, ndim, scheme, options.group));
-            ++scheme_counts[scheme];
-            ++done_tensors;
-            if (options.on_progress) options.on_progress(done_tensors, total_tensors, name);
+    for (std::size_t index = 0; index < total_tensors; ++index) {
+        const SourceTensor& t = source.tensors()[index];
+        std::string name;
+        if (!canonical_tensor_name(t.name, features, &name)) {
+            ++skipped;
+            continue;
         }
+        std::vector<float> data = source.get_f32(index);
+        // Phi-3 packs q|k|v and gate|up into one matrix per layer; the runtime
+        // wants them apart, so split on the row axis here.
+        if (name.find(".self_attn.qkv_proj.weight") != std::string::npos) {
+            const int hd = head_dim_of(config);
+            emit_slices(name, ".self_attn.qkv_proj.weight", data,
+                        {int(config.find("num_attention_heads")->number) * hd, kv_heads_of(config) * hd,
+                         kv_heads_of(config) * hd},
+                        {".self_attn.q_proj", ".self_attn.k_proj", ".self_attn.v_proj"}, int(t.shape[1]), &writer,
+                        &scheme_counts, options);
+            ++done_tensors;
+            continue;
+        }
+        if (name.find(".mlp.gate_up_proj.weight") != std::string::npos) {
+            const int ff = int(t.shape[0]) / 2;
+            emit_slices(name, ".mlp.gate_up_proj.weight", data, {ff, ff}, {".mlp.gate_proj", ".mlp.up_proj"},
+                        int(t.shape[1]), &writer, &scheme_counts, options);
+            ++done_tensors;
+            continue;
+        }
+
+        std::string scheme = options.norm_quant;
+        if (t.shape.size() == 2) {
+            const bool embed =
+                name.find("embed_tokens") != std::string::npos || name.find("lm_head") != std::string::npos;
+            scheme = embed ? options.embed_quant : options.quant;
+            // Only the grouped integer schemes care about the group size.
+            const bool grouped = scheme == "q4" || scheme == "q8";
+            if (grouped && (options.group == 0 || t.shape[1] % options.group != 0)) scheme = "f16";
+        } else if (t.shape.size() > 2) {
+            scheme = "f16";
+        }
+        const auto shape = shape_array(t.shape);
+        const std::uint8_t ndim = static_cast<std::uint8_t>(t.shape.size());
+        writer.add(quantize_tensor(name, data.data(), shape, ndim, scheme, options.group));
+        ++scheme_counts[scheme];
+        ++done_tensors;
+        if (options.on_progress) options.on_progress(done_tensors, total_tensors, name);
     }
 
     const WriteResult result = writer.finish();
@@ -374,6 +431,107 @@ ConvertStats convert_hf_model(const std::string& model_dir, const std::string& o
     stats.fp16_bytes = result.param_count * 2;
     for (const auto& kv : scheme_counts) stats.per_scheme.emplace_back(kv.first, kv.second);
     return stats;
+}
+
+ConvertStats convert_hf_model(const std::string& model_dir, const std::string& out_path,
+                              const ConvertOptions& options) {
+    const std::filesystem::path dir(model_dir);
+    if (!std::filesystem::is_directory(dir)) {
+        throw VicError("'" + model_dir + "' is not a directory (point vic convert at a model folder)");
+    }
+    const json::Value config = load_config(model_dir);
+    if (config.object.empty()) {
+        throw VicError("no config.json in '" + model_dir + "' (point vic convert at a Hugging Face model folder)");
+    }
+
+    Tokenizer tokenizer = Tokenizer::bytes();
+    const json::Value tokenizer_header = build_tokenizer_header(model_dir, config, &tokenizer);
+    if (tokenizer_header.is_null()) {
+        throw VicError("no tokenizer.json in '" + model_dir + "'; VicLLM needs a BPE tokenizer to embed");
+    }
+
+    std::vector<std::string> shards;
+    std::vector<std::string> torch_files;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        const std::string ext = entry.path().extension().string();
+        if (ext == ".safetensors") shards.push_back(entry.path().string());
+        else if (ext == ".bin" || ext == ".pt" || ext == ".pth") torch_files.push_back(entry.path().string());
+    }
+    std::sort(shards.begin(), shards.end());
+    std::sort(torch_files.begin(), torch_files.end());
+
+    std::unique_ptr<TensorSource> source;
+    if (!shards.empty()) {
+        if (options.verbose) std::cerr << "vic: reading " << shards.size() << " safetensors shard(s)\n";
+        source = std::make_unique<SafetensorsSource>(shards);
+    } else if (!torch_files.empty()) {
+        if (options.verbose) std::cerr << "vic: reading " << torch_files.size() << " PyTorch file(s)\n";
+        source = open_torch_source(torch_files);
+    } else {
+        throw VicError("no *.safetensors or *.bin/*.pt weights in '" + model_dir + "'");
+    }
+    return convert_source(*source, config, tokenizer_header, default_model_name(model_dir), out_path, options);
+}
+
+ConvertStats convert_gguf(const std::string& gguf_path, const std::string& out_path, const ConvertOptions& options) {
+    const std::filesystem::path file(gguf_path);
+    auto gguf = std::make_unique<GgufFile>(gguf_path);
+    if (options.verbose) {
+        std::cerr << "vic: gguf " << gguf->tensors().size() << " tensors, arch "
+                  << gguf->meta_string("general.architecture") << "\n";
+    }
+
+    // A config.json next to the file wins: it is what the uploader meant.
+    json::Value config = load_config(file.parent_path().string());
+    if (config.object.empty()) {
+        config = gguf_config(gguf->metadata());
+        if (config.object.empty()) {
+            throw UnsupportedModelError("'" + gguf_path +
+                                        "' does not say what architecture it is (general.architecture is missing)");
+        }
+        if (options.verbose) {
+            std::cerr << "vic: architecture from metadata: " << gguf->meta_string("general.architecture") << "\n";
+        }
+    }
+
+    Tokenizer tokenizer = Tokenizer::bytes();
+    json::Value tokenizer_header = build_tokenizer_header(file.parent_path().string(), config, &tokenizer);
+    if (tokenizer_header.is_null()) {
+        // GGUF usually carries its own vocabulary, so no sibling file is needed.
+        tokenizer = Tokenizer::from_json(gguf_tokenizer_json(gguf->metadata()));
+        std::vector<std::int32_t> eos;
+        const json::Value* eos_meta = gguf->meta("tokenizer.ggml.eos_token_id");
+        if (eos_meta != nullptr && eos_meta->is_number()) {
+            eos.push_back(static_cast<std::int32_t>(eos_meta->num_or(-1)));
+        }
+        if (eos.empty()) collect_eos(config.find("eos_token_id"), eos);
+        tokenizer.set_eos_ids(eos);
+        tokenizer_header = tokenizer.to_header_value();
+        const std::string tmpl = gguf->meta_string("tokenizer.chat_template");
+        if (!tmpl.empty()) tokenizer_header.set("chat_template", json::Value::string_of(tmpl));
+    }
+
+    std::string name = file.stem().string();
+    GgufSource source(std::move(gguf));
+    return convert_source(source, config, tokenizer_header, name, out_path, options);
+}
+
+ConvertStats convert_checkpoint(const std::string& path, const std::string& out_path, const ConvertOptions& options) {
+    const std::filesystem::path p(path);
+    std::string ext = p.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    if (ext == ".gguf") return convert_gguf(path, out_path, options);
+    if (ext == ".safetensors" || ext == ".bin" || ext == ".pt" || ext == ".pth") {
+        // A single weight file still belongs to the folder that holds the config
+        // and the tokenizer.
+        if (std::filesystem::exists(p.parent_path() / "config.json")) {
+            return convert_hf_model(p.parent_path().string(), out_path, options);
+        }
+        throw VicError("'" + path +
+                       "' has no config.json next to it, so its architecture and tokenizer are unknown; point vic "
+                       "convert at the model folder");
+    }
+    return convert_hf_model(path, out_path, options);
 }
 
 ConvertStats write_random_demo(const std::string& out_path, int hidden, int layers, int heads, int kv_heads, int ffn,

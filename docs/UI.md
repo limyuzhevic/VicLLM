@@ -53,9 +53,12 @@ model list. It is a page you open, not a tab you switch to.
 Every `.vic` in the registry is a card with its quantiser, size, parameter count
 and dimensions. `Run` loads it (progress in the corner toast, then the card is
 highlighted as the active model) and `Remove` drops it from the registry without
-touching the file. `Add model` takes a `.vic`, a single `.safetensors` shard, or
-a checkpoint directory; anything that is not already a `.vic` starts converting
-the moment it is added, because a checkpoint you cannot run is not much use.
+touching the file. `Add model` takes a `.vic`, a `.gguf`, a single weight file, or
+a checkpoint folder; anything that is not already a `.vic` starts converting the
+moment it is added, because a checkpoint you cannot run is not much use. A
+`.gguf` card says how many tensors it holds and which architecture, and the file
+is converted in place with its own quantisation (Q4_0 through Q6_K) dequantised
+on the way through.
 
 **The hub, live.** Below the curated gallery, `Search` asks
 `huggingface.co/api/models` for the most-downloaded text-generation models and
