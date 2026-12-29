@@ -69,7 +69,9 @@ reached the search says so and the curated gallery still works offline.
 
 ![Models](ui/models.png)
 
-**Crew page.** The agents, not the model: each one is a persona (a system
+**Agents page.** One page for every conversation, model chat and agent alike:
+it opens here, with **New chat** at the top to start a fresh one. Below the
+heading are the agents themselves, each a persona (a system
 prompt), a private workspace directory, and — if you grant it — its own `vic
 box` container. The left column lists them with what they are allowed to do
 (`reads others`, `container`, `net`, `asks first`); a card opens a direct chat,

@@ -67,13 +67,9 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
   </button>
 
   <nav class="nav">
-    <button class="nav-item is-active" data-view="agent">
-      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><circle cx="12" cy="12" r="8" opacity=".45"/></svg>
-      <span>Agent</span>
-    </button>
-    <button class="nav-item" data-view="crew">
+    <button class="nav-item is-active" data-view="crew">
       <svg viewBox="0 0 24 24"><circle cx="9" cy="9" r="3"/><circle cx="16.5" cy="10.5" r="2.4" opacity=".7"/><path d="M3.6 19c.6-3 2.9-4.6 5.4-4.6s4.8 1.6 5.4 4.6"/><path d="M14.6 15.2c2 .2 3.4 1.5 3.9 3.6" opacity=".7"/></svg>
-      <span>Crew</span>
+      <span>Agents</span>
     </button>
     <button class="nav-item" data-view="models">
       <svg viewBox="0 0 24 24"><path d="M12 3 21 8v8l-9 5-9-5V8z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>
@@ -107,7 +103,7 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
 </aside>
 
 <main class="main" id="main">
-  <section class="view view-agent is-active" id="view-agent">
+  <section class="view view-agent" id="view-agent">
     <div class="agent" id="agent">
       <div class="hero" id="hero">
         <button class="orb" id="orb" type="button" aria-label="Vic orb">
@@ -146,13 +142,17 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
     </div>
   </section>
 
-  <section class="view view-crew" id="view-crew">
+  <section class="view view-crew is-active" id="view-crew">
     <header class="page-head">
       <div>
-        <h2>Crew</h2>
-        <p>Agents with a personality, their own workspace and — with your say-so — their own container.</p>
+        <h2>Agents</h2>
+        <p>Chat with an agent. Each one has a personality, its own workspace and — with your say-so — its own container.</p>
       </div>
       <div class="head-actions">
+        <button class="primary" id="crewNewChatBtn" title="Start a new conversation (Ctrl/Cmd + N)">
+          <svg viewBox="0 0 24 24" class="plus"><path d="M12 5v14M5 12h14"/></svg>
+          New chat
+        </button>
         <button class="ghost" id="crewAuditBtn">Audit log</button>
         <button class="primary" id="crewAddBtn">
           <svg viewBox="0 0 24 24" class="plus"><path d="M12 5v14M5 12h14"/></svg>
@@ -172,7 +172,6 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
           </div>
           <div class="room-tools">
             <button class="ghost small" id="crewParallelBtn" title="Run one command on every agent's machine">Run on all</button>
-            <button class="ghost small" id="crewClearBtn" title="Clear this conversation">Clear</button>
           </div>
         </div>
 
@@ -189,7 +188,7 @@ const char kui_index_html[] = R"VIC_INDEX(<!doctype html>
         </form>
 
         <form class="composer crew-composer" id="crewComposer">
-          <textarea id="crewInput" rows="1" placeholder="Say something to the crew&hellip;" spellcheck="false"></textarea>
+          <textarea id="crewInput" rows="1" placeholder="Say something to this agent&hellip;" spellcheck="false"></textarea>
           <div class="composer-bar">
             <span class="crew-who" id="crewWho"></span>
             <div class="grow"></div>
@@ -1674,7 +1673,12 @@ body.side-collapsed .main { margin-left: var(--sidebar-mini); }
 /* display only while this view is the active one, like .view-sandbox */
 .view-crew.is-active { display: flex; }
 .view-crew .page-head { width: 100%; margin-bottom: 18px; }
-.head-actions { display: flex; gap: 10px; align-items: center; }
+.head-actions { display: flex; gap: 10px; align-items: center; flex: 0 0 auto; }
+/* The Agents header carries a sentence and three actions; let the sentence
+   wrap (it has the room) instead of the buttons spilling onto two lines. */
+.view-crew .page-head > div:first-child { min-width: 0; }
+.view-crew .page-head p { max-width: 52ch; }
+.head-actions button { white-space: nowrap; }
 
 .crew-grid {
   display: grid;
@@ -2226,7 +2230,7 @@ const state = {
   chat: null, // {id, title, history: []}
   generating: false,
   controller: null,
-  view: 'agent',
+  view: 'crew',
   lastStateJson: '',
   boxImages: [],
   boxIdle: true,
@@ -3293,6 +3297,7 @@ async function boot() {
   await refresh();
   const params = new URLSearchParams(location.search);
   const linkedChat = params.get('chat');
+  if (state.view === 'crew' && !params.get('view')) setView('crew');  // land here, not on a bare chat
   if (params.get('view') === 'crew') {
     setView('crew');
     const room = params.get('room');
@@ -3312,7 +3317,7 @@ async function boot() {
       });
     }
   }
-  els.input.focus();
+  if (document.body.classList.contains('app-mode') === false) els.input.focus();
   // Keep the sidebar, model list and job progress in sync with the server.
   setInterval(() => {
     if (!document.hidden) refresh();
@@ -3853,7 +3858,11 @@ function wireCrew() {
   crewEls.who().innerHTML = `${agentFace('mika', 18)} <span>Mika</span>`;
   $('#crewForm').addEventListener('submit', crewCreate);
   $('#crewCancel').addEventListener('click', () => crewEls.dialog().close());
-  $('#crewClearBtn').addEventListener('click', crewClear);
+  $('#crewNewChatBtn').addEventListener('click', () => {
+    crewClear();
+    const input = document.getElementById('crewInput');
+    if (input) input.focus();
+  });
   $('#crewParallelBtn').addEventListener('click', crewParallel);
   $('#crewAuditBtn').addEventListener('click', crewAudit);
   $('#auditClose').addEventListener('click', () => crewEls.audit().close());

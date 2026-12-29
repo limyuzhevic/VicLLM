@@ -1205,7 +1205,12 @@ body.side-collapsed .main { margin-left: var(--sidebar-mini); }
 /* display only while this view is the active one, like .view-sandbox */
 .view-crew.is-active { display: flex; }
 .view-crew .page-head { width: 100%; margin-bottom: 18px; }
-.head-actions { display: flex; gap: 10px; align-items: center; }
+.head-actions { display: flex; gap: 10px; align-items: center; flex: 0 0 auto; }
+/* The Agents header carries a sentence and three actions; let the sentence
+   wrap (it has the room) instead of the buttons spilling onto two lines. */
+.view-crew .page-head > div:first-child { min-width: 0; }
+.view-crew .page-head p { max-width: 52ch; }
+.head-actions button { white-space: nowrap; }
 
 .crew-grid {
   display: grid;

@@ -93,7 +93,7 @@ const state = {
   chat: null, // {id, title, history: []}
   generating: false,
   controller: null,
-  view: 'agent',
+  view: 'crew',
   lastStateJson: '',
   boxImages: [],
   boxIdle: true,
@@ -1160,6 +1160,7 @@ async function boot() {
   await refresh();
   const params = new URLSearchParams(location.search);
   const linkedChat = params.get('chat');
+  if (state.view === 'crew' && !params.get('view')) setView('crew');  // land here, not on a bare chat
   if (params.get('view') === 'crew') {
     setView('crew');
     const room = params.get('room');
@@ -1179,7 +1180,7 @@ async function boot() {
       });
     }
   }
-  els.input.focus();
+  if (document.body.classList.contains('app-mode') === false) els.input.focus();
   // Keep the sidebar, model list and job progress in sync with the server.
   setInterval(() => {
     if (!document.hidden) refresh();

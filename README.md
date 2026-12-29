@@ -32,17 +32,42 @@ make test            # 9200+ checks: format, integrity, quantiser, causality, sa
 Convert a real model. `vic convert` reads a Hugging Face folder
 (`config.json`, `tokenizer.json` and `*.safetensors` or PyTorch
 `*.bin`/`*.pt`/`*.pth`), or a single `.gguf` file, which carries its own
-metadata, tokenizer and weights:
+metadata, tokenizer and weights.
+
+### Download a model — all four formats work
+
+Anything you can download is convertible. Pick whichever link suits you; each
+one gives the same model, and `vic convert` reads all of them.
+
+| Format | Where to download | Convert |
+| --- | --- | --- |
+| `.gguf` | [Qwen2.5-0.5B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF) · [SmolLM2-135M-GGUF](https://huggingface.co/QuantFactory/SmolLM2-135M-Instruct-GGUF) · [Llama-3.2-1B-GGUF](https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF) · any [Ollama](https://ollama.com/library) blob | `vic convert FILE.gguf -o m.vic` |
+| `.safetensors` | [SmolLM-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM-135M-Instruct) · [Qwen2.5-0.5B](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) · [TinyLlama-1.1B](https://huggingface.co/TinyLlama/TinyLlama-1.1B-Chat-v1.0) | `vic convert DIR -o m.vic` |
+| `.bin` (PyTorch) | [GPT-2](https://huggingface.co/openai-community/gpt2) · [GPT-2 large](https://huggingface.co/openai-community/gpt2-large) · older LLaMA mirrors | `vic convert DIR -o m.vic` |
+| `.pt` / `.pth` (PyTorch) | [DialoGPT-small](https://huggingface.co/microsoft/DialoGPT-small) · [DistilGPT-2](https://huggingface.co/distilbert/distilgpt2) · most "pytorch_model.pt" uploads | `vic convert DIR -o m.vic` |
+| `.vic` (ready to run) | `vic convert` writes these; `vic demo -o demo.vic` makes one from nothing | `vic run m.vic` |
 
 ```bash
-pip install -U huggingface_hub
-huggingface-cli download HuggingFaceTB/SmolLM-135M-Instruct --local-dir .models/smollm
+# GGUF: one file, no config, no tokenizer to hunt down
+curl -L -o qwen.gguf \
+  https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+./build/vic convert qwen.gguf -o qwen2.5-0.5b.vic
 
+# safetensors, .bin or .pt: download the whole folder, convert the folder
+huggingface-cli download HuggingFaceTB/SmolLM-135M-Instruct --local-dir .models/smollm
+./build/vic convert .models/smollm -o smollm-135m-q4.vic --quant q4
+```
+
+GGUF quantisation is read directly: `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`,
+`Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`. The newer
+`IQ*`/`TQ*` types and mixture-of-experts GGUF files are refused by name rather
+than half-converted, and a sentencepiece GGUF needs the model's
+`tokenizer.json` beside it.
+
+```bash
 ./build/vic convert .models/smollm -o smollm-135m-q8.vic            # default q8
 ./build/vic convert .models/smollm -o smollm-135m-q4.vic --quant q4  # ~3x smaller
 
-# a llama.cpp / ollama file works directly, any K-quant it can hold
-./build/vic convert .models/qwen2.5-0.5b-instruct-q4_k_m.gguf -o qwen2.5-0.5b.vic
 ./build/vic run    smollm-135m-q4.vic --prompt "The capital of France is" -n 32 --stats
 ./build/vic bench  smollm-135m-q4.vic -n 32
 ./build/vic perplex smollm-135m-q4.vic --file tests/data/sample.txt
@@ -341,8 +366,10 @@ Same HTTP API, no framework, cross-platform sockets: see [docs/UI.md](docs/UI.md
 for the endpoints, the state layout in `~/.vic/studio`, the options and the
 notes on Windows/macOS.
 
-The **Crew** tab is the other half of the studio: agents with a persona, a
-private workspace and — once you allow it — their own `vic box` container. A
+The **Agents** tab is the other half of the studio, and the page the studio
+opens on: chat, or start a new chat from the top, or pick one of the agents —
+each with a persona, a private workspace and — once you allow it — their own
+`vic box` container. A
 command they ask for shows up as a card with **Allow** / **Deny**; nothing runs
 without your click, and every decision lands in an audit log.
 

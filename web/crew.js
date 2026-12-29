@@ -530,7 +530,11 @@ function wireCrew() {
   crewEls.who().innerHTML = `${agentFace('mika', 18)} <span>Mika</span>`;
   $('#crewForm').addEventListener('submit', crewCreate);
   $('#crewCancel').addEventListener('click', () => crewEls.dialog().close());
-  $('#crewClearBtn').addEventListener('click', crewClear);
+  $('#crewNewChatBtn').addEventListener('click', () => {
+    crewClear();
+    const input = document.getElementById('crewInput');
+    if (input) input.focus();
+  });
   $('#crewParallelBtn').addEventListener('click', crewParallel);
   $('#crewAuditBtn').addEventListener('click', crewAudit);
   $('#auditClose').addEventListener('click', () => crewEls.audit().close());
