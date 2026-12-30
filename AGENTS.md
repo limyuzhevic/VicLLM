@@ -50,7 +50,9 @@ determinism, context overflow.
 | `src/tensors.hpp` | `TensorSource`: the (name, shape, floats) view every format plugs into |
 | `src/ax/ax.*` | Vic-AX scheduler: CPU detection, tier validation, precision, threads, microbench |
 | `src/ax/kernels.cpp` | scalar / AVX2 / AVX-512 / VNNI kernels (GCC target attributes) |
-| `src/ax/ax_gpu.cpp` | GPU backend: Metal provider (`ax_metal.mm`, macOS only) or OpenCL (`AX_GPU=1`), both self-tested |
+| `src/ax/ax_gpu.cpp` | GPU provider selection (CUDA, ROCm, Metal, OpenCL), the `vic ax` provider table, self-test and speed gate |
+| `src/ax/ax_jit.cpp` | CUDA (driver API + NVRTC) and ROCm (HIP + hipRTC) providers, all `dlopen`, no vendor headers |
+| `src/ax/gpu_kernels.inc` | device source for both JIT providers; also compiled by the host compiler in tests |
 | `src/ax/ax_metal.mm` | Objective-C++ Metal provider: MSL kernels, `MTLBuffer` cache, no ARC |
 | `src/ax/ax_npu.cpp` | NPU plugin ABI v1/v2 (`vic_npu_query`, `vic_npu_query_v2`), loader, fp64 validation gate, built-in `cpu-reference`/`cpu-vector` backends |
 | `src/http.*` | BSD-socket HTTP/1.1 server + client (`select` loop, Winsock shim) |
@@ -396,6 +398,16 @@ these change materially.
   broken invariant (it cost a debugging session: causality "failed" only
   because the reference pass had already run under int8). Set the precision
   once - `VIC_AX_PRECISION=fp32 ./build/tests` - if a whole group needs it.
+* The GPU providers share one contract: every entry point returns `false` to
+  mean "not handled, use the CPU", and nothing is trusted before `verify_backend`
+  has compared it with the scalar kernels. A new provider must keep both.
+  `src/ax/gpu_kernels.inc` is compiled three ways - NVRTC, hipRTC and the host
+  compiler (with `VIC_EMULATE`) - so it must stay plain C++ with no vendor
+  headers, no `__shared__`, and no barrier: the warp reduction is a shuffle
+  precisely because the emulation can reproduce it. `kGpuWarpsPerBlock`
+  (`ax_jit.hpp`) must equal `VIC_WARPS` in the kernel source; the emulation test
+  asserts it. Kernels guard rows with a predicate instead of returning early, so
+  every lane of a warp reaches the shuffle.
 * GGUF import has three failure modes that all look like "the model talks
   gibberish" and none of them raise: (1) a metadata value is not 4 bytes wide
   (`BOOL`, `UINT8`, `UINT16`, `INT8`, `INT16`), which desynchronises the stream;

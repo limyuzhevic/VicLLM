@@ -14,8 +14,9 @@ scheduler (src/ax/ax.cpp)
       |     scalar  |  avx2  |  avx512  |  avx512-vnni  |  neon (AArch64)
       |
       +-- GPU (src/ax/ax_gpu.cpp)
-            Metal on macOS (ax_metal.mm), OpenCL with AX_GPU=1,
-            both self-tested against the scalar kernels before use
+            CUDA and ROCm through NVRTC/hipRTC (ax_jit.cpp), Metal on macOS
+            (ax_metal.mm), OpenCL with AX_GPU=1; every provider is self-tested
+            against the scalar kernels before use
 ```
 
 * All tiers are compiled into one binary with GCC function `target`
@@ -104,12 +105,58 @@ instead of once per query head. See [AX_PHASE3.md](AX_PHASE3.md).
 
 ## GPU backend
 
-Two providers, one `GpuBackend` table of function pointers:
+Four providers, one `GpuBackend` table of function pointers:
 
 | provider | built when | how it reaches the driver |
 | --- | --- | --- |
+| CUDA | always (`src/ax/ax_jit.cpp`) | `dlopen` of `libcuda.so.1`, kernels compiled at run time by `libnvrtc.so` |
+| ROCm | always (`src/ax/ax_jit.cpp`) | `dlopen` of `libamdhip64.so`, kernels compiled at run time by `libhiprtc.so` |
 | Metal | always on macOS (`VIC_AX_METAL`) | `src/ax/ax_metal.mm`, system frameworks |
 | OpenCL | `make AX_GPU=1` (`VIC_AX_OPENCL`) | `dlopen`, no headers or link dependency |
+
+CUDA and ROCm are always in the binary because neither costs a build-time
+dependency: no vendor header is included, nothing is linked, and a machine
+without the driver gets a one-line reason from `vic ax`. The device source
+(`src/ax/gpu_kernels.inc`) is shared by both and carries no vendor headers
+either: half scales are converted to float on the host once per tensor, so no
+device-side `cuda_fp16.h`/`hip_fp16.h` is needed. It is compiled for the device
+that is present (`--gpu-architecture=sm_86`, `--offload-arch=gfx1100`).
+
+Providers are tried in the order CUDA, ROCm, Metal, OpenCL. `VIC_AX_GPU=<name>`
+pins one: its self-test still applies, the speed gate does not. `vic ax` prints
+a row per provider, present or not, so a missing driver never reads as a broken
+build:
+
+```
+gpu providers:
+  cuda                                  NVIDIA GeForce RTX 4090
+  hip                                   libamdhip64.so not found
+  metal                                 not built (macOS only)
+  opencl                                not built (make AX_GPU=1)
+```
+
+### Kernel shape
+
+One warp per output row; lane `l` owns weight groups `l`, `l + 32`, ...  A group
+of 32 q4 weights is 16 bytes, so consecutive lanes read consecutive 16-byte
+chunks of the row - the OpenCL and Metal kernels use one work item per row and
+read with a stride of `in_dim / 2` bytes, which is why they need a 10% speed
+gate to survive. The per-group partials are summed with `__shfl_down`, so no
+shared memory or block-wide barrier is involved.
+
+Prefill loads each weight chunk once and multiplies it by up to `VIC_MAX_T` (8)
+token rows before moving on, the same amortisation the CPU wide GEMM uses, and
+chunks larger batches. Scales arrive as float, activations and results stream
+through two grow-only scratch buffers, and weights stay resident keyed by host
+address (with the same fingerprint guard as the other providers).
+
+The sources are covered by `make test`: the test suite compiles
+`src/ax/gpu_kernels.inc` with the host compiler, reduces `__global__` to a plain
+function, plays each GPU thread with a real thread and emulates `__shfl_down`
+with a barrier plus a shared slot. That checks the arithmetic, the row guard,
+the generic `group != 32` path and the prefill chunking on a machine with no
+GPU. What it cannot check is the driver plumbing itself - that is what the
+self-test does on the user's machine before the first matmul runs there.
 
 * Entry points: `gpu_gemv_q4`, `gpu_gemv_q8`, `gpu_gemv_f32` (decode) and
   `gpu_gemm_q4`, `gpu_gemm_q8` (prefill, `y[t * ldy + o]`).
@@ -126,14 +173,16 @@ Two providers, one `GpuBackend` table of function pointers:
 * Decode sends q4 and q8 GEMVs to the GPU; `kGpuPrefillTokens` (8) is the batch
   size at which prefill moves to the GPU. An explicitly selected NPU plugin
   keeps priority over the GPU.
-* The kernels are a straight baseline (one work item per output row, no
-  threadgroup tiling or local-memory reduction yet).
+* The OpenCL and Metal kernels are a straight baseline (one work item per output
+  row, no threadgroup tiling or local-memory reduction yet); the CUDA/ROCm
+  kernels are warp-per-row with a shuffle reduction and token-blocked prefill.
 
 ## Environment
 
 | variable | effect |
 |----------|--------|
 | `VIC_AX` | force tier: `scalar`, `avx2`, `avx512`, `vnni`, `neon`, `auto` |
+| `VIC_AX_GPU` | `1`/`0` force on/off, or `cuda`, `hip`, `metal`, `opencl` to pin a provider |
 | `VIC_AX_PRECISION` | `int8` (W8A8), `fp32`, `auto` |
 | `VIC_AX_THREADS` | worker threads |
 | `OMP_NUM_THREADS` | respected if set and `VIC_AX_THREADS` is not |
@@ -173,7 +222,10 @@ dequantised reference logits to `7e-6`.
   dequantisation, but the softmax itself is scalar.
 * AVX-512 is used for f32 math; VNNI only for int8. The int8 fallback without
   VNNI is the AVX2 path, which now covers both q4 and q8.
-* The GPU backend is not validated on hardware in this repository.
+* The GPU kernels are validated by host emulation in the test suite; the driver
+  path (dlopen, NVRTC/hipRTC, launches) is validated by the self-test on the
+  machine that has the card. No CUDA or ROCm hardware is available in this
+  repository, so no timings are published for either.
 
 ## Phase 3
 

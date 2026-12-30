@@ -220,12 +220,30 @@ VIC_AX_WIDE=0 ./build/vic bench model.vic            # A/B against phase-1 kerne
 environment. The default worker count is the number of physical cores (SMT
 siblings make these small GEMVs slower), bounded by any cgroup CPU quota.
 
-The GPU backend has two providers behind one interface. On macOS the Metal
-provider is compiled in automatically (system frameworks only, no vendored
-code): one `MTLBuffer` per weight tensor, kept for the life of the process, with
-`gemv_q4` / `gemv_q8` / `gemv_f32` for decode and tiled `gemm_q4` / `gemm_q8`
-for prefill. Elsewhere, `make AX_GPU=1` builds the OpenCL provider, which is
-loaded through `dlopen` so the default build keeps its no-dependency promise.
+The GPU backend has four providers behind one interface, all reached with
+`dlopen` so the default build still links nothing but libdl:
+
+| provider | built when | how |
+|----------|------------|-----|
+| CUDA | always | `libcuda.so.1` (driver API) + `libnvrtc.so` (kernels compiled on first use) |
+| ROCm | always | `libamdhip64.so` (HIP) + `libhiprtc.so` |
+| Metal | macOS builds | system frameworks, `src/ax/ax_metal.mm` |
+| OpenCL | `make AX_GPU=1` | `libOpenCL.so.1` |
+
+So `make && ./build/vic ax` on an NVIDIA or AMD box reports the card, and the
+quantised matmuls run on it without a rebuild, a toolkit at build time or a
+single CUDA header: the kernel source (`src/ax/gpu_kernels.inc`) is plain device
+C++ and is compiled for the device that is actually present. Weights stay
+resident (`gemv_q4` / `gemv_q8` / `gemv_f32` for decode, `gemm_q4` / `gemm_q8`
+for prefill).
+
+The kernels are one warp per output row, a group of 32 weights per lane, summed
+with a warp shuffle, so consecutive lanes read consecutive 16-byte chunks
+instead of striding by a whole row. Prefill loads a weight chunk once and
+multiplies it by up to eight token rows before moving on, the same amortisation
+the CPU wide GEMM uses. `src/ax/gpu_kernels.inc` is also compiled by the host
+compiler in `make test`, with one thread per GPU thread and shuffles emulated by
+a barrier, which is how the arithmetic is checked on machines with no GPU.
 
 Both providers are gated the same way: on first use they run every kernel
 against the scalar CPU reference, and a mismatch, a failed kernel build or a
@@ -242,7 +260,18 @@ gpu       : opencl - slower than the cpu kernels: 0.18x the cpu gemv (0.442 ms v
 ```
 
 `VIC_AX_GPU=1` forces a provider on (driver bring-up, or `VIC_AX_GPU=1
-./build/tests gpu` to validate one), `VIC_AX_GPU=0` turns it off.
+./build/tests gpu` to validate one), `VIC_AX_GPU=0` turns it off, and
+`VIC_AX_GPU=cuda|hip|metal|opencl` pins one provider (its self-test still
+applies, the speed gate does not). `vic ax` lists every provider and why it is
+not in use:
+
+```
+gpu providers:
+  cuda                                  NVIDIA GeForce RTX 4090
+  hip                                   libamdhip64.so not found
+  metal                                 not built (macOS only)
+  opencl                                not built (make AX_GPU=1)
+```
 
 `--device auto` only considers CUDA and ROCm, and only after timing them: a
 correct device that is slower than the compiled kernels is not selected (one
@@ -253,19 +282,18 @@ loads; without that, OpenBLAS's host-sized thread pool costs a container 20x
 throughput on the kernels it was meant to speed up. `--device blas` still works
 if you ask for it. Numbers: [docs/PERF.md](docs/PERF.md).
 
-There is **no CUDA, ROCm, Vulkan, SYCL or DirectML backend**. `--device cuda`,
+There is **no Vulkan, SYCL or DirectML backend**. `--device cuda`,
 `--device rocm`, `--device vulkan`, `--device opencl` and `--device metal` are
-matched against the providers that are actually compiled into the binary; asking
-for one that is not there is an error (`no usable device 'cuda'`), never a
-silent fallback. On Linux and Windows, without `make AX_GPU=1`, the honest answer
-from `vic ax` is `gpu: none`. Decode sends q4 **and**
-q8 GEMVs to the GPU; prefill offloads batches of 8 tokens or more, where the
-transfer is amortised. `vic ax` reports which provider is live:
+matched against the providers that are actually present; asking for one that is
+not is an error (`no usable device 'cuda'`), never a silent fallback. Decode
+sends q4 **and** q8 GEMVs to the GPU; prefill offloads batches of 8 tokens or
+more, where the transfer is amortised. `vic ax` reports which provider is live:
 
 ```
+gpu       : cuda - ready (NVIDIA GeForce RTX 4090)
 gpu       : metal - ready (Apple M3 Pro), gemv+gemm
 gpu       : opencl - ready (Intel Arc A770), gemv+gemm
-gpu       : none - not built (make AX_GPU=1, or build on macOS for Metal)
+gpu       : none - cuda: libcuda.so.1 not found; hip: libamdhip64.so not found
 ```
 
 ## Speed

@@ -1,6 +1,9 @@
 // Vic-AX GPU backend.
 //
-// Two providers, one interface:
+// Four providers, one interface:
+//   * CUDA   - NVIDIA, driver API + NVRTC (ax_jit.cpp). Always built; the
+//              libraries are opened with dlopen, so nothing is linked.
+//   * ROCm   - AMD, HIP + hipRTC (ax_jit.cpp), same terms.
 //   * Metal  - macOS builds (VIC_AX_METAL, implemented in ax_metal.mm). One
 //              MTLBuffer per weight tensor, kept for the life of the process.
 //   * OpenCL - `make AX_GPU=1` (VIC_AX_OPENCL). The driver is opened with
@@ -33,6 +36,8 @@
 #include <dlfcn.h>
 #endif
 
+#include "ax/ax_jit.hpp"
+
 namespace vic::ax {
 namespace {
 
@@ -51,6 +56,7 @@ struct GpuBackend {
 
 GpuBackend g_backend = {};
 bool g_backend_set = false;
+std::vector<GpuProvider> g_providers;
 
 #if defined(VIC_AX_METAL)
 
@@ -562,6 +568,27 @@ bool verify_backend(const GpuBackend& be) {
 // runtime pass the self-test and then run ten times slower than the AVX kernels
 // they replace. Time one q8 GEMV on both and keep the backend only if it wins.
 // VIC_AX_GPU=1 forces it on (driver bring-up), VIC_AX_GPU=0 turns it off.
+// VIC_AX_GPU may also name a provider ("cuda", "hip", "metal", "opencl"), which
+// pins it the same way VIC_AX= pins a CPU tier: the provider still has to pass
+// its self-test, and the reason it did not is reported by `vic ax`.
+const char* wanted_provider() {
+    static const char* const name = []() -> const char* {
+        const char* v = std::getenv("VIC_AX_GPU");
+        if (v == nullptr) return nullptr;
+        const std::string text(v);
+        for (const char* known : {"cuda", "hip", "metal", "opencl"}) {
+            if (text == known) return known;
+        }
+        return nullptr;
+    }();
+    return name;
+}
+
+bool provider_wanted(const char* name) {
+    const char* wanted = wanted_provider();
+    return wanted == nullptr || std::strcmp(wanted, name) == 0;
+}
+
 enum class Force { Auto, On, Off };
 
 Force force_mode() {
@@ -570,6 +597,9 @@ Force force_mode() {
         if (v == nullptr) return Force::Auto;
         if (v[0] == '0' || v[0] == 'n' || v[0] == 'N') return Force::Off;
         if (v[0] == '1' || v[0] == 'y' || v[0] == 'Y') return Force::On;
+        // Naming a provider is an explicit choice, like VIC_AX_GPU=1: the
+        // self-test still applies, the speed gate does not.
+        if (wanted_provider() != nullptr) return Force::On;
         return Force::Auto;
     }();
     return mode;
@@ -667,33 +697,155 @@ void init() {
     if (g_status.compiled) return;
     g_status.compiled = true;
 
+    // What each provider said, for `vic ax`. A provider that is not tried (or
+    // not built) still gets a row: silence about a vendor reads as "broken".
+    const auto record = [](const char* api, bool compiled, bool available, const std::string& device,
+                           const std::string& reason) {
+        GpuProvider p;
+        p.api = api;
+        p.compiled = compiled;
+        p.available = available;
+        p.device = device;
+        p.reason = reason;
+        g_providers.push_back(p);
+    };
+    const auto note = [](std::string& notes, const std::string& text) {
+        if (!notes.empty()) notes += "; ";
+        notes += text;
+    };
+
 #if defined(VIC_AX_METAL)
-    if (init_metal()) {
-        if (!accept_backend(g_backend)) {
-            g_backend = GpuBackend{};
-            return;
+    constexpr bool kMetalBuilt = true;
+#else
+    constexpr bool kMetalBuilt = false;
+#endif
+#if defined(VIC_AX_OPENCL)
+    constexpr bool kOpenClBuilt = true;
+#else
+    constexpr bool kOpenClBuilt = false;
+#endif
+
+    std::string notes;
+    if (force_mode() == Force::Off) {
+        record("cuda", true, false, "", "disabled by VIC_AX_GPU=0");
+        record("hip", true, false, "", "disabled by VIC_AX_GPU=0");
+        record("metal", kMetalBuilt, false, "", "disabled by VIC_AX_GPU=0");
+        record("opencl", kOpenClBuilt, false, "", "disabled by VIC_AX_GPU=0");
+        g_status.reason = "disabled by VIC_AX_GPU=0";
+        return;
+    }
+    const auto adopt = [&](const char* api, const GpuBackend& be, const std::string& device, bool* available,
+                           std::string* why) {
+        g_status.api = api;
+        g_status.device = device;
+        *available = true;
+        if (!accept_backend(be)) {
+            *why = g_status.reason;
+            note(notes, std::string(api) + ": " + *why);
+            g_status.api = "none";
+            g_status.device.clear();
+            return false;
         }
+        g_backend = be;
         g_backend_set = true;
         g_status.ready = true;
         g_status.prefill = true;
-        return;
+        return true;
+    };
+
+    std::string cuda_device, hip_device, metal_device, opencl_device;
+    bool cuda_available = false, hip_available = false;
+    [[maybe_unused]] bool metal_available = false, opencl_available = false;
+    std::string cuda_why, hip_why, metal_why, opencl_why;
+
+    if (provider_wanted("cuda")) {
+        std::string device, reason;
+        if (cuda_init(&device, &reason)) {
+            if (adopt("cuda",
+                      GpuBackend{"cuda", cuda_gemv_q4, cuda_gemv_q8, cuda_gemv_f32, cuda_gemm_q4, cuda_gemm_q8,
+                                 cuda_forget},
+                      device, &cuda_available, &cuda_why)) {
+                record("cuda", true, true, device, g_status.reason);
+                g_providers.back().active = true;
+                return;
+            }
+        } else {
+            cuda_why = reason;
+            note(notes, "cuda: " + reason);
+        }
+        cuda_device = device;
+    } else {
+        cuda_why = "not tried (VIC_AX_GPU pins another provider)";
     }
+    record("cuda", true, cuda_available, cuda_device, cuda_why);
+
+    if (provider_wanted("hip")) {
+        std::string device, reason;
+        if (hip_init(&device, &reason)) {
+            if (adopt("hip",
+                      GpuBackend{"hip", hip_gemv_q4, hip_gemv_q8, hip_gemv_f32, hip_gemm_q4, hip_gemm_q8, hip_forget},
+                      device, &hip_available, &hip_why)) {
+                record("hip", true, true, device, g_status.reason);
+                g_providers.back().active = true;
+                return;
+            }
+        } else {
+            hip_why = reason;
+            note(notes, "hip: " + reason);
+        }
+        hip_device = device;
+    } else {
+        hip_why = "not tried (VIC_AX_GPU pins another provider)";
+    }
+    record("hip", true, hip_available, hip_device, hip_why);
+
+#if defined(VIC_AX_METAL)
+    if (provider_wanted("metal")) {
+        if (init_metal()) {
+            const std::string device = g_status.device;
+            metal_device = device;
+            if (adopt("metal", g_backend, device, &metal_available, &metal_why)) {
+                record("metal", true, true, device, g_status.reason);
+                g_providers.back().active = true;
+                return;
+            }
+        } else {
+            metal_why = g_status.reason;
+            note(notes, metal_why);
+        }
+    } else {
+        metal_why = "not tried (VIC_AX_GPU pins another provider)";
+    }
+    record("metal", true, metal_available, metal_device, metal_why);
+#else
+    record("metal", false, false, "", "not built (macOS only)");
 #endif
 
 #if defined(VIC_AX_OPENCL)
-    if (!init_opencl()) return;
-    g_backend = GpuBackend{"opencl", opencl_gemv_q4, opencl_gemv_q8, opencl_gemv_f32, opencl_gemm_q4, opencl_gemm_q8,
-                           opencl_forget};
-    if (!accept_backend(g_backend)) {
-        g_backend = GpuBackend{};
-        return;
+    if (provider_wanted("opencl")) {
+        if (init_opencl()) {
+            opencl_device = g_status.device;
+            if (adopt("opencl",
+                      GpuBackend{"opencl", opencl_gemv_q4, opencl_gemv_q8, opencl_gemv_f32, opencl_gemm_q4,
+                                 opencl_gemm_q8, opencl_forget},
+                      g_status.device, &opencl_available, &opencl_why)) {
+                record("opencl", true, true, g_status.device, g_status.reason);
+                g_providers.back().active = true;
+                return;
+            }
+        } else {
+            opencl_why = g_status.reason;
+            note(notes, "opencl: " + g_status.reason);
+        }
+    } else {
+        opencl_why = "not tried (VIC_AX_GPU pins another provider)";
     }
-    g_backend_set = true;
-    g_status.ready = true;
-    g_status.prefill = true;
-#elif !defined(VIC_AX_METAL)
-    g_status.reason = "not built (make AX_GPU=1, or build on macOS for Metal)";
+    record("opencl", true, opencl_available, opencl_device, opencl_why);
+#else
+    record("opencl", false, false, "", "not built (make AX_GPU=1)");
 #endif
+
+    if (!notes.empty()) g_status.reason = notes;
 }
 
 // Called once per matmul, so the steady state is a relaxed atomic load rather
@@ -714,6 +866,11 @@ void init_once() {
 const GpuStatus& gpu_status() {
     init_once();
     return g_status;
+}
+
+const std::vector<GpuProvider>& gpu_providers() {
+    init_once();
+    return g_providers;
 }
 
 void gpu_forget(const void* begin, std::size_t bytes) {

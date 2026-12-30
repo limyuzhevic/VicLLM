@@ -51,9 +51,19 @@ endif
 
 BUILD ?= build
 LIB_SRC := src/json.cpp src/sha256.cpp src/plat.cpp src/vic.cpp src/tokenizer.cpp src/model.cpp src/convert.cpp src/gguf.cpp src/torch.cpp src/compress.cpp \
-           src/ax/ax.cpp src/ax/kernels.cpp src/ax/ax_gpu.cpp src/ax/ax_npu.cpp src/ax/devices.cpp \
+           src/ax/ax.cpp src/ax/kernels.cpp src/ax/ax_gpu.cpp src/ax/ax_jit.cpp src/ax/ax_npu.cpp src/ax/devices.cpp \
            src/agents.cpp src/apikeys.cpp src/gallery.cpp src/mcp.cpp src/http.cpp src/studio.cpp src/studio_agents.cpp src/studio_gallery.cpp src/studio_mcp.cpp src/ui_assets.cpp src/box/box.cpp
 LIB_OBJ := $(LIB_SRC:src/%.cpp=$(BUILD)/%.o)
+
+# The CUDA/ROCm kernels are compiled at run time by the vendor compiler, so the
+# C++ side needs them as text: this rule wraps src/ax/gpu_kernels.inc in a raw
+# string. The same file is compiled by the host compiler in tests.
+GPU_KERNELS_HDR := $(BUILD)/gpu_kernels_src.h
+CXXFLAGS += -I$(BUILD)
+$(GPU_KERNELS_HDR): src/ax/gpu_kernels.inc
+	@mkdir -p $(BUILD)
+	{ printf 'static const char* kKernelSource = R"KSRC(\n'; cat $<; printf ')KSRC";\n'; } > $@
+$(BUILD)/ax/ax_jit.o: $(GPU_KERNELS_HDR)
 
 all: $(BUILD)/vic
 

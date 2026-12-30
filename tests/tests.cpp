@@ -8,6 +8,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <condition_variable>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -29,6 +31,7 @@
 #include "ui_assets.hpp"
 #include "ax/ax.hpp"
 #include "ax/devices.hpp"
+#include "ax/ax_jit.hpp"
 #include "vic.hpp"
 
 #ifdef _WIN32
@@ -1452,7 +1455,31 @@ json::Value last_event(const std::string& stream, const std::string& type) {
 void test_gpu_backend() {
     std::cout << "gpu backend\n";
     const ax::GpuStatus& gpu = ax::gpu_status();
-    CHECK(gpu.api == "none" || gpu.api == "opencl" || gpu.api == "metal");
+    CHECK(gpu.api == "none" || gpu.api == "cuda" || gpu.api == "hip" || gpu.api == "opencl" ||
+          gpu.api == "metal");
+    // Every provider this build knows about is reported, present or not, so a
+    // missing driver never reads as a broken build.
+    const auto& providers = ax::gpu_providers();
+    CHECK(providers.size() >= 4);
+    bool saw_cuda = false, saw_hip = false, saw_active = false;
+    for (const auto& p : providers) {
+        CHECK(!p.api.empty());
+        CHECK(p.available || !p.reason.empty());  // unavailable must say why
+        CHECK(!(p.active && !p.available));
+        if (p.api == "cuda") saw_cuda = true;
+        if (p.api == "hip") saw_hip = true;
+        if (p.active) {
+            saw_active = true;
+            CHECK(p.api == gpu.api);
+        }
+    }
+    CHECK(saw_cuda);
+    CHECK(saw_hip);
+    CHECK(saw_active == gpu.ready);
+    if (!gpu.ready) {
+        // Nothing selected: the status line still has to name what was tried.
+        CHECK(gpu.reason.find("cuda") != std::string::npos || gpu.reason.find("disabled") != std::string::npos);
+    }
     // The status line is part of `vic doctor`, so it must always be printable.
     CHECK(ax::summary().find("gpu       :") != std::string::npos);
 
@@ -1534,6 +1561,184 @@ void test_gpu_backend() {
     CHECK(ax::gpu_gemv_f32(w.data(), x.data(), got.data(), out_dim, in_dim));
     ax::scalar_kernels().gemv_f32(w.data(), x.data(), want.data(), out_dim, in_dim);
     for (int i = 0; i < out_dim; ++i) CHECK(std::fabs(got[i] - want[i]) <= 1e-4f * (1.0f + std::fabs(want[i])));
+}
+
+// ------------------------------------------------------ JIT GPU kernel source
+// The CUDA and ROCm backends compile src/ax/gpu_kernels.inc at run time, so the
+// source is exercised here by the host compiler instead: device keywords reduce
+// to plain C++, a warp shuffle becomes a barrier plus a shared slot, and one
+// real thread plays each GPU thread. That covers the arithmetic, the row guard
+// and the prefill chunking on a machine with no GPU.
+namespace emul {
+
+struct Dim {
+    unsigned x = 0;
+};
+inline thread_local Dim threadIdx;
+inline thread_local Dim blockIdx;
+
+constexpr unsigned kBlock = 128;
+
+// Block-wide barrier: every emulated thread reaches the same shuffles, so a
+// block barrier stands in for the warp-level one.
+struct Barrier {
+    std::mutex mu;
+    std::condition_variable cv;
+    unsigned arrived = 0;
+    unsigned generation = 0;
+    void wait() {
+        std::unique_lock<std::mutex> lock(mu);
+        const unsigned gen = generation;
+        if (++arrived == kBlock) {
+            arrived = 0;
+            ++generation;
+            cv.notify_all();
+            return;
+        }
+        cv.wait(lock, [&] { return generation != gen; });
+    }
+};
+inline Barrier g_barrier;
+inline float g_shfl[kBlock];
+
+struct float4 {
+    float x, y, z, w;
+};
+
+inline float shfl_down(float v, int off) {
+    const unsigned lane = threadIdx.x & 31u;
+    g_shfl[threadIdx.x] = v;
+    g_barrier.wait();
+    const float out = (lane + unsigned(off) < 32u) ? g_shfl[(threadIdx.x & ~31u) + lane + unsigned(off)] : v;
+    g_barrier.wait();
+    return out;
+}
+
+#define VIC_EMULATE 1
+#define VIC_SHFL(v, o) ::emul::shfl_down((v), (o))
+#define VIC_KERNEL static
+#define VIC_DEVICE inline
+#define VIC_MIN(a, b) ((a) < (b) ? (a) : (b))
+#include "ax/gpu_kernels.inc"
+#undef VIC_SHFL
+#undef VIC_KERNEL
+#undef VIC_DEVICE
+#undef VIC_MIN
+#undef VIC_EMULATE
+
+static_assert(kBlock == 32 * VIC_WARPS, "the emulated block size must match the kernel launch");
+static_assert(32 * ax::kGpuWarpsPerBlock == kBlock, "kGpuWarpsPerBlock must match VIC_WARPS in gpu_kernels.inc");
+
+template <typename Fn>
+void launch(int out_dim, Fn fn) {
+    const int grid = (out_dim + VIC_WARPS - 1) / VIC_WARPS;
+    for (int b = 0; b < grid; ++b) {
+        std::vector<std::thread> threads;
+        threads.reserve(kBlock);
+        for (unsigned t = 0; t < kBlock; ++t) {
+            threads.emplace_back([&fn, b, t] {
+                threadIdx.x = t;
+                blockIdx.x = static_cast<unsigned>(b);
+                fn();
+            });
+        }
+        for (std::thread& th : threads) th.join();
+    }
+}
+
+}  // namespace emul
+
+void test_gpu_kernels() {
+    std::cout << "gpu kernels\n";
+    const auto near = [](float got, float want) {
+        return std::fabs(got - want) <= 1e-4f * (1.0f + std::fabs(want));
+    };
+    // out_dim 7 is not a multiple of the four rows a block covers, so the row
+    // guard runs; 11 tokens is more than one VIC_MAX_T chunk.
+    const int out_dim = 7, tokens = 11;
+    for (const int in_dim : {64, 128}) {
+        for (const int group : {32, 16}) {
+            const int groups = in_dim / group;
+            std::vector<std::uint8_t> q4(static_cast<std::size_t>(out_dim) * in_dim / 2);
+            std::vector<std::int8_t> q8(static_cast<std::size_t>(out_dim) * in_dim);
+            std::vector<std::uint16_t> half_scales(static_cast<std::size_t>(out_dim) * groups);
+            std::vector<float> sc(half_scales.size());
+            std::vector<float> w(static_cast<std::size_t>(out_dim) * in_dim);
+            std::vector<float> x(static_cast<std::size_t>(tokens) * in_dim);
+            for (std::size_t i = 0; i < q4.size(); ++i) q4[i] = static_cast<std::uint8_t>((i * 37) & 0xFF);
+            for (std::size_t i = 0; i < q8.size(); ++i) {
+                q8[i] = static_cast<std::int8_t>((static_cast<int>(i * 53) % 255) - 127);
+            }
+            for (std::size_t i = 0; i < half_scales.size(); ++i) {
+                half_scales[i] = float_to_half(0.01f + 0.001f * float(i % 7));
+                sc[i] = half_to_float(half_scales[i]);
+            }
+            for (std::size_t i = 0; i < w.size(); ++i) w[i] = 0.01f * float(static_cast<int>(i % 23) - 11);
+            for (std::size_t i = 0; i < x.size(); ++i) x[i] = float(static_cast<int>(i % 11) - 5);
+
+            const ax::Kernels& ref = ax::scalar_kernels();
+            std::vector<float> got(static_cast<std::size_t>(tokens) * out_dim, 0.0f);
+            std::vector<float> want(got.size(), 0.0f);
+
+            emul::launch(out_dim, [&] {
+                emul::vic_gemv_q4(q4.data(), sc.data(), x.data(), got.data(), out_dim, in_dim, group);
+            });
+            ref.gemv_q4_f32(q4.data(), half_scales.data(), x.data(), want.data(), out_dim, in_dim, group);
+            for (int i = 0; i < out_dim; ++i) CHECK(near(got[i], want[i]));
+
+            emul::launch(out_dim, [&] {
+                emul::vic_gemv_q8(q8.data(), sc.data(), x.data(), got.data(), out_dim, in_dim, group);
+            });
+            ref.gemv_q8_f32(q8.data(), half_scales.data(), x.data(), want.data(), out_dim, in_dim, group);
+            for (int i = 0; i < out_dim; ++i) CHECK(near(got[i], want[i]));
+
+            std::fill(got.begin(), got.end(), 0.0f);
+            emul::launch(out_dim, [&] {
+                emul::vic_gemm_q4(q4.data(), sc.data(), x.data(), got.data(), out_dim, in_dim, tokens, group, out_dim);
+            });
+            for (int t = 0; t < tokens; ++t) {
+                ref.gemv_q4_f32(q4.data(), half_scales.data(), x.data() + t * in_dim, want.data(), out_dim, in_dim,
+                                group);
+                for (int o = 0; o < out_dim; ++o) CHECK(near(got[static_cast<std::size_t>(t) * out_dim + o], want[o]));
+            }
+
+            std::fill(got.begin(), got.end(), 0.0f);
+            emul::launch(out_dim, [&] {
+                emul::vic_gemm_q8(q8.data(), sc.data(), x.data(), got.data(), out_dim, in_dim, tokens, group, out_dim);
+            });
+            for (int t = 0; t < tokens; ++t) {
+                ref.gemv_q8_f32(q8.data(), half_scales.data(), x.data() + t * in_dim, want.data(), out_dim, in_dim,
+                                group);
+                for (int o = 0; o < out_dim; ++o) CHECK(near(got[static_cast<std::size_t>(t) * out_dim + o], want[o]));
+            }
+        }
+    }
+
+    // fp32, including an in_dim that is not a multiple of four (vector tail).
+    for (const int in_dim : {64, 70}) {
+        const int ffn = in_dim + 3;
+        std::vector<float> w(static_cast<std::size_t>(out_dim) * in_dim);
+        std::vector<float> x(static_cast<std::size_t>(tokens) * in_dim);
+        for (std::size_t i = 0; i < w.size(); ++i) w[i] = 0.01f * float(static_cast<int>(i % 23) - 11);
+        for (std::size_t i = 0; i < x.size(); ++i) x[i] = float(static_cast<int>(i % 11) - 5) * 0.5f;
+        (void)ffn;
+        const ax::Kernels& ref = ax::scalar_kernels();
+        std::vector<float> got(static_cast<std::size_t>(tokens) * out_dim, 0.0f);
+        std::vector<float> want(got.size(), 0.0f);
+
+        emul::launch(out_dim, [&] { emul::vic_gemv_f32(w.data(), x.data(), got.data(), out_dim, in_dim); });
+        ref.gemv_f32(w.data(), x.data(), want.data(), out_dim, in_dim);
+        for (int i = 0; i < out_dim; ++i) CHECK(near(got[i], want[i]));
+
+        std::fill(got.begin(), got.end(), 0.0f);
+        emul::launch(out_dim, [&] {
+            emul::vic_gemm_f32(w.data(), x.data(), got.data(), out_dim, in_dim, tokens, out_dim);
+        });
+        for (int t = 0; t < tokens; ++t) {
+            ref.gemv_f32(w.data(), x.data() + t * in_dim, want.data(), out_dim, in_dim);
+            for (int o = 0; o < out_dim; ++o) CHECK(near(got[static_cast<std::size_t>(t) * out_dim + o], want[o]));
+        }
+    }
 }
 
 void test_studio() {
@@ -4529,6 +4734,7 @@ int main(int argc, char** argv) {
         {"kv", test_kv_quant},
         {"npu", test_npu_backend},
         {"gpu", test_gpu_backend},
+        {"gpu-kernels", test_gpu_kernels},
         {"studio", test_studio},
         {"agents", test_agents},
         {"checkpoints", test_checkpoints},

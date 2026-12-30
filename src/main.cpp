@@ -524,6 +524,25 @@ int cmd_ax(const Args& args) {
                       << b.device << (b.validated ? "validated" : "rejected: " + b.reason) << "\n";
         }
     }
+    const auto& providers = ax::gpu_providers();
+    if (!providers.empty()) {
+        std::cout << "\ngpu providers:\n";
+        for (const auto& p : providers) {
+            std::cout << "  " << std::left << std::setw(8) << p.api << std::setw(30)
+                      << (p.device.size() > 29 ? p.device.substr(0, 28) + "~" : p.device);
+            if (p.active) {
+                std::cout << "in use: " << p.reason;
+            } else if (!p.compiled) {
+                std::cout << p.reason;
+            } else if (p.available) {
+                std::cout << "available, not selected: " << p.reason;
+            } else {
+                std::cout << p.reason;
+            }
+            std::cout << "\n";
+        }
+    }
+
     const auto& device_list = ax::devices();
     std::cout << "\ndevices:\n";
     for (const auto& device : device_list) {

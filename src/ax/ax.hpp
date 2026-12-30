@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <vector>
 
 namespace vic::ax {
 
@@ -97,9 +98,10 @@ void set_threads(int n);
 std::string summary();
 std::string build_info();  // compiler, optimiser level, -march
 
-// GPU backend: Metal on macOS, OpenCL elsewhere (the OpenCL path is built only
-// with AX_GPU=1). Both are self-tested against the scalar kernels before use,
-// so a broken driver or kernel build can only cost speed, never accuracy.
+// GPU backend: CUDA and ROCm (always built, libraries opened with dlopen),
+// Metal on macOS, OpenCL with AX_GPU=1. Every provider is self-tested against
+// the scalar kernels before use, so a broken driver or kernel build can only
+// cost speed, never accuracy.
 struct GpuStatus {
     bool compiled = false;   // a GPU provider is in this binary
     bool ready = false;      // single-token GEMV validated
@@ -109,6 +111,18 @@ struct GpuStatus {
     std::string reason = "not built (make AX_GPU=1)";
 };
 const GpuStatus& gpu_status();
+
+// Every provider this build knows about, whether the machine has it, and why it
+// was not used. Filled during the one-time selection; `vic ax` prints it.
+struct GpuProvider {
+    std::string api;         // "cuda", "hip", "metal", "opencl"
+    bool compiled = false;   // this binary can talk to the provider
+    bool available = false;  // driver, device and kernels all came up
+    bool active = false;     // the backend in use
+    std::string device;
+    std::string reason;      // why not, or how it measured
+};
+const std::vector<GpuProvider>& gpu_providers();
 bool gpu_gemv_q4(const std::uint8_t* q, const std::uint16_t* scales, const float* x, float* y, int out_dim,
                  int in_dim, int group);
 bool gpu_gemv_q8(const std::int8_t* q, const std::uint16_t* scales, const float* x, float* y, int out_dim,
